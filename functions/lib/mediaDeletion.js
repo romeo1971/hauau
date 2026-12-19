@@ -26,6 +26,16 @@ function storageObjectPath(raw, bucket) {
         return null;
     try {
         const url = new URL(raw);
+        // Resolve only the generated thumbnail itself for purchase copies and cleanup.
+        const host = /^us-central1-(hauau-dev|hauau-prod)\.cloudfunctions\.net$/.exec(url.hostname);
+        if (host && url.protocol === 'https:' && url.pathname === '/imageThumbnail' &&
+            (bucket === host[1] + '.firebasestorage.app' || bucket === host[1] + '.appspot.com')) {
+            const a = url.searchParams.get('avatar'), id = url.searchParams.get('image'), file = url.searchParams.get('file');
+            if (a && id && ![a, id].some(s => s.includes('/') || s === '.' || s === '..') &&
+                file && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(file))
+                return `avatars/${a}/images/thumbs/${id}_${file}.jpg`;
+            return null;
+        }
         if (url.protocol === 'gs:' && url.host === bucket)
             return decodeURIComponent(url.pathname.slice(1));
         const prefix = `/v0/b/${bucket}/o/`;

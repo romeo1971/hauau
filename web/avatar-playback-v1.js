@@ -53,7 +53,7 @@ const avatarPlayback = (() => {
     !/Android|Mobile|Tablet/.test(navigator.userAgent);
   const desktopSafari = typeof navigator !== 'undefined' && navigator.vendor === 'Apple Computer, Inc.' &&
     /Macintosh/.test(navigator.userAgent) && !/Mobile/.test(navigator.userAgent) && !(navigator.maxTouchPoints > 1);
-  const guestProtocol = firefoxDesktop ? 'guest-public-v23' : desktopSafari ? 'guest-public-v25' : 'guest-public-v21';
+  const guestProtocol = firefoxDesktop ? 'guest-public-v23' : desktopSafari ? 'guest-public-v26' : 'guest-public-v21';
   function takeReloadTicket(project,opening) {
     try {
       const key = 'hauau.guest.discovery.v1.'+project+'.reload';
@@ -120,10 +120,11 @@ const avatarPlayback = (() => {
     const url = new URL('guest-discovery-worker.js',document.baseURI);
     url.searchParams.set('sdk',binding.sdk);
     url.searchParams.set('checkpointVersion','1');
+    url.searchParams.set('videoCache','2');
     url.searchParams.set('protocol',guestProtocol);
     let worker, port;
     try {
-      worker = new SharedWorker(url,{name:guestProtocol+':'+name,extendedLifetime:true});
+      worker = new SharedWorker(url,{name:guestProtocol+':video2:'+name,extendedLifetime:true});
       port = worker.port;
     } catch (_) {
       // Private windows can expose SharedWorker but reject its constructor.
@@ -331,12 +332,19 @@ const avatarPlayback = (() => {
   }
   function write(project, scope, account, value) {
     const name = key(project,scope,account);
-    const {neighborPortraits,...checkpoint} = value;
-    const data = {...checkpoint, account, until:Date.now()+lifetime};
+    const {neighborPortraits,guestClocks,...checkpoint} = value;
+    // A playback position is a hint, never a grant. Revalidate the public
+    // projection before showing it, regardless of how old the position is.
+    const {media,selected,revision,active} = checkpoint;
+    const video = revision && media?.photos === false && media.account === account &&
+      media.id === selected && media.video && media.revision === revision &&
+      active?.page?.items?.some(row => row.id === selected && row.isPublic === true &&
+        row.hasFeedVideo && row.feedVideoUrl === media.video);
+    const data = {...checkpoint, account, until:video ? Number.MAX_SAFE_INTEGER : Date.now()+lifetime};
     try {
-      sessionStorage.setItem(name,JSON.stringify({...data,neighborPortraits}));
+      sessionStorage.setItem(name,JSON.stringify({...data,neighborPortraits,guestClocks}));
     } catch (error) {
-      if (!neighborPortraits) throw error;
+      if (!neighborPortraits && !guestClocks) throw error;
       sessionStorage.setItem(name,JSON.stringify(data));
     }
     // A captured frame can help an in-tab navigation. Persist only playback data.

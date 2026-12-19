@@ -1,3 +1,4 @@
+import 'media/gallery_network_thumbnail.dart';
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -337,8 +338,8 @@ class _OfferArtworkState extends State<_OfferArtwork> {
               : fallbackHeight,
           child: images.isEmpty
               ? _hero()
-              : Image.network(
-                  images[index],
+              : Image(
+                  image: GalleryNetworkThumbnail.forViewer(images[index]),
                   width: double.infinity,
                   fit: BoxFit.contain,
                   gaplessPlayback: true,

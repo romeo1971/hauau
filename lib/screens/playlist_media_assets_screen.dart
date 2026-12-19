@@ -5,6 +5,7 @@ import 'package:firebase_storage/firebase_storage.dart';
 import '../services/doc_thumb_service.dart';
 import '../services/avatar_section_session.dart';
 import '../widgets/media/gallery_video_poster.dart';
+import '../widgets/media/gallery_network_thumbnail.dart';
 import '../widgets/media/playlist_audio.dart';
 import '../models/media_models.dart';
 import '../models/playlist_media_links.dart';
@@ -458,7 +459,14 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
   Widget _buildMediaCard(AvatarMedia m) {
     switch (m.type) {
       case AvatarMediaType.image:
-        return Image.network(m.thumbUrl ?? m.url, fit: BoxFit.cover);
+        return Image(
+          image: GalleryNetworkThumbnail.forOwner(
+            m.thumbUrl ?? m.url,
+            m.id,
+            AvatarSectionSession.lookup(m.avatarId),
+          ),
+          fit: BoxFit.cover,
+        );
       case AvatarMediaType.video:
         if ((m.thumbUrl ?? '').isNotEmpty) return _videoPreview(m, m.thumbUrl);
         return FutureBuilder<String?>(

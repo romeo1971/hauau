@@ -233,7 +233,7 @@ service cloud.firestore {
     function createTypedMedia(avatarId,table,id) {
       return ownsAvatar(avatarId) && validMediaPricing(request.resource.data)
         && (table != 'audios' || verifiedAudioUpload(avatarId,id,request.resource.data))
-        && !request.resource.data.keys().hasAny(['bundleOnlyIds','musicRights'])
+        && !request.resource.data.keys().hasAny(['bundleOnlyIds','musicRights','thumbnailLocator','thumbnailSource'])
         && priceMatchesRights(avatarId,{'images':'image','videos':'video','audios':'audio','documents':'document'}[table],request.resource.data)
         && publishedWithRights(avatarId,table,id)
         && request.resource.data.mediaCreatedAt == request.time;
@@ -252,7 +252,7 @@ service cloud.firestore {
     function updateTypedMedia(avatarId,table,id) {
       let changes = request.resource.data.diff(resource.data).affectedKeys();
       return ownsAvatar(avatarId) && validMediaPricing(request.resource.data)
-        && !changes.hasAny(['mediaCreatedAt','bundleOnlyIds','musicRights'])
+        && !changes.hasAny(['mediaCreatedAt','bundleOnlyIds','musicRights','thumbnailLocator','thumbnailSource'])
         && (!changes.hasAny(['url','storagePath','rightsUid','rightsReceipt','rightsMode','rightsAt',
           'saleSuspended','price','isFree','useGlobalPrice','currency','creditPriceEurCents']) || validRightsEdit(avatarId,table,id,changes))
         && (!('mediaCreatedAt' in resource.data)
@@ -264,7 +264,8 @@ service cloud.firestore {
     function serverProfileFields() {
       return ['isAdmin', 'admin', 'role', 'roles', 'sellerDeclaration', 'sellerDisclosure', 'sellerDisclosureConfirmedAt', 'stripeCustomerId', 'stripeConnectAccountId',
         'stripeConnectStatus', 'stripeDirectChargeAccountId', 'payoutsEnabled', 'isSeller', 'pendingEarnings', 'totalEarnings',
-        'sellerDisconnectRequested', 'sellerDisconnectRequestedAt', 'sellerDisconnecting', 'creditsRemainder',
+        'sellerDisconnectRequested', 'sellerDisconnectRequestedAt', 'sellerDisconnectRequestedAccountId',
+        'sellerDisconnecting', 'creditsRemainder',
         'redeemableCredits', 'creditsFrozen', 'payoutsFrozen', 'pendingWithdrawal', 'sellerDebtCents', 'musicReserveSurplusMicros',
         'creditsPurchasedRemainder', 'creditsSpentRemainder', 'creditsEarnedRemainder'];
     }

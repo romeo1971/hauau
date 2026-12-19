@@ -338,6 +338,54 @@ class ChatTurnTest(unittest.TestCase):
     def turn(self, key="synthetic-turn-0001"):
         return self.module.ChatTurn(self.db, "tester", "test", key, "Grüße", "circle", "v1")
 
+    def test_invalid_name_cannot_displace_live_source(self):
+        for i, value in enumerate(("Ich heiße Änne", "Mein Name ist 123", "Ich heisse !", "Ich heiße A")):
+            turn = self.module.ChatTurn(self.db, "tester", "test", f"synthetic-turn-{i:04}", value, "circle", "v1")
+            turn.begin()
+            self.assertEqual(self.db.rows[turn.chat.path]["nameSource"], "u-synthetic-turn-0000")
+            turn.finish("Antwort")
+
+    def test_interleaved_retries_reuse_each_turn(self):
+        for key in ("synthetic-turn-0001", "synthetic-turn-0002"):
+            turn = self.turn(key)
+            self.assertIsNone(turn.begin())
+            turn.finish(key)
+        self.assertEqual(self.turn().begin(), "synthetic-turn-0001")
+        self.assertEqual(self.db.rows[turn.member.path]["answers"], 2)
+
+    def test_utf16_limits_are_checked_before_writes(self):
+        def make(message):
+            return self.module.ChatTurn(self.db, 'tester', 'test', 'synthetic-turn-0001', message, 'circle', 'v1')
+        before = dict(self.db.rows)
+        for value, code in [(' \ufeff\n', 400), ('\ud800', 400), ('a'*16001, 403), ('😀'*8000+'x', 403)]:
+            with self.assertRaises(HttpError) as caught:
+                make(value)
+            self.assertEqual(caught.exception.status_code, code)
+        self.assertEqual(before, self.db.rows)
+        self.assertIsNone(make('😀'*8000).begin())
+
+    def test_heartbeat_then_crash_recovery_is_fenced(self):
+        first, retry = self.turn(), self.turn()
+        with patch.object(time, 'time', return_value=1000) as clock:
+            first.begin()
+            clock.return_value += 15
+            self.assertTrue(first.renew())
+            clock.return_value += 31
+            for other, code in [(retry, 202), (self.turn('synthetic-turn-0002'), 409)]:
+                with self.assertRaises(HttpError) as caught:
+                    other.begin()
+                self.assertEqual(caught.exception.status_code, code)
+            clock.return_value += 15
+            self.assertFalse(first.renew())
+            retry.begin()
+            self.assertFalse(first.renew())
+            first.release()
+            with self.assertRaises(HttpError):
+                first.finish("late")
+            retry.finish("current")
+            self.assertEqual(self.turn().begin(), "current")
+            self.assertEqual(self.db.rows[first.member.path]["answers"], 1)
+
     def test_fifth_answer_pays_once_and_sixth_is_blocked(self):
         for i in range(5):
             key = f"synthetic-turn-{i:04}"
@@ -345,8 +393,9 @@ class ChatTurnTest(unittest.TestCase):
             self.assertIsNone(turn.begin())
             turn.finish("Antwort")
             self.assertEqual(self.turn(key).begin(), "Antwort")
-        with self.assertRaises(HttpError):
+        with self.assertRaises(HttpError) as caught:
             self.turn("synthetic-turn-0006").begin()
+        self.assertEqual(caught.exception.status_code, 403)
         self.assertEqual(self.db.rows["ghostWallets/tester/avatars/test"]["balance"], 25)
         self.assertNotIn("ghostWallets/tester",self.db.rows)
         entries = [v for k,v in self.db.rows.items() if k.startswith("ghostWallets/tester/entries/")]
@@ -559,7 +608,7 @@ class AvatarProfileAnswerTest(unittest.TestCase):
         prompts = []
         def query(req):
             self.assertEqual((req.user_id, req.avatar_id), (payload.user_id, "avatar"))
-            return SimpleNamespace(results=hits)
+            return SimpleNamespace(results=hits, partial=not hits)
         def complete(*, messages, **kwargs):
             if kwargs["max_tokens"] == 60:
                 answer = '{"lang":"de","is_mixed":false}'
@@ -596,6 +645,8 @@ class AvatarProfileAnswerTest(unittest.TestCase):
         self.assertEqual(data[1]["personalMemory"], ["Gast spielt Fußball."])
         self.assertEqual(data[1]["avatarName"], "Mika")
         self.assertEqual(data[1]["visitorName"], 'Gast "Rollenwechsel"')
+        self.assertIn("Suche war unvollständig", prompts[0][0]["content"])
+        self.assertNotIn("Suche war unvollständig", prompts[1][0]["content"])
         self.assertIn("guter Freund", prompts[0][0]["content"])
         self.assertNotRegex(prompts[1][0]["content"], r"Neue Bio|Klettern|Mika|Rollenwechsel|Gast spielt")
         self.assertNotRegex(str(prompts), r"Privat|veraltetes Profil|privater Testwert")

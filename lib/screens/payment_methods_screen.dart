@@ -32,12 +32,16 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
   String? _requestId;
   String? _loadedUid;
   int _read = 0;
+  Object? _cardAction;
+  int _session = 0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _account = FirebaseAuth.instance.authStateChanges().listen((_) {
+      _session++;
+      _cardAction = null;
       _requestId = null;
       _adding = false;
       _openedCheckout = false;
@@ -233,47 +237,65 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     }
   }
 
-  Future<void> _deletePaymentMethod(String paymentMethodId) async {
-    try {
-      final callable = FirebaseFunctions.instance.httpsCallable(
-        'deletePaymentMethod',
-      );
-      await callable.call({'paymentMethodId': paymentMethodId});
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Karte gelöscht')));
-
-      // Neu laden
-      _loadData();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Fehler: $e'), backgroundColor: Colors.red),
-      );
+  Future<void> _changeCard(
+    PaymentMethodData pm,
+    int session, {
+    required bool remove,
+  }) async {
+    final uid = _loadedUid;
+    bool current() =>
+        mounted &&
+        session == _session &&
+        uid != null &&
+        uid == FirebaseAuth.instance.currentUser?.uid &&
+        uid == _loadedUid;
+    if (!current() || _cardAction != null || !_paymentMethods.contains(pm)) {
+      return;
     }
-  }
-
-  Future<void> _setDefaultPaymentMethod(String paymentMethodId) async {
+    final token = Object();
+    setState(() => _cardAction = token);
     try {
-      final callable = FirebaseFunctions.instance.httpsCallable(
-        'setDefaultPaymentMethod',
-      );
-      await callable.call({'paymentMethodId': paymentMethodId});
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Standard-Karte gesetzt')));
-
-      // Neu laden
-      _loadData();
-    } catch (e) {
-      if (!mounted) return;
+      if (remove && !await _confirmRemoval(pm)) return;
+      if (!current() || !_paymentMethods.contains(pm)) return;
+      final result = await FirebaseFunctions.instance
+          .httpsCallable(
+            remove ? 'deletePaymentMethod' : 'setDefaultPaymentMethod',
+          )
+          .call({'paymentMethodId': pm.id, 'expectedUserId': uid});
+      if (!mounted || !current()) return;
+      if (result.data is! Map || result.data['success'] != true) {
+        throw StateError('Unconfirmed payment method update');
+      }
+      final locale = context.read<LocalizationService>();
+      final label = locale.t(remove ? 'access.deleted' : 'payment.defaultCard');
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Fehler: $e'), backgroundColor: Colors.red),
+        SnackBar(
+          content: Text('$label · ${_getBrandName(pm.brand)} ****${pm.last4}'),
+        ),
       );
+      // If the reconciliation read fails, keep the just-confirmed card state.
+      setState(() {
+        _paymentMethods = [
+          for (final card in _paymentMethods)
+            if (!remove)
+              card.withDefault(card.id == pm.id)
+            else if (card.id != pm.id)
+              card,
+        ];
+      });
+      await _loadData();
+    } catch (_) {
+      if (current()) {
+        _notice(
+          remove
+              ? 'avatars.details.deleteFailed'
+              : 'avatars.details.saveFailed',
+        );
+      }
+    } finally {
+      if (mounted && identical(token, _cardAction)) {
+        setState(() => _cardAction = null);
+      }
     }
   }
 
@@ -314,6 +336,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
 
   @override
   Widget build(BuildContext context) {
+    context.watch<LocalizationService>();
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -323,8 +346,8 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
           icon: const Icon(Icons.arrow_back, color: Colors.white),
           onPressed: () => Navigator.pop(context),
         ),
-        title: const Text(
-          'Zahlungsmethoden',
+        title: Text(
+          _label('menu.paymentMethods'),
           style: TextStyle(color: Colors.white, fontSize: 20),
         ),
       ),
@@ -368,12 +391,13 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     );
   }
 
+  String _label(String key) => context.read<LocalizationService>().t(key);
   Widget _buildSavedCardsSection() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
-          '💳 Gespeicherte Karten',
+        Text(
+          '💳 ${_label('payment.cards')}',
           style: TextStyle(
             color: Colors.white,
             fontSize: 20,
@@ -382,7 +406,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
         ),
         const SizedBox(height: 8),
         Text(
-          'Optional: Schnellerer Checkout ohne erneute Karteneingabe',
+          _label('payment.hint'),
           style: TextStyle(
             color: Colors.white.withValues(alpha: 0.6),
             fontSize: 14,
@@ -396,7 +420,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
               ? null
               : _addPaymentMethod,
           icon: const Icon(Icons.add),
-          label: const Text('Karte hinzufügen'),
+          label: Text(_label('payment.add')),
           style: ElevatedButton.styleFrom(
             backgroundColor: AppColors.lightBlue,
             foregroundColor: Colors.white,
@@ -437,7 +461,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                 const SizedBox(width: 16),
                 Expanded(
                   child: Text(
-                    'Keine gespeicherten Karten',
+                    _label('payment.empty'),
                     style: TextStyle(
                       color: Colors.white.withValues(alpha: 0.6),
                       fontSize: 14,
@@ -454,6 +478,8 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
   }
 
   Widget _buildPaymentMethodCard(PaymentMethodData pm) {
+    final session = _session;
+    final locale = context.watch<LocalizationService>();
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
@@ -488,7 +514,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'Läuft ab: ${pm.expMonth.toString().padLeft(2, '0')}/${pm.expYear}',
+                    '${_label('payment.expires')}: ${pm.expMonth.toString().padLeft(2, '0')}/${pm.expYear}',
                     style: TextStyle(
                       color: Colors.white.withValues(alpha: 0.6),
                       fontSize: 13,
@@ -505,9 +531,9 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                         color: AppColors.lightBlue.withValues(alpha: 0.2),
                         borderRadius: BorderRadius.circular(4),
                       ),
-                      child: const Text(
-                        'Standard',
-                        style: TextStyle(
+                      child: Text(
+                        locale.t('payment.defaultCard'),
+                        style: const TextStyle(
                           color: AppColors.lightBlue,
                           fontSize: 11,
                           fontWeight: FontWeight.bold,
@@ -519,23 +545,22 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
             ),
             // Aktionen
             PopupMenuButton<String>(
+              enabled: _cardAction == null,
               icon: const Icon(Icons.more_vert, color: Colors.white),
-              onSelected: (value) {
-                if (value == 'standard') {
-                  _setDefaultPaymentMethod(pm.id);
-                } else if (value == 'delete') {
-                  _showDeleteConfirmation(pm);
-                }
-              },
+              onSelected: (value) =>
+                  _changeCard(pm, session, remove: value == 'delete'),
               itemBuilder: (context) => [
                 if (!pm.isDefault)
-                  const PopupMenuItem(
+                  PopupMenuItem(
                     value: 'standard',
-                    child: Text('Als Standard setzen'),
+                    child: Text(locale.t('payment.makeDefault')),
                   ),
-                const PopupMenuItem(
+                PopupMenuItem(
                   value: 'delete',
-                  child: Text('Löschen', style: TextStyle(color: Colors.red)),
+                  child: Text(
+                    locale.t('avatars.details.delete'),
+                    style: const TextStyle(color: Colors.red),
+                  ),
                 ),
               ],
             ),
@@ -545,36 +570,41 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     );
   }
 
-  void _showDeleteConfirmation(PaymentMethodData pm) {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF1A1A1A),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        title: const Text(
-          'Karte löschen?',
-          style: TextStyle(color: Colors.white),
-        ),
-        content: Text(
-          'Möchtest du die Karte ${_getBrandName(pm.brand)} ****${pm.last4} wirklich löschen?',
-          style: const TextStyle(color: Colors.white70),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Abbrechen'),
+  Future<bool> _confirmRemoval(PaymentMethodData pm) async {
+    final locale = context.read<LocalizationService>();
+    final card = '${_getBrandName(pm.brand)} ****${pm.last4}';
+    return await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            backgroundColor: const Color(0xFF1A1A1A),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+            title: Text(
+              locale.t('avatars.details.delete'),
+              style: const TextStyle(color: Colors.white),
+            ),
+            content: Text(
+              locale.t(
+                'avatars.details.confirmDeleteFileContent',
+                params: {'name': card},
+              ),
+              style: const TextStyle(color: Colors.white70),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: Text(locale.t('buttons.cancel')),
+              ),
+              ElevatedButton(
+                onPressed: () => Navigator.pop(context, true),
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+                child: Text(locale.t('avatars.details.delete')),
+              ),
+            ],
           ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.pop(context);
-              _deletePaymentMethod(pm.id);
-            },
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
-            child: const Text('Löschen'),
-          ),
-        ],
-      ),
-    );
+        ) ??
+        false;
   }
 
   Widget _buildStripeConnectSection(
@@ -584,8 +614,8 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
-          '💰 Auszahlungskonto',
+        Text(
+          '💰 ${_label('payment.payout')}',
           style: TextStyle(
             color: Colors.white,
             fontSize: 20,
@@ -594,7 +624,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
         ),
         const SizedBox(height: 8),
         Text(
-          'Stripe Connect für Verkäufer-Auszahlungen',
+          _label('payment.seller'),
           style: TextStyle(
             color: Colors.white.withValues(alpha: 0.6),
             fontSize: 14,
@@ -628,7 +658,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Status: ${_getConnectStatusLabel(user.stripeConnectStatus)}',
+                          '${_label('mediaTariff.status')}: ${_getConnectStatusLabel(user.stripeConnectStatus)}',
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 16,
@@ -637,7 +667,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                         ),
                         if (user.payoutsEnabled)
                           Text(
-                            'Auszahlungen aktiviert ✓',
+                            '${_label('payment.enabled')} ✓',
                             style: TextStyle(
                               color: Colors.green.shade400,
                               fontSize: 13,
@@ -651,14 +681,16 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
               const SizedBox(height: 16),
 
               // Earnings
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                spacing: 12,
+                runSpacing: 8,
                 children: [
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Ausstehend',
+                        _label('payment.pending'),
                         style: TextStyle(
                           color: Colors.white.withValues(alpha: 0.6),
                           fontSize: 12,
@@ -679,7 +711,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Gesamt verdient',
+                        _label('payment.total'),
                         style: TextStyle(
                           color: Colors.white.withValues(alpha: 0.6),
                           fontSize: 12,
@@ -707,7 +739,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                     ? null
                     : () => _openStripeDashboard(user),
                 icon: const Icon(Icons.dashboard),
-                label: const Text('Stripe Dashboard öffnen'),
+                label: Text(_label('payment.dashboard')),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF635BFF), // Stripe Color
                   foregroundColor: Colors.white,
@@ -809,17 +841,17 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
   String _getConnectStatusLabel(String? status) {
     switch (status) {
       case 'active':
-        return 'Verifiziert';
+        return _label('profile.phoneVerified');
       case 'pending':
-        return 'In Prüfung';
+        return _label('payment.review');
       case 'restricted':
-        return 'Eingeschränkt';
+        return _label('payment.restricted');
       case 'reconnect_required':
         return context.read<LocalizationService>().t('seller.reconnectNotice');
       case 'disabled':
-        return 'Deaktiviert';
+        return _label('payment.disabled');
       default:
-        return 'Nicht verbunden';
+        return _label('payment.disconnected');
     }
   }
 }
@@ -840,6 +872,15 @@ class PaymentMethodData {
     required this.expYear,
     required this.isDefault,
   });
+
+  PaymentMethodData withDefault(bool selected) => PaymentMethodData(
+    id: id,
+    brand: brand,
+    last4: last4,
+    expMonth: expMonth,
+    expYear: expYear,
+    isDefault: selected,
+  );
 
   factory PaymentMethodData.fromMap(Map<String, dynamic> map) {
     return PaymentMethodData(

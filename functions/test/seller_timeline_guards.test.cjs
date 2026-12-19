@@ -23,6 +23,18 @@ test('the disconnect callable rejects old, mixed or cross-user requests before p
   assert.equal(key.mock.callCount(),0);
 });
 
+test('card actions reject stale or absent account confirmations before provider access',async t=>{
+  const {deletePaymentMethod,setDefaultPaymentMethod}=require('../lib/paymentMethods');
+  const key=t.mock.method(require('../lib/stripeEnvironment'),'stripeKey',()=>assert.fail('provider access'));
+  for (const action of [deletePaymentMethod,setDefaultPaymentMethod]) {
+    for (const expectedUserId of [undefined, 'other']) {
+      await assert.rejects(action.run({expectedUserId,paymentMethodId:'pm_test'},{auth:{uid:'seller'}}),
+        {code:'failed-precondition'});
+    }
+  }
+  assert.equal(key.mock.callCount(),0);
+});
+
 test('disconnect requests recheck erasure and seller identity across both provider calls',async t=>{
   const {requestSellerDisconnect}=require('../lib/stripeConnect');
   const db=app.firestore(),context={auth:{uid:'seller'}};
@@ -40,6 +52,8 @@ test('disconnect requests recheck erasure and seller identity across both provid
     update(ref,data){
       assert.equal(ref.path,'users/seller');
       assert.equal(data.sellerDisconnectRequested,true);
+      assert.equal(data.sellerDisconnectRequestedAccountId,'acct_test');
+      assert.ok(data.sellerDisconnectRequestedAt);
       events.push('local');
     }
   };
@@ -58,11 +72,15 @@ test('disconnect requests recheck erasure and seller identity across both provid
     }}};
   });
   for(const [name,expected] of [
+    ['missing',[]],['wrong user',[]],['wrong account',[]],
     ['reserved',[]],['erasing',[]],['during lookup',['lookup']],['recreated',['lookup']],
     ['during metadata',['lookup','metadata']],['active',['lookup','metadata','local']]
   ]){
     phase=name;erasing=name==='erasing';createdAt=admin.firestore.Timestamp.fromMillis(1000);events=[];
-    const request=requestSellerDisconnect.run({},context);
+    const request=requestSellerDisconnect.run(phase==='missing'?{}:{
+      expectedUserId:phase==='wrong user'?'other':'seller',
+      accountId:phase==='wrong account'?'acct_old':'acct_test',
+    },context);
     if(phase==='active')assert.deepEqual(await request,{ok:true});
     else await assert.rejects(request,{code:'failed-precondition'});
     assert.deepEqual(events,expected,phase);

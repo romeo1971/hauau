@@ -151,7 +151,7 @@ test('reload position accepts a pause or a reachable loop but rejects a restart 
 });
 
 test(`local ${opera?'Opera':'Chrome'} keeps the public Explore video visible on warm reload`, {
-  timeout: background ? 170000 : process.env.HAUAU_LOOP === '1' ? 45000 : 25000,
+  timeout: process.env.HAUAU_ALL_GUESTS === '1' ? 900000 : background ? 170000 : process.env.HAUAU_LOOP === '1' ? 45000 : 25000,
   skip:!opera && process.env.HAUAU_LOCAL_CHROME !== '1'
 }, async t => {
   assert.ok(!(delayGuestVideo && delayNeighbor),'Delay the initial video and the neighbor in separate runs');
@@ -178,12 +178,13 @@ test(`local ${opera?'Opera':'Chrome'} keeps the public Explore video visible on 
     await exit;
     await fs.rm(profile,{recursive:true,force:true,maxRetries:3});
   });
+  let observe;
   const calls = new Map(), frames = [], decoders = new Set();
   let id = 0, sessionId, buffer = '', start;
-  function send(method,params={}) {
+  function send(method,params={},channel=sessionId) {
     const call = Promise.withResolvers();
     calls.set(++id,call);
-    child.stdio[3].write(JSON.stringify({id,method,params,sessionId})+'\0');
+    child.stdio[3].write(JSON.stringify({id,method,params,sessionId:channel??undefined})+'\0');
     return call.promise;
   }
   child.stdio[4].setEncoding('utf8').on('data', chunk => {
@@ -191,6 +192,7 @@ test(`local ${opera?'Opera':'Chrome'} keeps the public Explore video visible on 
     buffer = packets.pop();
     for (const packet of packets) {
       const msg = JSON.parse(packet);
+      observe?.(msg);
       if (msg.id) {
         const call = calls.get(msg.id);
         calls.delete(msg.id);
@@ -231,6 +233,8 @@ test(`local ${opera?'Opera':'Chrome'} keeps the public Explore video visible on 
   sessionId = (await send('Target.attachToTarget',{targetId:target.targetId,flatten:true})).sessionId;
   t.diagnostic(config.build+' '+(await send('Browser.getVersion')).product);
   await send('Page.enable');
+  if(process.env.HAUAU_ALL_GUESTS==='1')
+    return require('./support/guest_directory.cjs')(t,url,send,fn=>observe=fn);
   await send('Page.bringToFront');
   if (opera) {
     await send('Media.enable').catch(()=>t.diagnostic('Media decoder inspection unavailable'));

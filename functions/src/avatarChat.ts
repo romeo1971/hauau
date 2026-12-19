@@ -120,6 +120,7 @@ export const avatarChat = onRequest({
   }
 
   let turn: Awaited<ReturnType<typeof beginChatTurn>> | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
   try {
     const { message, avatarId, userId, room, turnId } = (req.body || {}) as {
       turnId?: string;
@@ -152,6 +153,18 @@ export const avatarChat = onRequest({
       res.status(200).json({...turn.replay,avatarId,turnId});
       return;
     }
+    const active = turn;
+    let renewing = false;
+    const deadline = Date.now() + 15 * 60_000;
+    heartbeat = setInterval(async () => {
+      if (renewing) return;
+      renewing = true;
+      try {
+        if (Date.now() >= deadline || !await active.renew()) clearInterval(heartbeat);
+      } catch {
+        // A failed refresh cannot grant a claim. Finish rechecks both owners.
+      } finally { renewing = false; }
+    }, 15_000);
     const rag = new RAGService();
     const response = await rag.generateAvatarResponse({
       query: message,
@@ -200,5 +213,7 @@ export const avatarChat = onRequest({
     }
     console.warn('Chat generation failed');
     res.status(500).json({ error: 'Chat-Verarbeitung fehlgeschlagen' });
+  } finally {
+    clearInterval(heartbeat);
   }
 });

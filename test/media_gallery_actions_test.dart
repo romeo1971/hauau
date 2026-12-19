@@ -6,6 +6,7 @@ import 'package:sunriza26/models/playlist_media_links.dart';
 import 'package:sunriza26/services/doc_thumb_service.dart';
 import 'package:sunriza26/services/media_service.dart';
 import 'package:sunriza26/widgets/media/gallery_audio_controls.dart';
+import 'package:sunriza26/widgets/media/gallery_network_thumbnail.dart';
 
 // Only the transaction reads the reference in this in-memory test.
 // ignore: subtype_of_sealed_class
@@ -29,7 +30,49 @@ class _ProfileTransaction extends Fake implements Transaction {
   ) async => _ProfileSnapshot(fields) as DocumentSnapshot<T>;
 }
 
+class _PendingStream extends ImageStreamCompleter {}
+
+class _PendingThumbnail extends GalleryNetworkThumbnail {
+  _PendingThumbnail()
+    : super(null, 'image', 'photo', 'https://example.invalid/imageThumbnail');
+  int loads = 0;
+  @override
+  ImageStreamCompleter loadImage(
+    GalleryNetworkThumbnail key,
+    ImageDecoderCallback decode,
+  ) {
+    loads++;
+    return _PendingStream();
+  }
+}
+
 void main() {
+  testWidgets('a second viewer cannot reuse a pending private image', (
+    tester,
+  ) async {
+    final provider = _PendingThumbnail();
+    final first = provider.resolve(ImageConfiguration.empty);
+    final second = provider.resolve(ImageConfiguration.empty);
+    expect(provider.loads, 2);
+    expect(second.completer, isNot(same(first.completer)));
+    expect(imageCache.containsKey(provider), isFalse);
+  });
+
+  test('thumbnail authorization is bound to the exact project and route', () {
+    bool managed(String url) =>
+        GalleryNetworkThumbnail.managed(Uri.parse(url), 'hauau-dev');
+    const host = 'us-central1-hauau-dev.cloudfunctions.net';
+    expect(managed('https://$host/imageThumbnail?file=test'), isTrue);
+    expect(managed('https://$host/other'), isFalse);
+    expect(managed('http://$host/imageThumbnail'), isFalse);
+    expect(managed('https://$host.example.invalid/imageThumbnail'), isFalse);
+    expect(
+      managed(
+        'https://us-central1-hauau-prod.cloudfunctions.net/imageThumbnail',
+      ),
+      isFalse,
+    );
+  });
   const image = AvatarMedia(
     id: 'old',
     firestoreDocumentId: 'same',

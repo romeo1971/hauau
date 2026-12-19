@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:http/http.dart' as http;
@@ -14,9 +15,53 @@ class GalleryNetworkThumbnail extends ImageProvider<GalleryNetworkThumbnail> {
     this.mediaId,
     this.url, {
     this.compact = false,
+    this.owner,
   });
 
-  final AvatarSectionSession visit;
+  final AvatarSectionSession? visit;
+  final User? owner;
+
+  static bool managed(Uri uri, String project) =>
+      uri.scheme == 'https' &&
+      uri.hasAuthority &&
+      uri.origin == 'https://us-central1-$project.cloudfunctions.net' &&
+      uri.userInfo.isEmpty &&
+      uri.path == '/imageThumbnail';
+
+  static ImageProvider forViewer(String url) {
+    if (!url.contains('/imageThumbnail?')) return NetworkImage(url);
+    return forOwner(
+      url,
+      Uri.tryParse(url)?.queryParameters['image'] ?? '',
+      null,
+    );
+  }
+
+  static ImageProvider forOwner(
+    String url,
+    String id,
+    AvatarSectionSession? session, {
+    bool compact = false,
+  }) {
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        !uri.hasAuthority ||
+        uri.path != '/imageThumbnail') {
+      return NetworkImage(url);
+    }
+    final auth = FirebaseAuth.instance;
+    if (!managed(uri, auth.app.options.projectId)) return NetworkImage(url);
+    return GalleryNetworkThumbnail(
+      session,
+      'image',
+      id,
+      url,
+      compact: compact,
+      owner: auth.currentUser,
+    );
+  }
+
   final String type;
   final String mediaId;
   final String url;
@@ -26,17 +71,38 @@ class GalleryNetworkThumbnail extends ImageProvider<GalleryNetworkThumbnail> {
   bool operator ==(Object other) =>
       other is GalleryNetworkThumbnail &&
       other.visit == visit &&
+      other.owner == owner &&
       other.type == type &&
       other.mediaId == mediaId &&
       other.url == url &&
       other.compact == compact;
 
   @override
-  int get hashCode => Object.hash(visit, type, mediaId, url, compact);
+  int get hashCode => Object.hash(visit, owner, type, mediaId, url, compact);
 
   @override
   Future<GalleryNetworkThumbnail> obtainKey(ImageConfiguration configuration) =>
       SynchronousFuture(this);
+
+  @override
+  void resolveStreamForKey(
+    ImageConfiguration configuration,
+    ImageStream stream,
+    GalleryNetworkThumbnail key,
+    ImageErrorListener handleError,
+  ) {
+    if (visit != null) {
+      super.resolveStreamForKey(configuration, stream, key, handleError);
+      return;
+    }
+    // A second view must authorize its own request even while the first
+    // image is live or pending. A session already supplies that boundary.
+    if (stream.completer == null) {
+      stream.setCompleter(
+        loadImage(key, PaintingBinding.instance.instantiateImageCodecWithSize),
+      );
+    }
+  }
 
   @override
   ImageStreamCompleter loadImage(
@@ -46,20 +112,39 @@ class GalleryNetworkThumbnail extends ImageProvider<GalleryNetworkThumbnail> {
 
   Future<ui.Codec> _load(ImageDecoderCallback decode) async {
     try {
-      final data = await visit.preview<Uint8List>(
-        [type, mediaId, compact ? 'grid-image' : 'image', url],
-        () async {
-          final response = await http.get(Uri.parse(url));
-          if (response.statusCode != 200) {
-            throw StateError('Thumbnail unavailable');
+      Future<Uint8List> fetch() async {
+        final uri = Uri.parse(url);
+        final user = owner;
+        final headers = <String, String>{};
+        if (user != null &&
+            managed(uri, FirebaseAuth.instance.app.options.projectId)) {
+          final token = await user.getIdToken();
+          if (token == null || FirebaseAuth.instance.currentUser != user) {
+            throw StateError('Session changed');
           }
-          final bytes = response.bodyBytes;
-          if (compact && bytes.length > 4 * 1024 * 1024) {
-            return _createThumbnail(bytes);
-          }
-          return bytes;
-        },
-      );
+          headers['Authorization'] = 'Bearer $token';
+        }
+        final response = await http.get(uri, headers: headers);
+        if (response.statusCode != 200 ||
+            (user != null && FirebaseAuth.instance.currentUser != user)) {
+          throw StateError('Thumbnail unavailable');
+        }
+        final bytes = response.bodyBytes;
+        if (compact && bytes.length > 4 * 1024 * 1024) {
+          return _createThumbnail(bytes);
+        }
+        return bytes;
+      }
+
+      final session = visit;
+      final data = session == null
+          ? await fetch()
+          : await session.preview<Uint8List>([
+              type,
+              mediaId,
+              compact ? 'grid-image' : 'image',
+              url,
+            ], fetch);
       if (data == null) throw StateError('Thumbnail unavailable');
       return decode(await ui.ImmutableBuffer.fromUint8List(data));
     } catch (_) {

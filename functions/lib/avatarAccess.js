@@ -200,21 +200,54 @@ function visibleMedia(avatar) {
     const data = avatar.data();
     const images = Array.isArray(data.imageUrls) ? data.imageUrls : [];
     const cover = data.avatarImageUrl || images[0];
-    return [...new Set([cover, ...images.filter(url => { var _a, _b; return ((_b = (_a = data.imageTimeline) === null || _a === void 0 ? void 0 : _a.explorerVisible) === null || _b === void 0 ? void 0 : _b[url]) === true; }), (_a = data.training) === null || _a === void 0 ? void 0 : _a.heroVideoUrl])]
-        .filter((url) => typeof url === 'string' && !!url)
-        .flatMap(url => {
-        var _a;
+    const hero = (_a = data.training) === null || _a === void 0 ? void 0 : _a.heroVideoUrl;
+    const visible = images.filter(url => { var _a, _b; return ((_b = (_a = data.imageTimeline) === null || _a === void 0 ? void 0 : _a.explorerVisible) === null || _b === void 0 ? void 0 : _b[url]) === true; });
+    const media = new Map();
+    for (const url of new Set([cover, ...visible, hero])) {
+        if (typeof url !== 'string' || !url)
+            continue;
         const path = (0, mediaDeletion_1.storageObjectPath)(url, admin.storage().bucket().name);
         if (!(path === null || path === void 0 ? void 0 : path.startsWith('avatars/' + avatar.id + '/')))
-            return [];
-        return [{ path, key: (0, mediaPricing_1.mediaKey)([path]), type: url === ((_a = data.training) === null || _a === void 0 ? void 0 : _a.heroVideoUrl) ? 'video' : 'image' }];
-    });
+            continue;
+        // HTTPS and gs:// can name the same object. Match the file identity
+        // used by mediaKey, retaining the video's role and the original order.
+        if (!media.has(path) || url === hero) {
+            media.set(path, { path, key: (0, mediaPricing_1.mediaKey)([path]), type: url === hero ? 'video' : 'image' });
+        }
+    }
+    return [...media.values()];
 }
-function selectedMedium(media, key) {
+function selectedMedium(media, key, version) {
     const item = media.find(row => row.key === key);
     if (!item)
         throw denied();
-    return { state: 'media', path: item.path };
+    return { state: 'media', path: item.path, cacheVersion: item.type === 'video' ? version : undefined };
+}
+// Firestore rules deny all client access to this project-local root.
+// Share only the root lookup across requests, never the media grant or derived key.
+const videoRoots = new WeakMap();
+function videoRoot(db) {
+    const cached = videoRoots.get(db);
+    if (cached)
+        return cached;
+    const ref = db.doc('serverSecrets/privateVideoCacheV1');
+    const pending = db.runTransaction(async (tx) => {
+        const doc = await tx.get(ref);
+        if (!doc.exists) {
+            const root = (0, crypto_1.randomBytes)(32);
+            tx.create(ref, { root });
+            return root;
+        }
+        const root = doc.get('root');
+        if (!Buffer.isBuffer(root) || root.length !== 32)
+            throw new Error('Invalid video cache root');
+        return root;
+    }).catch(error => {
+        videoRoots.delete(db);
+        throw error;
+    });
+    videoRoots.set(db, pending);
+    return pending;
 }
 async function privateSearch(db, query, uid) {
     const term = normalizeAvatarName(query);
@@ -277,7 +310,7 @@ exports.indexPrivateAvatarNames = (0, firestore_2.onDocumentWritten)({ document:
     });
 });
 exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ auth, data }) => {
-    var _a, _b;
+    var _a, _b, _c;
     const db = admin.firestore();
     const uid = ((_a = auth === null || auth === void 0 ? void 0 : auth.token.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) !== 'anonymous' ? auth === null || auth === void 0 ? void 0 : auth.uid : undefined;
     const action = data === null || data === void 0 ? void 0 : data.action;
@@ -440,7 +473,7 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
             return { state: 'granted', ...(passwordless && { passwordless: true }) };
         const media = visibleMedia(avatar);
         if (action === 'media')
-            return selectedMedium(media, data.key);
+            return selectedMedium(media, data.key, version);
         const gallery = { state: 'granted', name: passwordless && !owner ? guestGalleryName(avatar) : label(avatar),
             bio: avatar.get('shortBio') || '', greeting: avatar.get('greetingText') || '',
             media: media.map(({ key, type }) => ({ key, type })), version, isOwner: owner, ...(passwordless && { passwordless: true }) };
@@ -472,11 +505,24 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
         const offset = (_b = data.offset) !== null && _b !== void 0 ? _b : 0, length = Number(meta.size);
         if (!Number.isSafeInteger(offset) || offset < 0 || offset >= length || (offset > 0 && data.generation !== meta.generation))
             throw invalid();
+        const info = { length, generation: meta.generation, mime: meta.contentType };
+        if (offset === 0 && data.videoCache === true && uid && result.cacheVersion &&
+            ((_c = meta.contentType) === null || _c === void 0 ? void 0 : _c.startsWith('video/')) && meta.generation) {
+            try {
+                const scope = ['private-video-v1', file.bucket.name, uid, ref.id, file.name, data.key,
+                    String(meta.generation), result.cacheVersion];
+                info.videoCacheKey = (0, crypto_1.createHmac)('sha256', await videoRoot(db)).update(JSON.stringify(scope)).digest('base64');
+            }
+            catch (_d) {
+                // Keep playback available. Do not log the key, media path or viewer.
+                console.warn('avatarAccess: private video cache key unavailable');
+            }
+        }
         if (offset === 0 && typeof data.knownGeneration === 'string' && data.knownGeneration === String(meta.generation)) {
-            return { unchanged: true, length, generation: meta.generation, mime: meta.contentType };
+            return { unchanged: true, ...info };
         }
         const [chunk] = await file.bucket.file(file.name, { generation: meta.generation }).download({ start: offset, end: Math.min(length - 1, offset + 1024 * 1024 - 1), validation: false });
-        return { bytes: chunk.toString('base64'), length, generation: meta.generation, mime: meta.contentType };
+        return { bytes: chunk.toString('base64'), ...info };
     }
     return result;
 });

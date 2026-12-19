@@ -111,7 +111,7 @@ test('server-managed profile bindings are reserved on creation and update', asyn
   const user = {};
   await signIn(user);
   const path = 'users/' + user.uid;
-  for (const fields of [{isAdmin:true},{stripeCustomerId:'test_customer'},{stripeConnectAccountId:'test_account'}]) {
+  for (const fields of [{isAdmin:true},{stripeCustomerId:'test_customer'},{stripeConnectAccountId:'test_account'},{sellerDisconnectRequestedAccountId:'test_account'}]) {
     assert.equal(await status(user, 'PATCH', path, fields),403);
   }
   assert.equal(await status(user, 'PATCH', path, {displayName:'Local fixture'}),200);
@@ -346,6 +346,12 @@ test('an owner may create, edit and delete each kind of medium; foreign mappings
     assert.equal(await status(reader,'GET',path),403);
     assert.equal(await status(reader,'DELETE',path),403);
     assert.equal(await status(owner,'PATCH',path,{price:2,currency:'EUR',isFree:false}),403,'legacy media needs a sale-rights declaration');
+    if (collection==='images') {
+      for (const key of ['thumbnailLocator','thumbnailSource']) {
+        assert.equal(await status(owner,'PATCH',path+'?updateMask.fieldPaths='+key,{[key]:'untrusted'}),403);
+        assert.equal((await writeAsOwner(...declaredMediaWrites(path+'-forged','other',1,{[key]:'untrusted'}))).status,403);
+      }
+    }
     assert.equal(await status(owner,'DELETE',path),200);
     assert.equal(await status(owner,'PATCH',path,{url:'restored'}),403);
     const name='projects/'+project+'/databases/(default)/documents/'+path;

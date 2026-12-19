@@ -122,6 +122,12 @@ function validKey(value) {
 const searchCollection = 'publicAvatarNameSearch';
 const nameFields = ['isPublic', 'deleting', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic', 'nickname', 'nicknamePublic', 'userId', 'imageUrls', 'avatarImageUrl'];
 const pageSize = 50;
+// A fresh directory read still authorizes each row. Reuse bytes only for
+// the same Firestore document version, even if a different avatar changed.
+function mediaVersion(doc) {
+    const stamp = doc.updateTime;
+    return stamp ? { mediaVersion: `${stamp.seconds}:${stamp.nanoseconds}` } : {};
+}
 async function visibleProfiles(docs, includeHeroDurations = false, includeFeedVideo = false) {
     const deadlines = await (0, avatarPublication_1.privateChatDeadlines)(docs);
     return docs.flatMap(doc => {
@@ -130,7 +136,7 @@ async function visibleProfiles(docs, includeHeroDurations = false, includeFeedVi
             return [];
         const profile = projectPublicAvatar(doc.id, doc.data(), includeHeroDurations);
         const privateChatForMs = Math.max(0, ((_a = deadlines.get(doc.get('userId'))) !== null && _a !== void 0 ? _a : 0) - Date.now());
-        return profile ? [{ ...profile, privateChatForMs,
+        return profile ? [{ ...profile, privateChatForMs, ...(includeFeedVideo && mediaVersion(doc)),
                 ...(includeFeedVideo && profile.hasFeedVideo && { feedVideoUrl: doc.get('training.heroVideoUrl') }),
             }] : [];
     });
@@ -281,7 +287,7 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
             const live = docs.filter(avatarPublication_1.isLiveAvatar);
             const owners = await (0, stripeAccountOwner_1.activeAccountOwners)(db, live.map(doc => doc.get('userId')), tx);
             const items = live.filter(doc => owners.has(doc.get('userId'))).map(doc => {
-                const row = projectPublicAvatar(doc.id, doc.data(), true);
+                const row = { ...projectPublicAvatar(doc.id, doc.data(), true), ...mediaVersion(doc) };
                 return row.hasFeedVideo ? { ...row, feedVideoUrl: doc.get('training.heroVideoUrl') } : row;
             });
             return { revision: stamp ? stamp.seconds + ':' + stamp.nanoseconds : null, items };
@@ -324,7 +330,7 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
             const items = docs.map(doc => {
                 if (!(0, avatarPublication_1.isLiveAvatar)(doc) || !owners.has(doc.get('userId')))
                     return null;
-                const profile = projectPublicAvatar(doc.id, doc.data(), true);
+                const profile = { ...projectPublicAvatar(doc.id, doc.data(), true), ...mediaVersion(doc) };
                 return profile.hasFeedVideo
                     ? { ...profile, feedVideoUrl: doc.get('training.heroVideoUrl') }
                     : profile;
@@ -356,7 +362,7 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
             privateFavorite && uid && source.userId !== uid
                 ? avatars.firestore.getAll((0, avatarAccess_1.memberRef)(doc, uid), doc.ref.collection('privateAccess').doc('password')) : null,
             !feedVideo && !playback && !data.favorite ? openGalleryIds([doc], uid) : null,
-            feedVideo ? [] : visibleProfiles([doc], true),
+            feedVideo ? [] : visibleProfiles([doc], true, !playback && !data.favorite && data.checkpointVersion === 1),
         ]);
         if (!owners.has(source.userId) || (favoriteReader && !owners.has(favoriteReader))) {
             return { items: [], next: null, ...checkpoint };

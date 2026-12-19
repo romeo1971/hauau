@@ -296,8 +296,9 @@ Iterable<String> memberHomeNeighborIds(
   List<AvatarData> directory,
   Iterable<String> owned,
   Iterable<String> favorites,
-  String? selected,
-) {
+  String? selected, {
+  bool preferPrevious = false,
+}) {
   final origin = selected ?? directory.firstOrNull?.id;
   final nearby = <String>[];
   var index = -1;
@@ -307,5 +308,5 @@ Iterable<String> memberHomeNeighborIds(
     if (index >= 0 && nearby.length - index > feedHeroLookahead) break;
     if (index < 0 && nearby.length > feedHeroLookahead) nearby.removeAt(0);
   }
-  return homeFeedNeighbors(nearby, index);
+  return homeFeedNeighbors(nearby, index, preferPrevious: preferPrevious);
 }

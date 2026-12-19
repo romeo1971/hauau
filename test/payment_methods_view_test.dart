@@ -157,6 +157,9 @@ class _Backend extends FirebaseFunctionsPlatform {
   bool fail = false;
   String? denial;
   Completer<dynamic>? delayedCards;
+  final changes = <String>[];
+  final actions = <dynamic>[];
+  Completer<dynamic>? cardWrite;
   final setups = <String>[];
   final disclosures = <Map<String, dynamic>>[];
   final onboarding = <Map<String, dynamic>>[];
@@ -173,6 +176,11 @@ class _Backend extends FirebaseFunctionsPlatform {
   ) => _Call(this, name, options);
   Future<dynamic> dispatch(String name, dynamic data) async {
     switch (name) {
+      case 'setDefaultPaymentMethod':
+      case 'deletePaymentMethod':
+        changes.add(name);
+        actions.add(data);
+        return cardWrite!.future;
       case 'disconnectSellerAccount':
         disconnects.add(Map<String, dynamic>.from(data as Map));
         if (data['previewAccountId'] != null) return {'action': action};
@@ -285,6 +293,9 @@ void main() {
     backend.fail = false;
     backend.denial = null;
     backend.delayedCards = null;
+    backend.changes.clear();
+    backend.actions.clear();
+    backend.cardWrite = Completer<dynamic>();
     backend.reads = 0;
     backend.receiptReads = 0;
     backend.disconnects.clear();
@@ -1013,7 +1024,7 @@ void main() {
           expect(find.text('other route'), findsOneWidget);
           await tester.binding.handlePopRoute();
         } else {
-          await tester.tap(find.text('Okay'));
+          await tester.tap(find.text('OK'));
         }
         await tester.pumpAndSettle();
         expect(find.text('Credits: 700'), findsNothing);
@@ -1064,6 +1075,68 @@ void main() {
       expect(profiles.documentReads, 0);
     },
   );
+
+  testWidgets('empty card list follows the active language without a refetch', (
+    tester,
+  ) async {
+    backend.cards.clear();
+    final loc = LocalizationService();
+    addTearDown(loc.dispose);
+    await tester.runAsync(() => loc.useLanguageCode('en'));
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: loc,
+        child: const MaterialApp(home: PaymentMethodsScreen()),
+      ),
+    );
+    auth.changes.add(auth.currentUser);
+    await tester.pumpAndSettle();
+    expect(find.text('No saved cards'), findsOneWidget);
+    final reads = backend.reads;
+    await tester.runAsync(() => loc.useLanguageCode('de'));
+    await tester.pumpAndSettle();
+    expect(find.text('Keine gespeicherten Karten'), findsOneWidget);
+    expect(backend.reads, reads);
+  });
+
+  for (final remove in [false, true]) {
+    testWidgets(
+      'card mutation locks immediately and ignores a late reply after account switch ($remove)',
+      (tester) async {
+        backend.cards.add('5555');
+        await show(tester);
+        final menu = find.byType(PopupMenuButton<String>).last;
+        final select = tester.widget<PopupMenuButton<String>>(menu).onSelected!;
+        final action = remove ? 'delete' : 'standard';
+        select(action);
+        select(action);
+        await tester.pumpAndSettle();
+        if (remove) {
+          expect(backend.changes, isEmpty);
+          expect(find.byType(AlertDialog), findsOneWidget);
+          await tester.tap(find.widgetWithText(ElevatedButton, 'Löschen'));
+          await tester.pumpAndSettle();
+        }
+        expect(backend.changes, [
+          remove ? 'deletePaymentMethod' : 'setDefaultPaymentMethod',
+        ]);
+        expect(backend.actions.single, {
+          'paymentMethodId': 'pm_5555',
+          'expectedUserId': 'seller',
+        });
+        expect(tester.widget<PopupMenuButton<String>>(menu).enabled, isFalse);
+        backend.cards = ['7777'];
+        auth.signIn('second');
+        await tester.pumpAndSettle();
+        final reads = backend.reads;
+        backend.cardWrite!.complete({'success': true});
+        await tester.pumpAndSettle();
+        expect(backend.reads, reads);
+        expect(find.byType(SnackBar), findsNothing);
+        expect(find.text('Visa ****7777'), findsOneWidget);
+      },
+    );
+  }
 
   testWidgets(
     'checkout cancellation preserves the existing card and a completed setup appears only after confirmation',

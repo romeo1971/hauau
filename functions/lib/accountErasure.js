@@ -378,7 +378,8 @@ async function finishAccount(uid) {
             'stripeConnectStatus', 'payoutsEnabled', 'isSeller', 'pendingEarnings', 'totalEarnings', 'credits', 'creditsPurchased',
             'creditsSpent', 'creditsEarned', 'creditsRemainder', 'redeemableCredits', 'creditsFrozen', 'payoutsFrozen',
             'pendingWithdrawal', 'sellerDebtCents', 'musicReserveSurplusMicros', 'creditsPurchasedRemainder',
-            'creditsSpentRemainder', 'creditsEarnedRemainder', 'sellerDisconnectRequested', 'sellerDisconnectRequestedAt', 'sellerDisconnecting'];
+            'creditsSpentRemainder', 'creditsEarnedRemainder', 'sellerDisconnectRequested', 'sellerDisconnectRequestedAt',
+            'sellerDisconnectRequestedAccountId', 'sellerDisconnecting'];
         const business = Object.fromEntries(fields.filter(k => person.get(k) != null).map(k => [k, person.get(k)]));
         if (fields.some(k => k !== 'walletVersion' && !!business[k]))
             tx.set(profile, business);

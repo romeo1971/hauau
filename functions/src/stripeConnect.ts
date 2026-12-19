@@ -136,6 +136,9 @@ async function handleAccountDeauthorized(accountId: string) {
       if (profile.get('stripeConnectAccountId') !== accountId) return;
       tx.delete(entry.ref.collection('sellerOnboarding').doc('disconnect'));
       tx.update(entry.ref, {isSeller: false, stripeConnectAccountId: null, stripeConnectStatus: 'disabled',
+        sellerDisconnectRequested:admin.firestore.FieldValue.delete(),
+        sellerDisconnectRequestedAt:admin.firestore.FieldValue.delete(),
+        sellerDisconnectRequestedAccountId:admin.firestore.FieldValue.delete(),
         stripeDirectChargeAccountId:admin.firestore.FieldValue.delete(),
         sellerDisconnecting:admin.firestore.FieldValue.delete(), payoutsEnabled: false, updatedAt: admin.firestore.FieldValue.serverTimestamp()});
     });
@@ -251,6 +254,9 @@ export const disconnectSellerAccount = functions
         tx.delete(lock);
         tx.set(sellerAccountBinding(accId),{uid:userId,status:'disconnected',disconnectedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
         tx.update(ref,{isSeller:false,stripeConnectAccountId:admin.firestore.FieldValue.delete(),stripeDirectChargeAccountId:admin.firestore.FieldValue.delete(),
+          sellerDisconnectRequested:admin.firestore.FieldValue.delete(),
+          sellerDisconnectRequestedAt:admin.firestore.FieldValue.delete(),
+          sellerDisconnectRequestedAccountId:admin.firestore.FieldValue.delete(),
           sellerDisconnecting:admin.firestore.FieldValue.delete(),stripeConnectStatus:'disabled',payoutsEnabled:false,
           updatedAt:admin.firestore.FieldValue.serverTimestamp()});
       });
@@ -267,17 +273,20 @@ export const disconnectSellerAccount = functions
  */
 export const requestSellerDisconnect = functions
   .region('us-central1')
-  .https.onCall(async (_data: any, context: functions.https.CallableContext) => {
+  .https.onCall(async (data: any, context: functions.https.CallableContext) => {
     if (!context.auth) {
       throw new functions.https.HttpsError('unauthenticated', 'Nutzer muss angemeldet sein');
     }
     const userId = context.auth.uid;
+    if (data?.expectedUserId !== userId || typeof data?.accountId !== 'string' || !data.accountId) {
+      throw new functions.https.HttpsError('failed-precondition','Confirm the current account.');
+    }
     try {
       const userRef = admin.firestore().collection('users').doc(userId);
       async function connection(tx: FirebaseFirestore.Transaction, initial?: FirebaseFirestore.DocumentSnapshot) {
         const profile = await tx.get(userRef);
         const id = profile.get('stripeConnectAccountId');
-        if (!profile.exists || typeof id !== 'string' || !id || await accountDeletionPending(tx,userId) ||
+        if (!profile.exists || id !== data.accountId || await accountDeletionPending(tx,userId) ||
             initial && (initial.get('stripeConnectAccountId') !== id || !profile.createTime?.isEqual(initial.createTime!))) {
           throw new functions.https.HttpsError('failed-precondition','Connection changed.');
         }
@@ -302,7 +311,7 @@ export const requestSellerDisconnect = functions
       }
       await userRef.firestore.runTransaction(async tx => {
         await connection(tx,initial);
-        tx.update(userRef,{sellerDisconnectRequested:true,
+        tx.update(userRef,{sellerDisconnectRequested:true,sellerDisconnectRequestedAccountId:accId,
           sellerDisconnectRequestedAt:admin.firestore.FieldValue.serverTimestamp()});
       });
       return { ok: true };

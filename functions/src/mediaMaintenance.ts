@@ -1,5 +1,6 @@
 import type { Bucket, File } from '@google-cloud/storage';
 import { randomUUID } from 'node:crypto';
+import {thumbnailUrl} from './imageThumbnail';
 import type { DocumentData, DocumentReference, DocumentSnapshot } from 'firebase-admin/firestore';
 import { FieldValue } from 'firebase-admin/firestore';
 import { storageObjectPath } from './mediaDeletion';
@@ -24,18 +25,28 @@ export async function updateUnchanged(row: DocumentSnapshot, fields: DocumentDat
   });
 }
 
+export function avatarImageObject(url: unknown, bucket: string, avatar: string, declared?: unknown) {
+  const path = storageObjectPath(url, bucket);
+  const prefix = `avatars/${avatar}/images/`;
+  if (!path || !path.startsWith(prefix) || (declared != null && declared !== path)) return null;
+  const name = path.slice(prefix.length);
+  return name && !name.includes('/') && name !== '.' && name !== '..' ? path : null;
+}
+
 export async function publishImageThumbnail(row: DocumentSnapshot, bucket: Bucket, jpeg: Buffer, aspectRatio: number) {
-  const file = bucket.file(`${row.ref.parent.path}/thumbs/${row.id}_${randomUUID()}.jpg`);
+  const nonce=randomUUID();
+  const file = bucket.file(`${row.ref.parent.path}/thumbs/${row.id}_${nonce}.jpg`);
   await file.save(jpeg, {contentType:'image/jpeg', preconditionOpts:{ifGenerationMatch:0},
-    metadata:{cacheControl:'public,max-age=31536000,immutable'}});
+    metadata:{cacheControl:'private,no-store'}});
   // Capture the upload response. A later metadata lookup could see a replacement.
   const generation = file.metadata.generation;
   let writeAttempted = false;
   try {
-    const [thumbUrl] = await file.getSignedUrl({action:'read', expires:Date.now()+365*24*3600*1000});
+    if (!generation) return false;
+    const thumbUrl = thumbnailUrl(row.ref.parent.path.split('/')[1], row.id, nonce, String(generation));
     return await row.ref.firestore.runTransaction(async tx => {
       if (!sameVersion(row, await tx.get(row.ref))) return false;
-      tx.update(row.ref, {thumbUrl, aspectRatio});
+      tx.update(row.ref, {thumbUrl, aspectRatio, thumbnailLocator:thumbUrl, thumbnailSource:row.get('url')});
       // A retry or a lost commit response cannot prove the first write failed.
       writeAttempted = true;
       return true;

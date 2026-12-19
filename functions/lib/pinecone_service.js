@@ -41,6 +41,7 @@ const preparedAdmin = __importStar(require("firebase-admin"));
 /// Stand: 04.09.2025 - Vektordatenbank für KI-Avatar Training
 const pinecone_1 = require("@pinecone-database/pinecone");
 const memorySourceVisibility_1 = require("./memorySourceVisibility");
+const https_1 = require("firebase-functions/v2/https");
 class PineconeService {
     constructor() {
         // Pinecone initialisieren
@@ -225,11 +226,12 @@ class PineconeService {
         return new Set((_a = list.indexes) === null || _a === void 0 ? void 0 : _a.map(index => index.name));
     }
     async queryNamespace(indexName, namespace, vector, topK) {
-        var _a;
         const result = await this.pinecone.index(indexName).namespace(namespace).query({
             vector, topK, includeMetadata: true,
         });
-        return ((_a = result.matches) !== null && _a !== void 0 ? _a : []).map(match => {
+        if (!Array.isArray(result.matches))
+            throw Error('Invalid memory response');
+        return result.matches.map(match => {
             var _a;
             return ({
                 id: match.id, score: match.score, values: (_a = match.values) !== null && _a !== void 0 ? _a : [], metadata: match.metadata,
@@ -240,19 +242,37 @@ class PineconeService {
         await this.ensureIndexExists(this.indexName);
         return this.pinecone.index(this.indexName).namespace(uid + '_' + avatarId);
     }
-    async personalMemory(names, uid, avatar, vector, topK) {
+    async personalMemory(names, uid, avatar, vector, topK, onPartial) {
         if (!avatar)
             return this.queryNamespace(this.indexName, uid, vector, topK);
         const part = (s) => s.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 24);
         const historical = [this.indexName, part(uid), part(avatar)].join('-').slice(0, 45);
         const indexes = new Set([this.indexName, historical, process.env.PINECONE_INDEX || 'sunriza',
             process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data']);
-        const pages = await Promise.allSettled([...indexes].filter(name => names.has(name)).map(name => this.queryNamespace(name, uid + '_' + avatar, vector, topK)));
-        const rows = pages.flatMap(page => page.status === 'fulfilled' ? page.value : []);
-        const visible = await (0, memorySourceVisibility_1.visibleAvatarMemory)(uid, avatar, rows);
-        const ids = new Set();
+        const pages = await Promise.all([...indexes].filter(name => names.has(name)).map(name => this.queryNamespace(name, uid + '_' + avatar, vector, topK)));
+        if (!pages.length)
+            throw Error('No memory index available');
+        if (pages.length < indexes.size) {
+            onPartial === null || onPartial === void 0 ? void 0 : onPartial();
+            console.warn('Memory search partial: index not found');
+        }
+        const visible = await (0, memorySourceVisibility_1.visibleAvatarMemory)(uid, avatar, pages.flat());
+        const ids = new Set(), chunks = new Set();
         return visible.sort((a, b) => (b.score || 0) - (a.score || 0))
-            .filter(row => !ids.has(row.id) && !!ids.add(row.id)).slice(0, topK);
+            .filter(row => {
+            var _a, _b;
+            if (ids.has(row.id))
+                return false;
+            const doc = (_a = row.metadata) === null || _a === void 0 ? void 0 : _a.doc_id, part = (_b = row.metadata) === null || _b === void 0 ? void 0 : _b.chunk_index;
+            if (typeof doc === 'string' && doc && typeof part === 'number' && Number.isSafeInteger(part) && part >= 0) {
+                const key = JSON.stringify([doc, part]);
+                if (chunks.has(key))
+                    return false;
+                chunks.add(key);
+            }
+            ids.add(row.id);
+            return true;
+        }).slice(0, topK);
     }
     async preparedMatches(avatarId, uid, vector, scope = null, offset = 0) {
         const db = preparedAdmin.firestore(), ref = db.collection('avatars').doc(avatarId);
@@ -288,18 +308,23 @@ class PineconeService {
             return rows;
         }, { readOnly: true });
     }
-    async searchChatContext(query, userId, avatarId) {
+    async searchChatContext(query, userId, avatarId, onPartial) {
         const global = process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data';
         try {
             const [names, vector] = await Promise.all([this.indexNames(), this.generateTextEmbedding(query)]);
-            const personal = this.personalMemory(names, userId, avatarId, vector, 8);
+            const personal = this.personalMemory(names, userId, avatarId, vector, 8, onPartial);
             const shared = names.has(global) ? this.queryNamespace(global, 'global', vector, 6) : Promise.resolve([]);
-            const [userDocs, globalDocs] = await Promise.allSettled([personal, shared]);
-            return [userDocs.status === 'fulfilled' ? userDocs.value : [], globalDocs.status === 'fulfilled' ? globalDocs.value : []];
+            // The public supplement is optional; personal memory is required.
+            if (!names.has(global))
+                console.warn('Memory search partial: shared index not found');
+            return await Promise.all([personal, shared.catch(() => {
+                    console.warn('Memory search partial: shared query unavailable');
+                    return [];
+                })]);
         }
         catch (_a) {
             console.warn('Chat retrieval unavailable');
-            return [[], []];
+            throw new https_1.HttpsError('unavailable', 'Memory search unavailable');
         }
     }
     async searchSimilarDocuments(query, userId, topK = 5, _filter, avatarId) {
@@ -309,7 +334,7 @@ class PineconeService {
         }
         catch (_a) {
             console.warn('Personal retrieval unavailable');
-            return [];
+            throw new https_1.HttpsError('unavailable', 'Memory search unavailable');
         }
     }
     /// Löscht Dokument aus Pinecone

@@ -3914,6 +3914,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }) {
     final url = originalUrl ?? _effectiveMediaUrl(media);
     final visit = kIsWeb ? AvatarSectionSession.lookup(media.avatarId) : null;
+    if (media.type == AvatarMediaType.image &&
+        url.contains('/imageThumbnail?')) {
+      return GalleryNetworkThumbnail.forOwner(
+        url,
+        media.id,
+        visit,
+        compact: compact,
+      );
+    }
     return visit == null
         ? NetworkImage(url)
         : GalleryNetworkThumbnail(

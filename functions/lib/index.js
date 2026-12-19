@@ -39,9 +39,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.queueReplacedVideoObject = exports.queueVideoPreview = exports.getMediaOfferPreview = exports.getMediaTimelineOffers = exports.onCreditMediaStageExpired = exports.retryPurchaseConfirmations = exports.sendPurchaseConfirmation = exports.campaignMediaDownload = exports.campaignMediaCheckout = exports.closeTimelineAds = exports.timelineAdAction = exports.ghostAvatarShare = exports.ghostCreditOverview = exports.ghostCashCheckout = exports.ghostRelease = exports.ghostLabelAction = exports.expireFanVideos = exports.fanVideoAction = exports.circleAction = exports.reconcileMediaSellerTaxRefund = exports.retryMediaConnectSales = exports.settleMediaConnectSale = exports.sellerWithdrawal = exports.mediaCheckoutWebhook = exports.handleMediaPurchaseWebhook = exports.createMediaCheckoutSession = exports.copyMediaToMoments = exports.cancelMediaCheckout = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.reserveOwnerStorage = exports.manageStorageSubscription = exports.syncAvatarProfileKnowledge = exports.getMomentAvatarLabels = exports.avatarCommunity = exports.prepareOwnerAvatarList = exports.indexOwnerAvatarList = exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.artistIndex = exports.retireProfileImage = exports.processAccountErasure = exports.onHauauAccountDeleted = exports.manageAccountErasure = exports.resolveReportedAuthor = exports.moderateAvatar = exports.indexPrivateAvatarNames = exports.avatarAccess = exports.indexAvatarFavoriteMembers = exports.authorizeLiveSpeech = void 0;
-exports.releaseStalledLiveAvatarPayments = exports.getPaidLiveAvatarStatus = exports.createPaidLiveAvatar = exports.cleanupPrivateVoiceSample = exports.removePrivateVoiceSample = exports.retireAvatarVoices = exports.generateAvatarTraining = exports.spendServiceCredits = exports.normalizeCreditWallet = exports.verifyGalleryTrack = exports.manageMediaMusicRights = exports.setAvatarBundle = exports.getAvatarBundleEditor = exports.setSellerDisclosure = exports.fixVideoAspectRatios = exports.onMediaCreateSetDocumentThumb = exports.onProfileVideoSourceChanged = exports.onMediaCreateSetVideoThumb = exports.onMediaCreateSetImageThumb = exports.onMediaCreateSetAudioThumb = exports.onMediaCreateSetAvatarImage = exports.onMediaObjectDelete = exports.backfillAudioWaveforms = exports.backfillAudioThumbsAllAvatars = exports.backfillThumbsAllAvatars = exports.cleanAllAvatarsNow = exports.retryWeeklyMediaMaintenance = exports.advanceWeeklyMediaMaintenance = exports.scheduledStorageClean = exports.cleanStorageAndFixDocThumbs = exports.tts = exports.testTTS = exports.healthCheck = exports.preparedChatContext = exports.syncPreparedAnswer = exports.retryCampaignAdBookings = exports.startCampaignAdBooking = exports.paidPromotion = exports.processPromotionCampaigns = exports.manageAdConnections = exports.suggestCampaignCandidates = exports.notifyCampaignConsentChange = exports.notifyCampaignInvitationChange = exports.gravityChatAd = exports.chatAdPlacement = exports.promotionAction = exports.avatarPreparedContent = exports.generateLiveVideo = exports.backfillVideoPreviews = exports.generateVideoPreview = void 0;
-exports.generateMissingVideoThumbs = exports.manageLegalDeclarations = exports.submitLegalDeclaration = exports.finishHeroMp4 = exports.trimVideo = exports.extractVideoFrameAtPosition = exports.backfillVideoDocuments = exports.backfillOriginalFileNames = exports.onTimelineAssetDelete = exports.onMediaRevisionJobWrite = exports.onGalleryUploadCancelled = exports.reconcileAbandonedGalleryUploads = exports.onMediaDeleteCleanup = exports.validateRAGSystem = exports.generateAvatarResponse = exports.processDocument = exports.talkingHeadCallback = exports.talkingHeadStatus = exports.createTalkingHeadJob = exports.llm = exports.restoreAvatarCovers = exports.prepareAccountDeletion = exports.deleteOwnedAvatar = void 0;
+exports.queueVideoPreview = exports.getMediaOfferPreview = exports.imageThumbnail = exports.getMediaTimelineOffers = exports.onCreditMediaStageExpired = exports.retryPurchaseConfirmations = exports.sendPurchaseConfirmation = exports.campaignMediaDownload = exports.campaignMediaCheckout = exports.closeTimelineAds = exports.timelineAdAction = exports.ghostAvatarShare = exports.ghostCreditOverview = exports.ghostCashCheckout = exports.ghostRelease = exports.ghostLabelAction = exports.expireFanVideos = exports.fanVideoAction = exports.circleAction = exports.reconcileMediaSellerTaxRefund = exports.retryMediaConnectSales = exports.settleMediaConnectSale = exports.sellerWithdrawal = exports.mediaCheckoutWebhook = exports.handleMediaPurchaseWebhook = exports.createMediaCheckoutSession = exports.copyMediaToMoments = exports.cancelMediaCheckout = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.reserveOwnerStorage = exports.manageStorageSubscription = exports.syncAvatarProfileKnowledge = exports.getMomentAvatarLabels = exports.avatarCommunity = exports.prepareOwnerAvatarList = exports.indexOwnerAvatarList = exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.artistIndex = exports.retireProfileImage = exports.processAccountErasure = exports.onHauauAccountDeleted = exports.manageAccountErasure = exports.resolveReportedAuthor = exports.moderateAvatar = exports.indexPrivateAvatarNames = exports.avatarAccess = exports.indexAvatarFavoriteMembers = exports.authorizeLiveSpeech = void 0;
+exports.getPaidLiveAvatarStatus = exports.createPaidLiveAvatar = exports.cleanupPrivateVoiceSample = exports.removePrivateVoiceSample = exports.retireAvatarVoices = exports.generateAvatarTraining = exports.spendServiceCredits = exports.normalizeCreditWallet = exports.verifyGalleryTrack = exports.manageMediaMusicRights = exports.setAvatarBundle = exports.getAvatarBundleEditor = exports.setSellerDisclosure = exports.fixVideoAspectRatios = exports.onMediaCreateSetDocumentThumb = exports.onProfileVideoSourceChanged = exports.onMediaCreateSetVideoThumb = exports.onMediaCreateSetImageThumb = exports.onMediaCreateSetAudioThumb = exports.onMediaCreateSetAvatarImage = exports.onMediaObjectDelete = exports.backfillAudioWaveforms = exports.backfillAudioThumbsAllAvatars = exports.backfillThumbsAllAvatars = exports.cleanAllAvatarsNow = exports.retryWeeklyMediaMaintenance = exports.advanceWeeklyMediaMaintenance = exports.scheduledStorageClean = exports.cleanStorageAndFixDocThumbs = exports.tts = exports.testTTS = exports.healthCheck = exports.preparedChatContext = exports.syncPreparedAnswer = exports.retryCampaignAdBookings = exports.startCampaignAdBooking = exports.paidPromotion = exports.processPromotionCampaigns = exports.manageAdConnections = exports.suggestCampaignCandidates = exports.notifyCampaignConsentChange = exports.notifyCampaignInvitationChange = exports.gravityChatAd = exports.chatAdPlacement = exports.promotionAction = exports.avatarPreparedContent = exports.generateLiveVideo = exports.backfillVideoPreviews = exports.generateVideoPreview = exports.queueReplacedVideoObject = void 0;
+exports.generateMissingVideoThumbs = exports.manageLegalDeclarations = exports.submitLegalDeclaration = exports.finishHeroMp4 = exports.trimVideo = exports.extractVideoFrameAtPosition = exports.backfillVideoDocuments = exports.backfillOriginalFileNames = exports.onTimelineAssetDelete = exports.onMediaRevisionJobWrite = exports.onGalleryUploadCancelled = exports.reconcileAbandonedGalleryUploads = exports.onMediaDeleteCleanup = exports.validateRAGSystem = exports.generateAvatarResponse = exports.processDocument = exports.talkingHeadCallback = exports.talkingHeadStatus = exports.createTalkingHeadJob = exports.llm = exports.restoreAvatarCovers = exports.prepareAccountDeletion = exports.deleteOwnedAvatar = exports.releaseStalledLiveAvatarPayments = void 0;
 const chatCapabilities_1 = require("./chatCapabilities");
 /**
  * Haupt-Cloud Function für Live AI-Assistenten
@@ -63,7 +63,6 @@ const avatarProfileFacts_1 = require("./avatarProfileFacts");
 const avatarHttpAccess_1 = require("./avatarHttpAccess");
 const node_fetch_1 = __importDefault(require("node-fetch"));
 // import OpenAI from 'openai'; // Nicht benötigt, nutzen native fetch
-const stream_1 = require("stream");
 const promises_1 = require("node:stream/promises");
 const ffmpeg_static_1 = __importDefault(require("ffmpeg-static"));
 const fluent_ffmpeg_1 = __importDefault(require("fluent-ffmpeg"));
@@ -163,6 +162,8 @@ var mediaCreditStaging_1 = require("./mediaCreditStaging");
 Object.defineProperty(exports, "onCreditMediaStageExpired", { enumerable: true, get: function () { return mediaCreditStaging_1.onCreditMediaStageExpired; } });
 var mediaTimeline_1 = require("./mediaTimeline");
 Object.defineProperty(exports, "getMediaTimelineOffers", { enumerable: true, get: function () { return mediaTimeline_1.getMediaTimelineOffers; } });
+var imageThumbnail_1 = require("./imageThumbnail");
+Object.defineProperty(exports, "imageThumbnail", { enumerable: true, get: function () { return imageThumbnail_1.imageThumbnail; } });
 var mediaOfferPreview_1 = require("./mediaOfferPreview");
 Object.defineProperty(exports, "getMediaOfferPreview", { enumerable: true, get: function () { return mediaOfferPreview_1.getMediaOfferPreview; } });
 var videoPreviewJobs_1 = require("./videoPreviewJobs");
@@ -255,36 +256,9 @@ exports.generateLiveVideo = functions
             res.setHeader('X-Video-Metadata', JSON.stringify(videoResponse.metadata));
             // Status 200 für Streaming-Start
             res.status(200);
-            // Debug: in GCS mitloggen und gleichzeitig an Client streamen
-            const bucket2 = admin.storage().bucket();
-            const debugPath = `debug/lipsync_${Date.now()}.mp4`;
-            let signedUrl = null;
-            const pass = new stream_1.PassThrough();
-            const gcsWrite = bucket2.file(debugPath).createWriteStream({ contentType: 'video/mp4' });
-            pass.pipe(gcsWrite);
-            gcsWrite.on('finish', async () => {
-                try {
-                    const [url] = await bucket2.file(debugPath).getSignedUrl({ action: 'read', expires: Date.now() + 7 * 24 * 3600 * 1000 });
-                    signedUrl = url;
-                    console.log('Lipsync recording stored');
-                }
-                catch (e) {
-                    console.warn('Signed URL creation failed');
-                }
-            });
-            // Video-Stream an Client weiterleiten und in pass schreiben
-            videoResponse.videoStream.on('data', (chunk) => {
-                res.write(chunk);
-                pass.write(chunk);
-            });
+            // Stream directly. No persistent copy of maintenance requests.
+            videoResponse.videoStream.pipe(res, { end: false });
             videoResponse.videoStream.on('end', () => {
-                pass.end();
-                if (signedUrl) {
-                    try {
-                        res.setHeader('X-Video-URL', signedUrl);
-                    }
-                    catch (_a) { }
-                }
                 console.log('Video-Stream beendet');
                 res.end();
             });
@@ -787,27 +761,11 @@ exports.onMediaCreateSetImageThumb = functions
         const url = data.url;
         if (!url)
             return;
-        // Lade Bytes: unterstütze sowohl https Download-URLs als auch gs:// Pfade
-        let buf = null;
-        try {
-            if (url.startsWith('gs://')) {
-                const u = url.replace('gs://', '');
-                const i = u.indexOf('/');
-                const pathOnly = i >= 0 ? u.substring(i + 1) : '';
-                const [bytes] = await admin.storage().bucket().file(pathOnly).download();
-                buf = Buffer.from(bytes);
-            }
-            else {
-                const res = await node_fetch_1.default(url);
-                if (res.ok)
-                    buf = Buffer.from(await res.arrayBuffer());
-            }
-        }
-        catch (e) {
-            console.warn('image fetch failed');
-        }
-        if (!buf)
+        const bucket = admin.storage().bucket();
+        const path = (0, mediaMaintenance_1.avatarImageObject)(url, bucket.name, ctx.params.avatarId, data.storagePath);
+        if (!path)
             return;
+        const [buf] = await bucket.file(path).download();
         const meta = await (0, sharp_1.default)(buf).metadata();
         const ar = (meta.width || 1) / (meta.height || 1);
         const portrait = ar < 1.0;

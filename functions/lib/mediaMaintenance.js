@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.mediaDocuments = mediaDocuments;
 exports.updateUnchanged = updateUnchanged;
+exports.avatarImageObject = avatarImageObject;
 exports.publishImageThumbnail = publishImageThumbnail;
 exports.restoreSelectedProfileCover = restoreSelectedProfileCover;
 exports.needsVideoPoster = needsVideoPoster;
@@ -10,6 +11,7 @@ exports.repairOriginalName = repairOriginalName;
 exports.repairDocumentThumbs = repairDocumentThumbs;
 exports.repairVideoDocuments = repairVideoDocuments;
 const node_crypto_1 = require("node:crypto");
+const imageThumbnail_1 = require("./imageThumbnail");
 const firestore_1 = require("firebase-admin/firestore");
 const mediaDeletion_1 = require("./mediaDeletion");
 const mediaPricing_1 = require("./mediaPricing");
@@ -31,19 +33,30 @@ async function updateUnchanged(row, fields) {
         return true;
     });
 }
+function avatarImageObject(url, bucket, avatar, declared) {
+    const path = (0, mediaDeletion_1.storageObjectPath)(url, bucket);
+    const prefix = `avatars/${avatar}/images/`;
+    if (!path || !path.startsWith(prefix) || (declared != null && declared !== path))
+        return null;
+    const name = path.slice(prefix.length);
+    return name && !name.includes('/') && name !== '.' && name !== '..' ? path : null;
+}
 async function publishImageThumbnail(row, bucket, jpeg, aspectRatio) {
-    const file = bucket.file(`${row.ref.parent.path}/thumbs/${row.id}_${(0, node_crypto_1.randomUUID)()}.jpg`);
+    const nonce = (0, node_crypto_1.randomUUID)();
+    const file = bucket.file(`${row.ref.parent.path}/thumbs/${row.id}_${nonce}.jpg`);
     await file.save(jpeg, { contentType: 'image/jpeg', preconditionOpts: { ifGenerationMatch: 0 },
-        metadata: { cacheControl: 'public,max-age=31536000,immutable' } });
+        metadata: { cacheControl: 'private,no-store' } });
     // Capture the upload response. A later metadata lookup could see a replacement.
     const generation = file.metadata.generation;
     let writeAttempted = false;
     try {
-        const [thumbUrl] = await file.getSignedUrl({ action: 'read', expires: Date.now() + 365 * 24 * 3600 * 1000 });
+        if (!generation)
+            return false;
+        const thumbUrl = (0, imageThumbnail_1.thumbnailUrl)(row.ref.parent.path.split('/')[1], row.id, nonce, String(generation));
         return await row.ref.firestore.runTransaction(async (tx) => {
             if (!sameVersion(row, await tx.get(row.ref)))
                 return false;
-            tx.update(row.ref, { thumbUrl, aspectRatio });
+            tx.update(row.ref, { thumbUrl, aspectRatio, thumbnailLocator: thumbUrl, thumbnailSource: row.get('url') });
             // A retry or a lost commit response cannot prove the first write failed.
             writeAttempted = true;
             return true;

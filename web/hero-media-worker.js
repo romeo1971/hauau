@@ -1,13 +1,25 @@
 // Observe the normal streaming request for the active hero. Keep no media in
 // persistent storage here. The public feed owns its durable, revision-scoped copies.
+// Each watched client owns its one current stream. A second tab must not
+// evict the first tab's confirmed bytes and turn its next seek into a GET.
 const watched = new Map();
 const restoring = new Set();
 // Full media admitted by Hauau Storage fits in this per-visible-hero budget.
 const maxBytes = 50 * 1024 * 1024;
-// Only keep the last completed bounded stream for the decoder's overlapping
-// seeks. The existing feed worker owns reuse across navigations.
-let lastBounded;
 const prefixSize = 1024 * 1024;
+// Copy only the interval and validators, never a previous worker's state.
+function homePrefix(part,clip) {
+  if (!part) return null;
+  const {bytes,offset,end,total,etag} = part;
+  if (!(bytes instanceof Blob) || !bytes.size || bytes.size > prefixSize ||
+      !/^video\/[a-z0-9.+-]+(?:;|$)/i.test(bytes.type) || offset !== 0 || end !== bytes.size-1 ||
+      !Number.isSafeInteger(total) || total <= end || total > maxBytes ||
+      (etag !== null && typeof etag !== 'string') ||
+      (clip?.active && !sameEdition(part,clip.active)) ||
+      (clip?.probe && (!sameEdition(part,clip.probe) || clip.probe.bytes.type !== bytes.type))) return null;
+  return {bytes,offset,end,total,etag};
+}
+
 function previewWindow(data, previous, active, edition) {
   const clips = new Map();
   if (edition && Array.isArray(data.neighbors)) {
@@ -23,6 +35,11 @@ function previewWindow(data, previous, active, edition) {
   }
   const promoted = edition && previous?.edition === edition && previous.previews.get(active);
   if (promoted && !data.cached) clips.set(active,promoted);
+  if (!previous && edition && data.localRanges === true && active && !data.cached &&
+      data.owner.startsWith('guest//home/')) {
+    const restored = homePrefix(data.prefix);
+    if (restored) clips.set(active,restored);
+  }
   for (const [url,clip] of previous?.previews || []) {
     if (clips.get(url) !== clip) {
       clip.controller?.abort();
@@ -32,6 +49,16 @@ function previewWindow(data, previous, active, edition) {
   // The decoder already owns the response. A swipe can retire the cache
   // reader without tearing down the stream of a still-authorized neighbor.
   const parked = previous?.edition === edition && edition && previous.url !== active && clips.get(previous.url);
+  // During a reversal Safari can seek the outgoing decoder after the
+  // next card owns the stream. Retain one complete, still listed neighbor.
+  if (parked && previous.bytes && previous.localRanges && data.localRanges === true &&
+      /^guest\/\/\d+\//.test(data.owner) && desktopSafari(self.navigator?.userAgent)) {
+    for (const clip of clips.values()) if (clip !== promoted) delete clip.original;
+    if (previous.bytes.size + (data.cached?.size || promoted?.original?.size || 0) <= maxBytes) {
+      parked.original = previous.bytes;
+      delete parked.validUntil;
+    }
+  }
   if (parked && previous.download && previous.delivering === previous.download) {
     parked.delivery?.abort();
     parked.delivery = previous.download;
@@ -49,7 +76,6 @@ function forget(id) {
   }
   for (const part of hero.parts) part.reader?.controller.abort();
   hero.download?.abort();
-  if (lastBounded === hero) lastBounded = null;
 }
 const pendingPaint = new Map(), earlyPaint = new Set();
 const scriptScope = new URL(self.registration.scope);
@@ -60,12 +86,14 @@ function desktopSafari(userAgent) {
     /Safari\//.test(userAgent) && !/Mobile|Chrome\//.test(userAgent);
 }
 
-// Keep one private video only until the replacement document's worker
-// takes it. This handoff is never part of the public URL or range cache.
-let galleryFile;
+// The active private video and bounded neighbor window have separate,
+// one-use handoffs. Neither belongs to the public URL or range cache.
+let galleryFile, galleryNeighbors;
 function releaseGallery(file) {
-  if (galleryFile !== file) return;
-  galleryFile = null;
+  if (galleryFile === file) galleryFile = null;
+  else if (galleryNeighbors === file) galleryNeighbors = null;
+  else return;
+  file.neighbors = null;
   file.blob = null;
   clearTimeout(file.timer);
   file.finish();
@@ -103,14 +131,29 @@ function parkGallery({source,data}) {
   const {blob,ticket,identity,rail} = data;
   if (!galleryPage(source) || typeof ticket !== 'string' ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(ticket) ||
-      typeof identity !== 'string' || !identity || !(blob instanceof Blob) ||
-      blob.size < 1 || blob.size > maxBytes || !/^video\/[a-z0-9.+-]+(?:;|$)/i.test(blob.type)) return;
+      typeof identity !== 'string' || !identity) return;
+  const validVideo = b => b instanceof Blob && b.size > 0 && b.size <= maxBytes &&
+    /^video\/[a-z0-9.+-]+(?:;|$)/i.test(b.type);
+  const neighbors = data.neighbors;
+  if (neighbors) {
+    if (!Array.isArray(neighbors) || !neighbors.length || neighbors.length > 4 ||
+        !neighbors.every(n => validVideo(n?.blob) && [n.scope,n.key,n.generation].every(v => typeof v === 'string' && v)) ||
+        neighbors.reduce((n,item) => n + item.blob.size,0) > maxBytes) return;
+  } else if (!validVideo(blob)) return;
   const marks = rail ? {} : null;
   if (typeof rail?.liked === 'boolean') marks.liked = rail.liked;
   if (Number.isFinite(rail?.hearts)) marks.hearts = rail.hearts;
   if (Number.isFinite(rail?.count)) marks.count = rail.count;
-  if (galleryFile) releaseGallery(galleryFile);
-  const file = galleryFile = {owner:source.id,ticket,identity,blob,rail:marks,until:performance.now()+2500};
+  const old = neighbors ? galleryNeighbors : galleryFile;
+  if (old) releaseGallery(old);
+  const file = {owner:source.id,ticket,identity,rail:marks,until:performance.now()+2500};
+  if (neighbors) {
+    file.neighbors = neighbors.map(({scope,key,generation,blob})=>({scope,key,generation,blob}));
+    galleryNeighbors = file;
+  } else {
+    file.blob = blob;
+    galleryFile = file;
+  }
   file.ownerPath = galleryPath(identity,data.ownerPath);
   file.controlled = controlledPage(source.id).then(valid => {
     if (!valid) releaseGallery(file);
@@ -124,17 +167,17 @@ function parkGallery({source,data}) {
 async function takeGallery({source,data,ports}) {
   const port = ports?.[0];
   if (!port) return;
-  const file = galleryFile;
+  const file = data.neighbors === true ? galleryNeighbors : galleryFile;
   let reply = null;
   if (file && galleryPage(source) && !file.taker && source.id !== file.owner &&
       data.ticket === file.ticket && data.identity === file.identity) {
     file.taker = source.id;
     const allowed = await file.controlled && await controlledPage(source.id);
-    if (galleryFile === file) {
+    if (galleryFile === file || galleryNeighbors === file) {
       if (performance.now() >= file.until) releaseGallery(file);
       else if (!allowed) file.taker = null;
       else {
-        reply = {blob:file.blob,identity:file.identity,rail:file.rail};
+        reply = file.neighbors ? {neighbors:file.neighbors} : {blob:file.blob,identity:file.identity,rail:file.rail};
         if (file.ownerPath) reply.ownerPath = file.ownerPath;
         releaseGallery(file);
       }
@@ -157,9 +200,12 @@ self.addEventListener('message', event => {
     if (lifetime) event.waitUntil(lifetime);
     return;
   }
-  if (!source?.id) return;
+  if (!source?.id) {
+    if (data?.type === 'hero-prefix') event.ports?.[0]?.close();
+    return;
+  }
   if (data?.type === 'gallery-forget') {
-    const file = galleryFile;
+    const file = data.neighbors === true ? galleryNeighbors : galleryFile;
     if (file && data.ticket === file.ticket && (source.id === file.owner ||
         (source.id === file.taker && data.identity === file.identity))) releaseGallery(file);
     return;
@@ -178,6 +224,55 @@ self.addEventListener('message', event => {
       earlyPaint.add(key);
       if (earlyPaint.size > 32) earlyPaint.delete(earlyPaint.values().next().value);
     }
+    return;
+  }
+  if (data?.type === 'hero-guest-neighbor') {
+    // Flutter may mount the next player before a wheel gesture. Use only a
+    // complete file verified for this client and its current public window.
+    const hero = watched.get(source.id);
+    const clip = hero?.previews.get(data.url);
+    const file = data.blob;
+    if (!clip || !hero.localRanges || !hero.context || hero.context !== data.context ||
+        hero.url === data.url || !/^guest\/\/\d+\//.test(hero.owner) || !desktopSafari(self.navigator?.userAgent) ||
+        !(file instanceof Blob) || !file.size || !file.type.startsWith('video/') ||
+        !Number.isFinite(data.until) || data.until <= Date.now()) return;
+    let size = file.size + (hero.bytes?.size || 0);
+    for (const other of hero.previews.values()) if (other !== clip) size += other.original?.size || 0;
+    if (size <= maxBytes) {
+      clip.original = file;
+      clip.validUntil = data.until;
+    }
+    return;
+  }
+  if (data?.type === 'hero-prefix') {
+    const hero = watched.get(source.id);
+    const clip = hero?.previews.get(data.url);
+    const port = event.ports?.[0];
+    const reply = (part = null) => {
+      if (!port) return;
+      try { port.postMessage(part); }
+      catch (_) { /* The requesting page may already be gone. */ }
+      finally { port.close(); }
+    };
+    if (!clip || !hero.localRanges || !hero.context || hero.context !== data.context ||
+        hero.url === data.url || clip.pending || clip.bytes) return reply();
+    const home = hero.owner.startsWith('guest//home/');
+    if (data.prefix != null) {
+      const restored = home && homePrefix(data.prefix,clip);
+      if (restored) Object.assign(clip,restored);
+      return reply();
+    }
+    // Keep the decoder detached until promotion. A native metadata request
+    // can otherwise continue past the prefix outside the active cache.
+    const request = new Request(data.url);
+    const reads = [];
+    const response = previewRange({request,clientId:source.id,waitUntil:p=>reads.push(p)},clip,0,true);
+    event.waitUntil(Promise.all([response,...reads]).then(([part]) => {
+      const current = watched.get(source.id);
+      if (!port || !home || !current?.localRanges || current.context !== data.context ||
+          current.previews.get(data.url) !== clip) return reply();
+      reply(homePrefix(part,clip));
+    },()=>reply()));
     return;
   }
   if (data?.type === 'hero-cancel-wheel') {
@@ -216,9 +311,14 @@ self.addEventListener('message', event => {
     forget(source.id);
   }
   const hero = same && !cached ? previous : {url:url?.href,owner:data.owner,parts:[],edition,context:data.context};
+  const restored = previews.get(hero.url);
+  const returning = restored?.validUntil <= Date.now() ? null : restored?.original;
+  if (!cached && returning && data.localRanges === true && (!data.resuming || data.warmGuestResume)) {
+    hero.bytes = returning;
+    hero.done = true;
+    delete previews.get(hero.url).original;
+  }
   if (cached) {
-    if (lastBounded) lastBounded.bytes = null;
-    lastBounded = hero;
     hero.done = true;
     hero.bytes = data.cached;
   }
@@ -226,6 +326,9 @@ self.addEventListener('message', event => {
     localRanges:!!edition && data.localRanges === true,
     reuseCached:data.reuseCached === true, warmGuestResume:data.warmGuestResume === true});
   watched.set(source.id,hero);
+  if (!hero.done && !hero.parts.length && previews.get(hero.url)?.bytes) {
+    event.waitUntil?.(completeClip({clientId:source.id},hero));
+  }
   // WebKit can discard a document without delivering its pagehide message.
   // Reclaim its readers and partial blobs when the next document registers.
   if (!previous && watched.size > 1 && event.waitUntil) {
@@ -301,8 +404,15 @@ async function saveBytes(event, hero, response, start, end, size) {
 // The active tail and the paused prefix may finish in either order. Only
 // fill actual gaps, never duplicate the bytes of a partially overlapping seek.
 async function completeClip(event,hero) {
-  if (!hero?.size || hero.done || !hero.parts.length || hero.parts.some(part=>part.reader)) return;
+  if (!hero || hero.done || hero.parts.some(part=>part.reader)) return;
   const prefix = hero.previews.get(hero.url);
+  // A short clip can finish entirely inside the prefix before or after selection.
+  if (!hero.parts.length && prefix?.offset === 0 && prefix.bytes && prefix.bytes.size === prefix.total &&
+      prefix.total <= maxBytes && prefix.bytes.type.startsWith('video/')) {
+    hero.size = prefix.total;
+    hero.mime = prefix.bytes.type;
+    hero.etag = prefix.etag;
+  } else if (!hero.size || !hero.parts.length) return;
   const parts = hero.parts.slice();
   for (const part of [prefix?.probe,prefix]) {
     if (part?.bytes && part.total === hero.size && part.etag === hero.etag && part.bytes.type === hero.mime) {
@@ -325,8 +435,6 @@ async function completeClip(event,hero) {
   // single download. Reuse this same Blob for loops, never a partial file.
   if (hero.download || (hero.localRanges && (!hero.resuming || hero.warmGuestResume) &&
       blob.type.startsWith('video/') && blob.size === hero.size)) {
-    if (lastBounded) lastBounded.bytes = null;
-    lastBounded = hero;
     hero.bytes = blob;
     // Keep an in-flight prefix registered until its joined requests resolve.
     if (!prefix?.pending) hero.previews.delete(hero.url);
@@ -371,6 +479,43 @@ function sameEdition(part, edition) {
   return part.total === edition.total && part.etag === edition.etag;
 }
 
+// Firefox can bypass the HTTP cache on native media ranges. Keep the
+// complete response already requested by the adjacent player, and offer it
+// to the existing public cache only once this exact preview is selected.
+function firefoxPreview(event,clip,url) {
+  const response = fetch(new Request(event.request.url, {
+    mode:'cors',credentials:'omit',signal:event.request.signal
+  }));
+  const valid = r => r.status === 200 && Number(r.headers.get('content-length')) > 0 &&
+    !r.headers.get('content-encoding') && r.headers.get('content-type')?.startsWith('video/');
+  event.waitUntil(response.then(async r=>{
+    if (!valid(r) || /no-store/i.test(r.headers.get('cache-control') || '')) return;
+    const total = Number(r.headers.get('content-length'));
+    if (total > maxBytes || watched.get(event.clientId)?.previews.get(url) !== clip ||
+        clip.controller || clip.bytes) return;
+    const controller = clip.controller = new AbortController();
+    let bytes;
+    try {
+      const copy = r.clone().body.pipeThrough(new TransformStream(),{signal:controller.signal});
+      bytes = await new Response(copy,{headers:{'content-type':r.headers.get('content-type')}}).blob();
+    } finally {
+      if (clip.controller === controller) delete clip.controller;
+    }
+    const hero = watched.get(event.clientId);
+    if (bytes.size !== total || hero?.previews.get(url) !== clip || clip.bytes) return;
+    Object.assign(clip,{bytes,offset:0,end:total-1,total,etag:r.headers.get('etag')});
+    if (hero.url === url) await completeClip(event,hero);
+  }).catch(()=>{}));
+  return response.then(r=>{
+    if (!valid(r) || !event.request.headers.has('range')) return r;
+    const headers = new Headers(r.headers);
+    const length = Number(headers.get('content-length'));
+    headers.set('accept-ranges','bytes');
+    headers.set('content-range','bytes 0-'+(length-1)+'/'+length);
+    return new Response(r.body,{status:206,headers});
+  });
+}
+
 function previewProbe(event,clip) {
   const response = fetch(event.request);
   event.waitUntil(response.then(async result => {
@@ -392,7 +537,7 @@ function previewProbe(event,clip) {
 
 // Reserve before the first await. The decoder that started the request streams
 // immediately. Only overlapping background reads wait for a verified copy.
-async function previewRange(event, clip, start) {
+async function previewRange(event, clip, start, warmOnly = false, end = Infinity) {
   const request = event.request;
   const valid = () => !request.signal.aborted &&
     watched.get(event.clientId)?.previews.get(request.url.split('#')[0]) === clip;
@@ -408,7 +553,7 @@ async function previewRange(event, clip, start) {
   if (!valid()) return Response.error();
   if (clip.bytes) return fallback();
   if (clip.pending) {
-    if (start < clip.offset) return fallback();
+    if (start < clip.offset || start > (clip.pendingEnd ?? prefixSize-1)) return fallback();
     const signal = clip.controller.signal;
     await new Promise(resolve => {
       function done() {
@@ -418,9 +563,16 @@ async function previewRange(event, clip, start) {
       }
       request.signal.addEventListener('abort',done);
       signal.addEventListener('abort',done);
-      clip.pending.then(done);
+      if (signal.aborted) done();
+      else clip.pending.then(done);
     });
-    return valid() && previewSlice(clip,start,Infinity) || fallback();
+    if (!valid()) return Response.error();
+    const hit = previewSlice(clip,start,end);
+    if (hit) return hit;
+    const hero = watched.get(event.clientId);
+    if (hero.url === request.url.split('#')[0]) return streamHero(event,hero);
+    if (start === 0 && end === 1) return previewProbe(event,clip);
+    return end < prefixSize ? fetch(request) : fallback();
   }
   clip.offset = start;
   const controller = clip.controller = new AbortController();
@@ -433,7 +585,7 @@ async function previewRange(event, clip, start) {
   request.signal.addEventListener('abort',abort,{once:true});
   clip.pending = response.then(async result => {
     // Once headers have reached the decoder, only stop the cache branch.
-    controller.signal.removeEventListener('abort',cancelFetch);
+    if (!warmOnly) controller.signal.removeEventListener('abort',cancelFetch);
     const headers = result.headers;
     const range = headers.get('content-range')?.match(/^bytes (\d+)-(\d+)\/(\d+)$/i);
     const length = Number(headers.get('content-length'));
@@ -442,22 +594,30 @@ async function previewRange(event, clip, start) {
         length <= 0 || Number(range[2]) >= prefixSize || Number(range[2])-start+1 !== length ||
         !headers.get('content-type')?.startsWith('video/') || headers.get('content-encoding') ||
         /no-store/i.test(headers.get('cache-control') || '')) return;
-    const body = result.clone().body.pipeThrough(new TransformStream(),{signal:controller.signal});
+    clip.pendingEnd = Number(range[2]);
+    const body = (warmOnly ? result : result.clone()).body.pipeThrough(new TransformStream(),{signal:controller.signal});
     const bytes = await new Response(body,{headers:{'content-type':headers.get('content-type')}}).blob();
     if (!controller.signal.aborted && bytes.size === length) {
-      const part = {bytes,end:Number(range[2]),total:Number(range[3]),etag:headers.get('etag')};
+      const part = {bytes,offset:start,end:Number(range[2]),total:Number(range[3]),etag:headers.get('etag')};
       if (clip.active && !sameEdition(part,clip.active)) return;
       Object.assign(clip,part);
       const hero = watched.get(event.clientId);
       if (hero?.previews.get(hero.url) === clip) await completeClip(event,hero);
+      if (warmOnly) return part;
     }
   }).catch(()=>{}).finally(()=>{
     clearTimeout(deadline);
     request.signal.removeEventListener('abort',abort);
     clip.pending = null;
+    delete clip.pendingEnd;
     clip.controller = null;
   });
   event.waitUntil(clip.pending);
+  if (warmOnly) {
+    const part = await clip.pending;
+    if (!clip.bytes) network.abort();
+    return part;
+  }
   try {
     const result = await response;
     if (!valid()) return Response.error();
@@ -467,21 +627,42 @@ async function previewRange(event, clip, start) {
   return valid() ? fetch(request) : Response.error();
 }
 
+// A decoder may ask for the entire object without a Range, a trailing
+// fragment or a block extending past EOF. Only a complete file can answer.
+function localVideo(file, requested) {
+  const headers = {'accept-ranges':'bytes','content-length':String(file.size),'content-type':file.type};
+  if (requested === null) return new Response(file,{headers});
+  const range = requested.match(/^bytes=(\d*)-(\d*)$/i);
+  if (!range || (!range[1] && !range[2])) return;
+  const suffix = !range[1];
+  const start = suffix ? Math.max(0,file.size-Number(range[2])) : Number(range[1]);
+  const last = suffix || !range[2] ? file.size-1 : Number(range[2]);
+  if (!suffix && range[2] && last < start) return;
+  if (start >= file.size) {
+    headers['content-length'] = '0';
+    headers['content-range'] = 'bytes */'+file.size;
+    return new Response(null,{status:416,headers});
+  }
+  const end = Math.min(file.size-1,last);
+  headers['content-length'] = String(end-start+1);
+  headers['content-range'] = 'bytes '+start+'-'+end+'/'+file.size;
+  return new Response(file.slice(start,end+1,file.type),{status:206,headers});
+}
+
+function conditionalVideo(request) {
+  // The retained Blob has no origin validators. Leave conditional requests
+  // intact and let the origin evaluate them.
+  return ['if-range','if-match','if-none-match','if-modified-since','if-unmodified-since']
+    .some(name => request.headers.has(name));
+}
+
 async function streamHero(event, hero) {
   const request = event.request;
   const requested = request.headers.get('range');
-  const bounded = (!hero.resuming || hero.warmGuestResume) && hero.owner?.startsWith('guest/') &&
-    !request.headers.has('if-range') && requested?.match(/^bytes=(\d+)-(\d*)$/);
-  // Never block a seek on completion of a long or stalled stream.
-  if (bounded && hero.bytes) {
-    const file = hero.bytes;
-    const start = Number(bounded[1]), end = bounded[2] ? Number(bounded[2]) : file.size - 1;
-    if (start <= end && end < file.size) {
-      return new Response(file.slice(start,end+1,file.type),{status:206,headers:{
-        'content-type':file.type, 'accept-ranges':'bytes',
-        'content-length':String(end-start+1), 'content-range':'bytes '+start+'-'+end+'/'+file.size}});
-    }
-  }
+  if (conditionalVideo(request)) return fetch(request);
+  const eligible = (!hero.resuming || hero.warmGuestResume) && hero.owner?.startsWith('guest/');
+  if (eligible && hero.bytes) return localVideo(hero.bytes,requested) || fetch(request);
+  const bounded = eligible && requested?.match(/^bytes=(\d+)-(\d*)$/);
   // WebKit probes bytes 0-1 before requesting an explicit last byte.
   // CORS may hide Content-Range. In that case check the next request
   // against the server's 200 response before retaining a complete file.
@@ -652,7 +833,8 @@ self.addEventListener('fetch', event => {
         pendingPaint.delete(key);
         resolve(new Response('', {headers:{'Content-Type':'text/javascript','Cache-Control':'no-store'}}));
       };
-      const deadline = url.searchParams.get('guestVideo') === '1' ? 1200 :
+      const deadline = url.searchParams.get('guestVideo') === '1' ?
+        (url.searchParams.get('nativeVideo') === '1' ? 4500 : 1200) :
         url.searchParams.get('feedReload') === '1' ? 500 :
         url.searchParams.get('publicReload') === '1' ? 9000 : 1000;
       const timer = setTimeout(finish, deadline);
@@ -676,12 +858,37 @@ self.addEventListener('fetch', event => {
   }
   const preview = hero?.previews?.get(url.href);
   if (preview && event.request.method === 'GET' && event.request.destination === 'video' &&
-      !event.request.headers.has('if-range')) {
+      !conditionalVideo(event.request)) {
+    if (preview.validUntil <= Date.now()) delete preview.original;
+    if (hero.localRanges && hero.url !== url.href && preview.original) {
+      const hit = localVideo(preview.original,event.request.headers.get('range'));
+      if (hit) event.respondWith(Promise.resolve(hit));
+      return;
+    }
+    if (!hero.localRanges && /^guest\/\/\d+\//.test(hero.owner) && /Firefox\//.test(self.navigator?.userAgent)) {
+      if (hero.url !== url.href) {
+        const range = event.request.headers.get('range');
+        if (preview.bytes) {
+          const hit = localVideo(preview.bytes,range);
+          if (hit) event.respondWith(Promise.resolve(hit));
+        } else if (range === null || range === 'bytes=0-') {
+          event.respondWith(firefoxPreview(event,preview,url.href));
+        }
+        return;
+      }
+    }
     const match = event.request.headers.get('range')?.match(/^bytes=(\d+)-(\d*)$/);
     const start = Number(match?.[1]), end = match?.[2] ? Number(match[2]) : Infinity;
     const hit = match && (hero.url !== url.href || !hero.bytes) && previewSlice(preview,start,end);
     if (hit) {
       event.respondWith(Promise.resolve(hit));
+      return;
+    }
+    // Promotion can race the warm read. Join only overlapping requests, keeping
+    // the decoder's exact end (in particular WebKit's two-byte probe).
+    if (preview.pending && (hero.url !== url.href || !hero.bytes) && start >= preview.offset &&
+        start <= (preview.pendingEnd ?? prefixSize-1) && end >= start) {
+      event.respondWith(previewRange(event,preview,start,false,end));
       return;
     }
     if (hero.url !== url.href && start === 0 && end === 1) {

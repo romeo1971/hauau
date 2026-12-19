@@ -5,7 +5,8 @@ const target = new URL(location.href).searchParams.get('avatar');
 const memberHome = new URL(location.href).searchParams.has('home');
 const discovery = target === null && !memberHome;
 const firefoxGuest = discovery && new URL(location.href).searchParams.get('protocol') === 'guest-public-v23';
-const safariGuest = discovery && new URL(location.href).searchParams.get('protocol') === 'guest-public-v25';
+const safariVisibleGuest = discovery && new URL(location.href).searchParams.get('protocol') === 'guest-public-v26';
+const safariGuest = safariVisibleGuest || (discovery && new URL(location.href).searchParams.get('protocol') === 'guest-public-v25');
 // A new client can restore a page saved before the worker learned about
 // revocations. Its current protocol takes precedence over that old page.
 const verifyRows = new URL(location.href).searchParams.get('checkpointVersion') === '1';
@@ -21,7 +22,7 @@ function finishRevisionCheck(valid) {
 }
 let account, database, durableRead, databaseBlocked = false;
 function mediaDatabase() {
-  if (!database) database = new Promise((resolve, reject) => {
+  if (!database) database = new Promise(resolve => {
     const request = indexedDB.open('hauau.publicPlayback.v1', 1);
     request.onupgradeneeded = () => {
       request.result.createObjectStore('clips', {keyPath:'key'}).createIndex('until','until');
@@ -39,15 +40,30 @@ function mediaDatabase() {
       if (queuedMedia.size && !writingMedia) drainMedia();
     };
     request.onerror = () => {
+      // An earlier blocked event may already have settled this promise.
+      database = null;
       databaseBlocked = false;
       queuedMedia.clear();
-      reject(request.error);
+      resolve(null);
     };
-  }).catch(() => null);
+  }).catch(() => {
+    // indexedDB.open itself can throw before a request exists.
+    database = null;
+    return null;
+  });
   return database;
 }
 function clipKey(row, edition = revision, projectId = project) {
-  return JSON.stringify([projectId,account,row.id,edition,row.feedVideoUrl,row.publicationEpoch ?? 0]);
+  return JSON.stringify([projectId,account,row.id,row.mediaVersion ? 'doc:'+row.mediaVersion : edition,row.feedVideoUrl,row.publicationEpoch ?? 0]);
+}
+function homePrefix(part) {
+  if (!memberHome || !account || !part) return;
+  const {bytes,offset,end,total,etag} = part;
+  if (!(bytes instanceof Blob) || !/^video\/[a-z0-9.+-]+(?:;|$)/i.test(bytes.type) ||
+      !bytes.size || bytes.size > 1024 * 1024 || offset !== 0 || end !== bytes.size-1 ||
+      !Number.isSafeInteger(total) || total < bytes.size || total > 50 * 1024 * 1024 ||
+      (etag !== null && typeof etag !== 'string')) return;
+  return {bytes,offset,end,total,etag};
 }
 async function readMediaBlob(key, lookup) {
   // A suspended IndexedDB request may never complete or signal an error.
@@ -58,7 +74,10 @@ async function readMediaBlob(key, lookup) {
   });
   try {
     const db = await Promise.race([mediaDatabase(), deadline]);
-    if (!db) return null;
+    if (!db) {
+      if (lookup) lookup.unavailable = true;
+      return null;
+    }
     const tx = db.transaction('clips');
     const get = tx.objectStore('clips').get(key);
     const result = new Promise(resolve => {
@@ -66,24 +85,47 @@ async function readMediaBlob(key, lookup) {
       get.onsuccess = () => resolve(get);
     });
     const row = (await Promise.race([result, deadline]))?.result;
-    if (!(row?.until > Date.now())) return null;
-    if (lookup) lookup.until = row.until;
-    if (row.blob instanceof Blob) return row.blob;
-    return row.bytes instanceof ArrayBuffer ? new Blob([row.bytes], {type:row.type}) : null;
+    if (!row || row.key !== key) return null;
+    if (row.prefix) {
+      const part = row.prefix;
+      if (!lookup?.allowPrefix || !(part.bytes instanceof ArrayBuffer) ||
+          part.bytes.byteLength > 1024 * 1024 || typeof part.type !== 'string') return null;
+      const prefix = homePrefix({...part,bytes:new Blob([part.bytes],{type:part.type})});
+      if (prefix && Array.isArray(row.until) && row.until[1] === prefix.bytes.size) lookup.prefix = prefix;
+      return null;
+    }
+    const blob = row.blob instanceof Blob ? row.blob :
+      row.bytes instanceof ArrayBuffer ? new Blob([row.bytes], {type:row.type}) : null;
+    if (!blob?.size) return null;
+    if (lookup) {
+      // Both old and new video records are keyed by project, viewer, card,
+      // edition, URL and publication epoch. Only an authorized row can
+      // consume this lookup. The old numeric expiry was not a grant.
+      if (blob.size > 50 * 1024 * 1024 || (Array.isArray(row.until) && row.until[1] !== blob.size)) return null;
+      lookup.until = Number.MAX_SAFE_INTEGER;
+      return blob;
+    }
+    return row.until > Date.now() ? blob : null;
   } finally { clearTimeout(timer); }
 }
-// A suspended store must not retain a full file for every swipe. Only the
-// newest pending poster and video are useful for a subsequent reload.
+// Coalesce repeated writes of the same original, not different cards.
+// A stalled store can retain the latest Home selection and two neighbours,
+// plus the transaction already in progress. Posters retain their own slot.
 const queuedMedia = new Map();
-let writingMedia = false;
+let writingMedia = false, writingEntry;
 function cacheMedia(kind, key, blob) {
   if (terminal || typeof indexedDB === 'undefined') return;
-  // Only writes need the shared lifetime. Never block a returning port's
-  // ping or its publication check on a synchronous helper download.
-  if (typeof avatarPlayback === 'undefined') {
+  if (kind === 'poster' && typeof avatarPlayback === 'undefined') {
     try { importScripts('avatar-playback-v1.js'); } catch (_) { return; }
   }
-  queuedMedia.set(kind,{key,blob,generation:version,until:Date.now() + avatarPlayback.lifetime});
+  // Keep the existing index without a blocking schema upgrade. An array
+  // sorts after numeric expiries and carries the byte size for key-only
+  // eviction, avoiding materialization of every cached video on each write.
+  const until = kind === 'video' ? [Date.now(),blob.size] : Date.now() + avatarPlayback.lifetime;
+  const slot = kind === 'video' && memberHome ? key : kind;
+  queuedMedia.delete(slot);
+  queuedMedia.set(slot,{key,blob,generation:version,until});
+  if (memberHome && queuedMedia.size > 3) queuedMedia.delete(queuedMedia.keys().next().value);
   if (!writingMedia && !databaseBlocked) drainMedia();
 }
 async function drainMedia() {
@@ -95,12 +137,39 @@ async function drainMedia() {
       const next = queuedMedia.keys().next().value;
       const entry = queuedMedia.get(next);
       queuedMedia.delete(next);
-      if (entry.until > Date.now()) await writeMediaBlob(db,entry).catch(() => {});
+      if (Array.isArray(entry.until) || entry.until > Date.now()) {
+        writingEntry = entry;
+        await writeMediaBlob(db,entry).catch(() => {});
+        writingEntry = null;
+      }
     }
   } finally {
     if (!databaseBlocked) queuedMedia.clear();
     writingMedia = false;
   }
+}
+// Only evict other originals when the browser actually rejects the write.
+// Never load video bodies for eviction or clear a different viewer's data.
+function freeVideoSpace(db, key, size) {
+  const viewer = JSON.stringify(JSON.parse(key).slice(0,2)).slice(0,-1)+',';
+  return new Promise((resolve,reject) => {
+    const tx = db.transaction('clips','readwrite');
+    let count = 0;
+    tx.oncomplete = () => resolve(count > 0);
+    tx.onabort = () => reject(tx.error);
+    const store = tx.objectStore('clips');
+    const scan = store.index('until').openKeyCursor();
+    scan.onsuccess = () => {
+      const cursor = scan.result;
+      if (!cursor) return;
+      if (cursor.primaryKey !== key && cursor.primaryKey.startsWith(viewer)) {
+        store.delete(cursor.primaryKey);
+        size -= Array.isArray(cursor.key) ? cursor.key[1] : size;
+        if (++count >= 4 || size <= 0) return;
+      }
+      cursor.continue();
+    };
+  });
 }
 async function writeMediaBlob(db, {key,blob,until,generation}) {
   function put(media) {
@@ -110,10 +179,19 @@ async function writeMediaBlob(db, {key,blob,until,generation}) {
       tx.onabort = () => reject(tx.error);
       const store = tx.objectStore('clips');
       store.put({key,until,...media});
-      const expired = store.index('until').openKeyCursor(IDBKeyRange.upperBound(Date.now()));
-      expired.onsuccess = () => {
-        const cursor = expired.result;
-        if (cursor) { store.delete(cursor.primaryKey); cursor.continue(); }
+      const video = Array.isArray(until);
+      const prefix = JSON.stringify(JSON.parse(key).slice(0,3)).slice(0,-1)+',';
+      // Remove only superseded versions of this viewer's card. Numeric
+      // records may still contain valid legacy videos, so expire photos only.
+      const scan = video ? store.openKeyCursor(IDBKeyRange.bound(prefix,prefix+'\uffff')) :
+        store.index('until').openKeyCursor(IDBKeyRange.upperBound(Date.now()));
+      scan.onsuccess = () => {
+        const cursor = scan.result;
+        if (!cursor) return;
+        if (video ? cursor.primaryKey !== key : cursor.primaryKey.startsWith('["guest-photo",')) {
+          store.delete(cursor.primaryKey);
+        }
+        cursor.continue();
       };
     });
   }
@@ -122,15 +200,20 @@ async function writeMediaBlob(db, {key,blob,until,generation}) {
   } catch (error) {
     // Some ephemeral stores accept binary values but reject Blob records.
     // Retry once in the same store, with the original identity and expiry.
-    const current = () => generation === version && !terminal && ports.size && until > Date.now();
-    if (error?.name === 'QuotaExceededError' || !current()) return;
+    const current = () => generation === version && !terminal && ports.size &&
+      (Array.isArray(until) || until > Date.now());
+    if (!current()) return;
+    if (error?.name === 'QuotaExceededError') {
+      if (Array.isArray(until) && await freeVideoSpace(db,key,blob.size) && current()) await put({blob});
+      return;
+    }
     const bytes = await blob.arrayBuffer();
     if (current()) await put({bytes,type:blob.type});
   }
 }
 function keepClip(row, blob) {
   clearHotClip();
-  hotClip = {id:row.id,url:row.feedVideoUrl,blob};
+  hotClip = {id:row.id,url:row.feedVideoUrl,blob, key:row.mediaVersion && clipKey(row)};
   if ('onconnect' in self) {
     try { hotClip.objectUrl = URL.createObjectURL(blob); }
     catch (_) { /* The page can still open the bytes in its own document. */ }
@@ -149,7 +232,7 @@ function posterFor(row) {
     if (localCounts) localCounts.posters++;
     const generation = version;
     const key = !target && !memberHome && !account && revision && row.isPublic === true
-      ? JSON.stringify(['guest-photo',project,row.id,revision,url]) : null;
+      ? JSON.stringify(['guest-photo',project,row.id,row.mediaVersion ? 'doc:'+row.mediaVersion : revision,url,row.publicationEpoch ?? 0]) : null;
     poster = (async () => {
       if (key) {
         const cached = await readMediaBlob(key).catch(() => null);
@@ -189,36 +272,68 @@ const prefetchedAfter = new WeakSet();
 function canAnnounce(port) {
   return ports.has(port) && (port.opened || port.preparingLogin) && !port.awaitingRevision;
 }
-// A returning Safari guest can reuse one adjacent public original from disk.
-// Neither the selected decoder nor its in-flight lookup belongs to this read.
+// Only return adjacent public originals from the currently confirmed page.
 async function guestReturnClip(port, data) {
   function previous() {
-    if (!safariGuest || !verifyRows || !port.opened || !port.explore || !canAnnounce(port) ||
-        terminal || revisionCheck || account !== null || !revision || project !== data.project || pivot !== data.pivot ||
-        version !== data.version || revision !== data.revision || selected !== data.selected ||
-        port.reloadClip?.id !== selected || port.reloadClip.url !== data.source) return;
+    const eligible = memberHome ? account && data.account === account :
+      safariGuest && port.explore && account === null;
+    if (!eligible || !verifyRows || !port.opened || !canAnnounce(port) ||
+        terminal || revisionCheck || !revision || project !== data.project || pivot !== data.pivot ||
+        version !== data.version || revision !== data.revision || selected !== data.selected) return;
     const items = activePage()?.page.items;
     const index = items?.findIndex(row => row.id === selected);
-    if (!(index > 0)) return;
-    const current = items[index], row = items[index-1];
-    if (current.isPublic === true && current.hasFeedVideo && current.feedVideoUrl === data.source &&
-        (current.publicationEpoch ?? 0) === data.sourceEpoch && row.isPublic === true && row.hasFeedVideo &&
+    if (!(index >= 0)) return;
+    const current = items[index], row = items[index-1]?.id === data.id ? items[index-1] : items[index+1];
+    if (current.isPublic === true && current.feedVideoUrl === data.source &&
+        (current.publicationEpoch ?? 0) === data.sourceEpoch && row?.isPublic === true && row.hasFeedVideo &&
         row.id === data.id && row.id !== selected && row.feedVideoUrl && row.feedVideoUrl === data.url &&
         (row.publicationEpoch ?? 0) === data.epoch) return row;
   }
   const row = previous();
-  if (!row || port.returnRead || !Number.isSafeInteger(data.request) ||
-      hotClip?.blob.size >= 50 * 1024 * 1024) return;
-  port.returnRead = true;
-  const lookup = lookupClip(clipKey(row));
+  if (!row || !Number.isSafeInteger(data.request) || (!memberHome && hotClip?.blob.size >= 50 * 1024 * 1024)) return;
+  const key = clipKey(row);
+  // Combining separate byte ranges requires the file's media version.
+  // A legacy directory revision alone only qualifies complete originals.
+  const allowPrefix = memberHome && typeof row.mediaVersion === 'string' && !!row.mediaVersion.trim();
+  if (data.type === 'guestReturnPrefix') {
+    if (!allowPrefix) return;
+    const prefix = homePrefix(data.prefix);
+    const miss = port.prefixMisses?.get(row);
+    if (!prefix || miss?.request !== data.request || miss.key !== key || miss.selected !== selected) return;
+    // WebKit can reject a nested Blob with UnknownError on transaction
+    // completion. Store the bounded interval directly as binary instead.
+    const [db,bytes] = await Promise.all([mediaDatabase(),prefix.bytes.arrayBuffer()]);
+    if (!db || bytes.byteLength !== prefix.bytes.size || previous() !== row ||
+        clipKey(row) !== key || port.prefixMisses?.get(row) !== miss) return;
+    port.prefixMisses.delete(row);
+    // Insert only. An original committed by a different tab always wins.
+    // Failure, including quota exhaustion, must not evict other videos.
+    const store = db.transaction('clips','readwrite').objectStore('clips');
+    const stored = {...prefix,bytes,type:prefix.bytes.type};
+    store.add({key,until:[Date.now(),bytes.byteLength],prefix:stored}).onerror = event => event.preventDefault();
+    return;
+  }
+  if ('prefix' in data || 'blob' in data || 'miss' in data) return;
+  const reads = port.neighborReads ??= new Set();
+  if (reads.has(key) || reads.size >= 2) return;
+  reads.add(key);
+  const lookup = lookupClip(key,allowPrefix);
   const blob = await lookup.result;
+  reads.delete(key);
   if (previous() !== row || lookup.key !== clipKey(row)) return;
   if (!blob) {
-    port.postMessage({...data,miss:true});
+    if (allowPrefix && !lookup.prefix) {
+      // Only the two neighbors of this selection can complete a prefix.
+      port.prefixMisses ??= new WeakMap();
+      port.prefixMisses.set(row,{key,selected,request:data.request});
+    }
+    port.postMessage({...data,miss:true,...(lookup.prefix && {prefix:lookup.prefix})});
     return;
   }
   if (blob.size > 0 && blob.type.startsWith('video/') && lookup.until > Date.now() &&
-      blob.size + (hotClip?.blob.size ?? 0) <= 50 * 1024 * 1024) {
+      // Home retains at most two adjacent Blob handles. The per-file limit
+      // was already checked by readMediaBlob; the playing file is separate.
+      (memberHome || blob.size + (hotClip?.blob.size ?? 0) <= 50 * 1024 * 1024)) {
     port.postMessage({...data,blob,until:lookup.until});
   }
 }
@@ -254,18 +369,28 @@ async function announce(port, selectedPortrait) {
   if (memberHome && row?.isPublic === true && row.hasFeedVideo && !('feedVideoUrl' in row)) {
     let request = homeClips.get(row);
     if (!request) {
-      request = publicPage({id:row.id, feedVideo:true});
+      const requestedAt = Date.now();
+      request = publicPage({id:row.id, checkpointVersion:1}).then(result => {
+        const fresh = result.items.find(item => item.id === row.id && item.isPublic === true);
+        if (!fresh || (fresh.hasFeedVideo && !fresh.feedVideoUrl)) throw Error('Unconfirmed Home media');
+        if (fresh.privateChatForMs > 0) fresh.privateChatUntilMs = requestedAt + fresh.privateChatForMs;
+        delete fresh.privateChatForMs;
+        return fresh;
+      });
       homeClips.set(row, request);
     }
     try {
-      const result = await request;
+      const fresh = await request;
       if (generation !== version || selected !== id || !canAnnounce(port)) return;
-      const clip = result.items.find(clip => clip.id === row.id);
-      row.feedVideoUrl ??= clip?.feedVideoUrl || null;
+      // Replace the entire projection so an older name/photo cannot inherit a newer video.
+      for (const field of Object.keys(row)) delete row[field];
+      Object.assign(row, fresh);
     } catch (_) {
       if (homeClips.get(row) === request) homeClips.delete(row);
       if (generation !== version || selected !== id || !canAnnounce(port)) return;
-      // Flutter can retry the public clip lookup with this validated page.
+      // No source-only fallback after a failed authorization.
+      endWatch('fallback');
+      return;
     }
   }
   // The login form can prepare the ordered public directory. No viewer,
@@ -280,11 +405,11 @@ async function announce(port, selectedPortrait) {
   // Start the first photo in parallel with the local video lookup on guest entry.
   if (!target && !memberHome && !account && row && !port.reloadClip) posterFor(row);
   let pendingPhotoClip = false;
-  // On Home the playback checkpoint can precede Flutter's media selection.
-  // Do not start an HTTPS player while its own local lookup is in flight.
-  const restoredVideo = memberHome && checkpoint?.revision === revision && checkpoint?.id === row?.id &&
+  // Home can have a durable original even without a playback checkpoint.
+  // An early row alone would start an HTTPS player before that read finishes.
+  const homeVideo = memberHome && revision &&
     row?.isPublic === true && row.feedVideoUrl && port.photoAvatar !== row.id;
-  if (((memberHome && !restoredVideo) || guestPhoto || (target && port.photoAvatar === row?.id)) && active && !port.reloadClip &&
+  if (((memberHome && !homeVideo) || guestPhoto || (target && port.photoAvatar === row?.id)) && active && !port.reloadClip &&
       (port.earlyId !== id || port.earlyVersion !== version)) {
     port.earlyId = id;
     port.earlyVersion = version;
@@ -307,6 +432,7 @@ async function announce(port, selectedPortrait) {
     if (durableRead?.key !== key) durableRead = lookupClip(key);
     const lookup = durableRead;
     const blob = await lookup.result;
+    if (lookup.unavailable && durableRead === lookup) durableRead = null;
     if (generation !== version || selected !== id || !canAnnounce(port)) return;
     if (blob && lookup.until > Date.now() && !hotClip && key === clipKey(row)) keepClip(row,blob);
   }
@@ -329,7 +455,7 @@ async function announce(port, selectedPortrait) {
       clipBytes, clipObjectUrl});
     return;
   }
-  if (pendingPhotoClip || ((restoredVideo || port.explore || discovery) && row?.feedVideoUrl &&
+  if (pendingPhotoClip || ((homeVideo || port.explore || discovery) && row?.feedVideoUrl &&
       (port.earlyId !== row.id || port.earlyVersion !== version))) {
     port.earlyId = row.id;
     port.earlyVersion = version;
@@ -365,18 +491,15 @@ async function read(cursor) {
   const request = (async () => {
     if (localCounts) localCounts.pages++;
     const requestedAt = Date.now();
-    const [result, clip] = await Promise.all([
-      publicPage({checkpointVersion:1,...(target ? {id:target} :
-        {...(memberHome ? {memberHome:true} : {discoverFrom:pivot}), ...(cursor && {after:cursor})})}),
-      target ? publicPage({id:target, feedVideo:true}).catch(() => null) : null,
-    ]);
+    // The card and its playable URL must come from the same authorized snapshot.
+    const result = await publicPage({checkpointVersion:1,...(target ? {id:target} :
+      {...(memberHome ? {memberHome:true} : {discoverFrom:pivot}), ...(cursor && {after:cursor})})});
     if (generation !== version) throw Error('Directory changed');
     const page = {items:result.items.filter(row => row.isPublic === true ||
       (!discovery && row.isPublic === false && row.guestVisible === true && (!target || row.id === target))), next:result.next || null};
     if (result.checkpointVersion===1) page.checkpointVersion=1;
     for (const row of page.items) {
       if ((target !== null || memberHome) && row.privateChatForMs > 0) row.privateChatUntilMs = requestedAt + row.privateChatForMs;
-      if (row.hasFeedVideo && row.id === target && clip?.items?.[0]?.id === target) row.feedVideoUrl = clip.items[0].feedVideoUrl;
       delete row.privateChatForMs;
     }
     for (let i = discovery ? page.items.length - 1 : 0; i > 0; --i) {
@@ -396,18 +519,26 @@ async function read(cursor) {
   finally { if (pending.get(cursor) === request) pending.delete(cursor); }
 }
 
-async function prepare(preferred) {
+async function prepare(preferred, previous, cursor) {
   const generation = version;
   try {
-    let cursor = '';
     const visited = new Set();
     while (true) {
       if (visited.has(cursor)) throw Error('Repeated directory cursor');
       visited.add(cursor);
       const page = await read(cursor);
       if (generation !== version) return;
+      // The old last page can disappear. Restart once instead of walking
+      // the directory looking for a removed or no longer visible card.
+      if (!page.items.length && !visited.has('')) {
+        cursor = '';
+        continue;
+      }
       if (page.items.length || !page.next) {
         if (!selected) selected = page.items.find(row => row.id === preferred)?.id ?? page.items[0]?.id;
+        const fresh = page.items.find(row => row.id === selected);
+        if (previous?.key && fresh?.isPublic === true && fresh.mediaVersion &&
+            previous.key === clipKey(fresh) && !hotClip) keepClip(fresh,previous.blob);
         break;
       }
       cursor = page.next;
@@ -418,8 +549,14 @@ async function prepare(preferred) {
   }
 }
 
-function lookupClip(key) {
-  const lookup = {key};
+function lookupClip(key,allowPrefix = false) {
+  // A fast reversal can arrive before IndexedDB has committed this exact file.
+  // Both callers still check publication, the viewer and the active selection.
+  const entry = queuedMedia.get(key) || (writingEntry?.key === key && writingEntry);
+  if (entry && entry.generation === version) {
+    return {key,until:Number.MAX_SAFE_INTEGER,result:Promise.resolve(entry.blob)};
+  }
+  const lookup = {key,allowPrefix};
   lookup.result = readMediaBlob(key,lookup).catch(() => null);
   return lookup;
 }
@@ -488,16 +625,27 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
   // worker can process the open/get callbacks again after importScripts.
   if (earlyKey) earlyClip = lookupClip(earlyKey);
   restore = saved;
-  function confirmed(next, changed=false) {
+  function confirmed(next, changedRows) {
     retryDelay = 300;
     finishRevisionCheck(true);
-    if (!changed && version && next === revision) {
+    if (!changedRows && version && next === revision) {
       for (const port of ports) {
         if (port.awaitingRevision) { port.awaitingRevision = false; announce(port); }
       }
       return;
     }
-    const preferred = selected ?? restore?.selected;
+    const saved = restore && (restore.until === undefined || restore.until > Date.now()) &&
+      (restore.account === undefined || restore.account === account) ? restore : null;
+    restore = null;
+    const candidateId = selected ?? saved?.selected;
+    const preferred = !changedRows || changedRows.some(row => row.id === candidateId && row.isPublic === true)
+      ? candidateId : undefined;
+    // A changed directory invalidates the rows, not their pagination hint.
+    // Re-read that page from the server before selecting or reusing bytes.
+    const active = selected ? activePage() : saved?.active;
+    const cursor = !target && typeof active?.cursor === 'string' &&
+      active.page?.items.some(row => row.id === preferred && row.isPublic === true) ? active.cursor : '';
+    const previous = preferred && hotClip?.key ? {key:hotClip.key,blob:hotClip.blob} : null;
     revision = next;
     version++;
     posterUrl = poster = null;
@@ -505,11 +653,7 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
     clearHotClip();
     pages.clear();
     pending.clear();
-    const saved = restore;
-    restore = null;
-    if (saved && revision && saved.revision === revision && saved.active?.page &&
-        (saved.until === undefined || saved.until > Date.now()) &&
-        (saved.account === undefined || saved.account === account) &&
+    if (!changedRows && saved && revision && saved.revision === revision && saved.active?.page &&
         (!discovery || saved.active.page.items.every(row => row.isPublic === true)) &&
         (!target || saved.active.page.items.every(row => row.isPublic === true && row.id === target))) {
       pages.set(saved.active.cursor, saved.active.page);
@@ -520,7 +664,7 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
     }
     earlyClip = null;
     for (const port of ports) { port.awaitingRevision = false; announce(port); }
-    if (!activePage()) prepare(preferred);
+    if (!activePage()) prepare(preferred, previous, cursor);
   }
   // A reconnecting listener can report its cache before the server replies.
   // Check the same public revision independently; never authorize a new page
@@ -585,8 +729,7 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
             return;
           }
         }
-        if (!valid) {restore=null;earlyClip=null;}
-        confirmed(result.revision,!valid);
+        confirmed(result.revision,valid ? undefined : result.items);
         return;
       }
       const response = await fetch(base + path, {cache:'no-store', credentials:'omit', signal:request.signal});
@@ -731,7 +874,7 @@ function connect(port) {
     }
     if (data.type === 'close') return closePort(port,data);
     // A missing local copy or a failed Blob transfer must not restart the feed.
-    if (data.type === 'guestReturnClip') return guestReturnClip(port,data).catch(() => {});
+    if (data.type === 'guestReturnClip' || data.type === 'guestReturnPrefix') return guestReturnClip(port,data).catch(() => {});
     // A tab can reconnect before the failed visit's final close arrives.
     if (terminal) return port.postMessage(terminal);
     try {
@@ -797,7 +940,7 @@ function connect(port) {
           // against this worker's rows, then verify the destination page
           // (which may be the next page) before announcing anything.
           const media = data.saved?.media;
-          if (firefoxGuest && verifyRows && checkUntilLive && account === null && data.explore &&
+          if ((firefoxGuest || safariVisibleGuest) && verifyRows && checkUntilLive && account === null && data.explore &&
               data.saved?.account === null && data.saved.until > Date.now() && data.saved.revision === revision &&
               media?.visibleEpoch != null && media.account === null && media.photos === false &&
               revision && media.revision === revision && media.id === data.saved.selected && media.id !== selected &&
@@ -839,19 +982,17 @@ function connect(port) {
         if (!ports.has(port)) return;
         const row = [...pages.values()].flatMap(page => page.items).find(row => row.id === data.id);
         if (!row) return;
-        if (data.type === 'prepareClip') {
-          // A Home neighbour's public clip was already resolved by Flutter.
-          // Keep the selected card, its decoder URL and its subscriptions live.
-          if (memberHome && data.version === version && row.isPublic === true && row.hasFeedVideo &&
-              !('feedVideoUrl' in row) && typeof data.url === 'string' && data.url) row.feedVideoUrl = data.url;
-          return;
-        }
+        if (memberHome && data.type !== 'select') return;
+        if (data.type === 'prepareClip') return;
         if (data.type === 'clip') {
           if (data.version !== version || row.isPublic !== true || !row.hasFeedVideo ||
               row.feedVideoUrl || typeof data.url !== 'string' || !/^https?:\/\//i.test(data.url)) return;
           row.feedVideoUrl = data.url;
           if (selected !== row.id) return;
-        } else selected = row.id;
+        } else {
+          if (selected !== row.id) port.prefixMisses = null;
+          selected = row.id;
+        }
         if (hotClip && (hotClip.id !== selected || hotClip.url !== row.feedVideoUrl)) clearHotClip();
         announce(port,data.type === 'select' ? data.portraitCached : null);
       }

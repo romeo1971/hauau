@@ -1,3 +1,4 @@
+import 'gallery_network_thumbnail.dart';
 import 'dart:async';
 
 import '../../models/media_money.dart';
@@ -253,8 +254,10 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
       fit: StackFit.expand,
       children: [
         // Image
-        Image.network(
-          widget.media.thumbUrl ?? widget.media.url,
+        Image(
+          image: GalleryNetworkThumbnail.forViewer(
+            widget.media.thumbUrl ?? widget.media.url,
+          ),
           fit: BoxFit.cover,
           errorBuilder: (context, error, stack) =>
               _buildFallbackIcon(Icons.image),

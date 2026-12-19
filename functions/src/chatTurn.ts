@@ -12,8 +12,15 @@ export class TurnError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+// Keep in sync with backend/app/chat_turn.py. A dead worker loses its
+// reservation inside the client's 90-second polling budget.
+const leaseMs = 45_000;
+
 export async function beginChatTurn(chat: DocumentReference, userId: string, avatarId: string,
   id: string, message: string, circleId: string, revision: string) {
+  if (typeof message !== 'string' || !message.trim() || /[\uD800-\uDFFF]/u.test(message))
+    throw new TurnError(400, 'Invalid message');
+  if (message.length > 16000) throw new TurnError(403, 'Message too long');
   if (!/^[a-zA-Z0-9_-]{16,80}$/.test(id)) throw new TurnError(400, 'Invalid turn ID');
   const receipt = chat.collection('turns').doc(id);
   const question = chat.collection('messages').doc('u-' + id);
@@ -47,25 +54,40 @@ export async function beginChatTurn(chat: DocumentReference, userId: string, ava
     }
     if (member.get('answers') >= 5) throw new TurnError(403,'Circle complete');
     if (member.get('leaseUntil') > now) throw new TurnError(409,'Another answer is pending');
-    tx.update(member.ref,{lease:claim,leaseUntil:now + 15 * 60_000});
+    tx.update(member.ref,{lease:claim,leaseUntil:now + leaseMs});
     if (!current.exists) {
       tx.set(question, {sender:'user', content:message, text:message, timestamp:now, user_id:userId,
         avatar_id:avatarId, message_id:question.id, isUser:true});
-      const sharedName = /\b(?:mein\s+name\s+ist|ich\s+hei(?:ss|ß)e?)\s+\S/i.test(message);
+      const sharedName = /(?:^|[^\p{L}\p{N}_])(?:mein\s+name\s+ist|ich\s+hei(?:ss|ß)e?)\s+([A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß-]*[A-Za-zÄÖÜäöüß](?:\s+[A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß-]*[A-Za-zÄÖÜäöüß]){0,2})(?=$|[^\p{L}\p{N}_-])/iu.test(message);
       tx.set(chat, {userId, avatarId, circleId, updatedAt:now, ...(sharedName && {nameSource:question.id})}, {merge:true});
     }
-    tx.set(receipt, {digest, claim, circleId, revision, state:'processing', leaseUntil:now + 15 * 60_000});
+    tx.set(receipt, {digest, claim, circleId, revision, state:'processing', leaseUntil:now + leaseMs});
     return null;
   });
   return {
     replay, context,
+    async renew() {
+      const ref = avatar.collection('circles').doc(circleId).collection('members').doc(userId);
+      return chat.firestore.runTransaction(async tx => {
+        const [row, member] = await tx.getAll(receipt, ref);
+        const now = Date.now();
+        if (row.get('claim') !== claim || row.get('state') !== 'processing' ||
+            member.get('lease') !== claim || row.get('leaseUntil') <= now ||
+            member.get('leaseUntil') <= now) return false;
+        const leaseUntil = now + leaseMs;
+        tx.update(receipt, {leaseUntil});
+        tx.update(ref, {leaseUntil});
+        return true;
+      });
+    },
     async finish(answer: string, sources: string[], confidence: number, pendingSpeech = false) {
       await chat.firestore.runTransaction(async tx => {
         const [current, profile] = await Promise.all([tx.get(receipt), tx.get(avatar)]);
         if (!(await tx.get(question)).exists) throw new TurnError(410, 'Question removed');
         const {member}=await chatMembership(tx,profile,userId,circleId,revision);
         const answers=member.get('answers')+1;
-        if (member.get('lease')!==claim || answers>5 || !answer.trim()) throw new TurnError(409,'Circle changed');
+        if (member.get('lease')!==claim || !answer.trim()) throw new TurnError(409,'Circle changed');
+        if (answers>5) throw new TurnError(403,'Circle complete');
         const bonus=answers===5 ? await prepareGhostEntry(tx,userId,'chat_'+mediaKey([avatarId,circleId]),25,'chat',{avatarId,circleId}) : null;
         if (current.get('claim') !== claim || current.get('state') !== 'processing')
           throw new TurnError(409, 'Turn was reclaimed');

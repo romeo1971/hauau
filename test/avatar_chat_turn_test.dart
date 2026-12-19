@@ -2,9 +2,130 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sunriza26/services/avatar_chat_turn.dart';
 
 void main() {
+  group('pending chat turns', () {
+    var sequence = 0;
+    setUp(() => SharedPreferences.setMockInitialValues({}));
+    Future<PendingChatTurn> send(
+      PendingChatTurns turns,
+      String text, {
+      String uid = 'one',
+      int? login = 1,
+    }) async => (await turns.reserve(
+      project: 'demo',
+      uid: uid,
+      login: login,
+      avatar: 'avatar',
+      circle: 'circle',
+      revision: 'v1',
+      text: text,
+      current: () => true,
+      create: () => 'synthetic-turn-${++sequence}',
+    ))!;
+
+    test(
+      'A, B, A survives screen recreation and acknowledges only A',
+      () async {
+        final turns = PendingChatTurns();
+        final a = await send(turns, 'A');
+        final b = await send(turns, 'B');
+        expect(b.id, isNot(a.id));
+        expect((await send(turns, 'A')).id, a.id);
+        final reopened = PendingChatTurns();
+        final retry = await send(reopened, 'A');
+        expect(retry.id, a.id);
+        await retry.acknowledge();
+        expect(reopened.contains(a.id), isFalse);
+        final next = await send(reopened, 'A');
+        expect(next.id, isNot(a.id));
+        await retry.acknowledge();
+        expect((await send(PendingChatTurns(), 'A')).id, next.id);
+        expect((await send(PendingChatTurns(), 'B')).id, b.id);
+      },
+    );
+
+    test(
+      'confirmed 410 retires only that ID and waits for manual resend',
+      () async {
+        for (final python in [false, true]) {
+          final turns = PendingChatTurns();
+          final a = await send(turns, 'A');
+          final b = await send(turns, 'B');
+          final calls = <bool>[];
+          await expectLater(
+            submitAvatarChatTurn(
+              stillAuthorized: () => true,
+              hasPythonBackend: true,
+              onRemoved: a.acknowledge,
+              post: (fallback) async {
+                calls.add(fallback);
+                if (python && !fallback) return http.Response('', 503);
+                return http.Response(
+                  fallback
+                      ? '{"detail":"Answer removed"}'
+                      : '{"error":"Question removed"}',
+                  410,
+                );
+              },
+            ),
+            throwsA(isA<ChatTurnRemoved>()),
+          );
+          expect(calls, [false, if (python) true]);
+          expect(turns.contains(a.id), isFalse);
+          expect((await send(PendingChatTurns(), 'A')).id, isNot(a.id));
+          expect((await send(PendingChatTurns(), 'B')).id, b.id);
+        }
+      },
+    );
+
+    test('unrelated 410 keeps the original pending ID', () async {
+      final turns = PendingChatTurns();
+      final a = await send(turns, 'A');
+      await expectLater(
+        submitAvatarChatTurn(
+          stillAuthorized: () => true,
+          hasPythonBackend: true,
+          onRemoved: a.acknowledge,
+          post: (_) async => http.Response('{"error":"Endpoint gone"}', 410),
+        ),
+        throwsStateError,
+      );
+      expect((await send(turns, 'A')).id, a.id);
+    });
+
+    test('account and login changes cannot reuse pending messages', () async {
+      final turns = PendingChatTurns();
+      final a = await send(turns, 'A');
+      expect((await send(turns, 'A', uid: 'two')).id, isNot(a.id));
+      final other = await send(turns, 'A', login: 2);
+      expect(other.id, isNot(a.id));
+      await a.acknowledge();
+      expect((await send(PendingChatTurns(), 'A', login: 2)).id, other.id);
+    });
+
+    test(
+      'memory wins after storage failure and a stale persisted receipt',
+      () async {
+        final stale = await send(PendingChatTurns(), 'A');
+        var offline = true;
+        final turns = PendingChatTurns(
+          storage: () async {
+            if (offline) throw StateError('unavailable');
+            return SharedPreferences.getInstance();
+          },
+        );
+        final a = await send(turns, 'A');
+        expect(a.id, isNot(stale.id));
+        await send(turns, 'B');
+        offline = false;
+        expect((await send(turns, 'A')).id, a.id);
+        expect((await send(PendingChatTurns(), 'A')).id, a.id);
+      },
+    );
+  });
   test(
     'Audio fallback runs once without server confirmation and respects mute and account changes',
     () async {

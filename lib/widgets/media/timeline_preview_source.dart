@@ -1,3 +1,4 @@
+import 'gallery_network_thumbnail.dart';
 import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart';
@@ -45,8 +46,9 @@ class TimelinePreviewSource {
       .._mime = data.mimeType;
   }
 
-  ImageProvider get image =>
-      _bytes == null ? NetworkImage(url) : MemoryImage(_bytes!);
+  ImageProvider get image => _bytes == null
+      ? GalleryNetworkThumbnail.forViewer(url)
+      : MemoryImage(_bytes!);
 
   Source get audio =>
       _bytes == null ? UrlSource(url) : BytesSource(_bytes!, mimeType: _mime);

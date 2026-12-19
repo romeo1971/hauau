@@ -2,7 +2,7 @@ import * as admin from 'firebase-admin';
 import {FieldValue} from 'firebase-admin/firestore';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {onDocumentWritten} from 'firebase-functions/v2/firestore';
-import {randomBytes, randomUUID, scrypt, timingSafeEqual} from 'crypto';
+import {createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual} from 'crypto';
 import {promisify} from 'util';
 import {validMediaId, mediaKey} from './mediaPricing';
 import {storageObjectPath} from './mediaDeletion';
@@ -138,18 +138,50 @@ function visibleMedia(avatar:Doc) {
   const data = avatar.data()!;
   const images: string[] = Array.isArray(data.imageUrls) ? data.imageUrls : [];
   const cover = data.avatarImageUrl || images[0];
-  return [...new Set([cover,...images.filter(url=>data.imageTimeline?.explorerVisible?.[url] === true),data.training?.heroVideoUrl])]
-    .filter((url):url is string=>typeof url==='string' && !!url)
-    .flatMap(url=>{
-      const path=storageObjectPath(url,admin.storage().bucket().name);
-      if (!path?.startsWith('avatars/'+avatar.id+'/')) return [];
-      return [{path, key:mediaKey([path]), type:url===data.training?.heroVideoUrl?'video':'image'}];
-    });
+  const hero = data.training?.heroVideoUrl;
+  const visible = images.filter(url => data.imageTimeline?.explorerVisible?.[url] === true);
+  const media = new Map<string, {path:string; key:string; type:'image'|'video'}>();
+  for (const url of new Set([cover,...visible,hero])) {
+    if (typeof url !== 'string' || !url) continue;
+    const path = storageObjectPath(url,admin.storage().bucket().name);
+    if (!path?.startsWith('avatars/'+avatar.id+'/')) continue;
+    // HTTPS and gs:// can name the same object. Match the file identity
+    // used by mediaKey, retaining the video's role and the original order.
+    if (!media.has(path) || url === hero) {
+      media.set(path,{path,key:mediaKey([path]),type:url === hero ? 'video' : 'image'});
+    }
+  }
+  return [...media.values()];
 }
-function selectedMedium(media: ReturnType<typeof visibleMedia>, key: unknown) {
+function selectedMedium(media: ReturnType<typeof visibleMedia>, key: unknown, version?: string) {
   const item = media.find(row => row.key === key);
   if (!item) throw denied();
-  return {state:'media' as const, path:item.path};
+  return {state:'media' as const, path:item.path, cacheVersion:item.type==='video' ? version : undefined};
+}
+
+// Firestore rules deny all client access to this project-local root.
+// Share only the root lookup across requests, never the media grant or derived key.
+const videoRoots = new WeakMap<FirebaseFirestore.Firestore, Promise<Buffer>>();
+function videoRoot(db:FirebaseFirestore.Firestore) {
+  const cached = videoRoots.get(db);
+  if (cached) return cached;
+  const ref = db.doc('serverSecrets/privateVideoCacheV1');
+  const pending = db.runTransaction(async tx => {
+    const doc = await tx.get(ref);
+    if (!doc.exists) {
+      const root = randomBytes(32);
+      tx.create(ref,{root});
+      return root;
+    }
+    const root = doc.get('root');
+    if (!Buffer.isBuffer(root) || root.length !== 32) throw new Error('Invalid video cache root');
+    return root;
+  }).catch(error => {
+    videoRoots.delete(db);
+    throw error;
+  });
+  videoRoots.set(db,pending);
+  return pending;
 }
 export async function privateSearch(db:FirebaseFirestore.Firestore, query:string, uid?:string) {
   const term=normalizeAvatarName(query);
@@ -325,7 +357,7 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
     }
     if (action === 'open' && data.statusOnly === true) return {state:'granted',...(passwordless && {passwordless:true})};
     const media=visibleMedia(avatar);
-    if(action==='media') return selectedMedium(media, data.key);
+    if(action==='media') return selectedMedium(media, data.key, version);
     const gallery = {state:'granted' as const,name:passwordless && !owner ? guestGalleryName(avatar) : label(avatar),
       bio:avatar.get('shortBio')||'',greeting:avatar.get('greetingText')||'',
       media:media.map(({key,type})=>({key,type})),version,isOwner:owner,...(passwordless && {passwordless:true})};
@@ -356,11 +388,24 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
     const [meta]=await file.getMetadata();
     const offset=data.offset??0,length=Number(meta.size);
     if(!Number.isSafeInteger(offset)||offset<0||offset>=length || (offset>0 && data.generation!==meta.generation)) throw invalid();
+    const info: {length:number; generation:typeof meta.generation; mime?:string; videoCacheKey?:string} =
+      {length,generation:meta.generation,mime:meta.contentType};
+    if (offset === 0 && data.videoCache === true && uid && result.cacheVersion &&
+        meta.contentType?.startsWith('video/') && meta.generation) {
+      try {
+        const scope = ['private-video-v1',file.bucket.name,uid,ref.id,file.name,data.key,
+          String(meta.generation),result.cacheVersion];
+        info.videoCacheKey = createHmac('sha256',await videoRoot(db)).update(JSON.stringify(scope)).digest('base64');
+      } catch {
+        // Keep playback available. Do not log the key, media path or viewer.
+        console.warn('avatarAccess: private video cache key unavailable');
+      }
+    }
     if (offset === 0 && typeof data.knownGeneration === 'string' && data.knownGeneration === String(meta.generation)) {
-      return {unchanged:true, length, generation:meta.generation, mime:meta.contentType};
+      return {unchanged:true,...info};
     }
     const [chunk]=await file.bucket.file(file.name,{generation:meta.generation}).download({start:offset,end:Math.min(length-1,offset+1024*1024-1),validation:false});
-    return {bytes:chunk.toString('base64'),length,generation:meta.generation,mime:meta.contentType};
+    return {bytes:chunk.toString('base64'),...info};
   }
   return result;
 });

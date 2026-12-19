@@ -52,6 +52,7 @@ class _PrivateWarmFile {
   final Object? grant;
   late Future<_PrivatePrefix?> prefix;
   int viewers = 0;
+  bool loading = true;
   bool retained = true;
 }
 
@@ -254,6 +255,118 @@ class PrivateFeedPreview {
   }
 }
 
+// avatarAccess.ts returns one MiB per offset, with a shorter final range.
+// Only the first authorized read establishes the size and object generation.
+Future<bool> _finishPrivateSwipeVideo(
+  BytesBuilder out,
+  String id,
+  String key,
+  Map<String, dynamic> first,
+  bool Function() allowed,
+) async {
+  const stride = 1024 * 1024;
+  final length = first['length'] as int;
+  final generation = first['generation'] as String;
+  Future<Uint8List> read(int offset) async {
+    final part = await avatarAccess(id, 'media', {
+      'key': key,
+      'offset': offset,
+      'generation': generation,
+    });
+    if (!allowed() ||
+        part['generation'] != generation ||
+        part['length'] != length ||
+        part['mime'] != first['mime']) {
+      throw StateError('Private video changed');
+    }
+    final bytes = base64Decode(part['bytes']);
+    if (bytes.length != (length - offset).clamp(1, stride)) {
+      throw StateError('Incomplete private video');
+    }
+    return bytes;
+  }
+
+  while (out.length < length) {
+    if (!allowed()) return false;
+    final offset = out.length;
+    // Future.wait preserves offset order even if the second call wins.
+    final chunks = await Future.wait([
+      read(offset),
+      if (offset + stride < length) read(offset + stride),
+    ]);
+    if (!allowed()) return false;
+    for (final chunk in chunks) {
+      out.add(chunk);
+    }
+  }
+  return true;
+}
+
+// Only the server can release the key for the current grant and generation.
+// An IndexedDB entry is a hint, never a proof of access.
+class _PrivateVideoDisk {
+  _PrivateVideoDisk(this.scope, this.key);
+  final String scope, key;
+  String? _secret;
+  String? _generation;
+  int? _length;
+
+  Future<Map<String, dynamic>> first(String id, Object? known) async {
+    final candidate = known == null
+        ? await web.videoGeneration(scope, key)
+        : '';
+    Future<Map<String, dynamic>> request(Object? version) =>
+        avatarAccess(id, 'media', {
+          'key': key,
+          'offset': 0,
+          'videoCache': true,
+          if (version != null) 'knownGeneration': version,
+        });
+    var response = await request(candidate.isEmpty ? known : candidate);
+    if (candidate.isNotEmpty && response['unchanged'] == true) {
+      final secret = response.remove('videoCacheKey');
+      if (secret is String && candidate == response['generation'].toString()) {
+        final bytes = await web.readVideo(
+          scope,
+          key,
+          candidate,
+          response['mime'],
+          secret,
+        );
+        if (bytes != null &&
+            bytes.isNotEmpty &&
+            bytes.length == response['length']) {
+          return {...response, 'diskBytes': bytes};
+        }
+      }
+      // Eviction, key rotation or a legacy server. Retry without the hint.
+      response = await request(null);
+    }
+    final secret = response.remove('videoCacheKey');
+    if (secret is String &&
+        (response['unchanged'] != true ||
+            known is String && known == response['generation'].toString())) {
+      _secret = secret;
+      _generation = response['generation'].toString();
+      _length = response['length'];
+    }
+    return response;
+  }
+
+  void store(String generation, String mime, [Uint8List? bytes]) {
+    final secret = _secret;
+    final length = _length;
+    if (secret == null || generation != _generation || length == null) return;
+    if (bytes == null) {
+      // The server just confirmed the retained file and supplied a key
+      // that may have been unavailable during the original download.
+      unawaited(web.retainVideo(scope, key, generation, mime, secret, length));
+    } else if (bytes.length == length) {
+      unawaited(web.writeVideo(scope, key, generation, mime, secret, bytes));
+    }
+  }
+}
+
 _PrivateWarmFile _warmGalleryFile(
   String id,
   OwnerLogin owner,
@@ -261,15 +374,18 @@ _PrivateWarmFile _warmGalleryFile(
   String scope,
   String key,
   FeedHeroLease lease,
-  bool Function() currentGrant,
-) {
+  bool Function() currentGrant, {
+  bool video = false,
+  bool swipeVideo = false,
+  bool foreground = false,
+}) {
   final slot = (scope, key);
   Future<_PrivatePrefix?> fetch(_PrivateWarmFile file) async {
     final cached = await web.privateGalleryFile(
       scope,
       key,
       existingOnly: true,
-      preload: true,
+      preload: !foreground,
     );
     // A list can hand a request to Home while it is still downloading.
     // The live grant, not the originating tab, owns shared media.
@@ -302,20 +418,26 @@ _PrivateWarmFile _warmGalleryFile(
     String? generation;
     late bool complete;
     late String mime;
+    final disk = video && web.hasVideoDisk
+        ? _PrivateVideoDisk(scope, key)
+        : null;
     do {
-      final result = await avatarAccess(id, 'media', {
-        'key': key,
-        'offset': out.length,
-        'generation': generation,
-        if (out.isEmpty && cached != null)
-          'knownGeneration': cached['generation'],
-      });
+      final result = out.isEmpty && disk != null
+          ? await disk.first(id, cached?['generation'])
+          : await avatarAccess(id, 'media', {
+              'key': key,
+              'offset': out.length,
+              'generation': generation,
+              if (out.isEmpty && cached != null)
+                'knownGeneration': cached['generation'],
+            });
       if (!allowed()) return null;
       generation = result['generation'].toString();
       mime = result['mime'] as String;
       if (cached != null &&
           result['unchanged'] == true &&
           generation == cached['generation']) {
+        disk?.store(generation, mime);
         return (
           url: cached['url'] as String,
           bytes: null,
@@ -324,21 +446,38 @@ _PrivateWarmFile _warmGalleryFile(
           complete: true,
         );
       }
-      final chunk = base64Decode(result['bytes']);
+      final chunk =
+          result['diskBytes'] as Uint8List? ?? base64Decode(result['bytes']);
       if (chunk.isEmpty) return null;
       out.add(chunk);
       complete = out.length >= result['length'];
       if (complete) break;
+      if (swipeVideo &&
+          grant != null &&
+          web.checksHomeWheelFrame &&
+          out.length == 1024 * 1024 &&
+          result['length'] > 2 * 1024 * 1024) {
+        complete = await _finishPrivateSwipeVideo(
+          out,
+          id,
+          key,
+          result,
+          allowed,
+        );
+        if (!complete) return null;
+        break;
+      }
     } while (allowed());
     if (!allowed()) return null;
     final bytes = out.takeBytes();
+    disk?.store(generation, mime, bytes);
     final saved = await web.privateGalleryFile(
       scope,
       key,
       generation: generation,
       mime: mime,
       bytes: bytes,
-      preload: true,
+      preload: !foreground || !lease.active,
     );
     if (!allowed()) return null;
     return (
@@ -358,6 +497,7 @@ _PrivateWarmFile _warmGalleryFile(
   final file = _upcomingPrivate.putIfAbsent(slot, () {
     final entry = _PrivateWarmFile(grant);
     entry.prefix = fetch(entry).catchError((Object _) => null).then((value) {
+      entry.loading = false;
       if (value == null && identical(_upcomingPrivate[slot], entry)) {
         _upcomingPrivate.remove(slot);
       }
@@ -370,6 +510,12 @@ _PrivateWarmFile _warmGalleryFile(
   lease.onRelease = () {
     releasePrevious?.call();
     if (--file.viewers > 0) return;
+    if (foreground && !file.loading) {
+      if (identical(_upcomingPrivate[slot], file)) {
+        _upcomingPrivate.remove(slot);
+      }
+      return;
+    }
     // The destination still has to verify its grant before taking the prefix.
     Timer(const Duration(seconds: 2), () {
       if (file.viewers == 0 && identical(_upcomingPrivate[slot], file)) {
@@ -522,6 +668,7 @@ Future<PrivateFeedPreview?> preparePrivateFeedHero(
           otherKey,
           lease,
           currentGrant,
+          video: other['type'] == 'video',
         );
     }
   }
@@ -563,6 +710,8 @@ Future<PrivateFeedPreview?> preparePrivateFeedHero(
     key,
     lease,
     currentGrant,
+    video: item['type'] == 'video',
+    swipeVideo: home && item['type'] == 'video',
   );
   final prefix = await file.prefix;
   if (prefix == null ||
@@ -1267,6 +1416,7 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
                 key,
                 lease,
                 valid,
+                video: item['type'] == 'video',
               );
           }
         }
@@ -1755,6 +1905,7 @@ class _PrivateMediumState extends State<_PrivateMedium> {
   String? fileGeneration;
   String? browserGeneration;
   int? _fileProof;
+  FeedHeroLease? _videoRead;
   web.PrivateSwipeMedium? get preview =>
       widget.frame?._held == true ? widget.frame!.medium : null;
 
@@ -1797,11 +1948,40 @@ class _PrivateMediumState extends State<_PrivateMedium> {
       final proof = owner == null
           ? null
           : PrivateFavoriteAccess.mediaProof(owner, widget.id);
+      final disk = !guest && widget.item['type'] == 'video' && web.hasVideoDisk
+          ? _PrivateVideoDisk(widget.scope, key)
+          : null;
       final slot = (widget.scope, key);
       final held = widget.frame;
       final heldFile = held?._file;
-      final pending = heldFile ?? _upcomingPrivate[slot];
-      if (pending != null &&
+      var pending = heldFile ?? _upcomingPrivate[slot];
+      // Share a live video transfer in either direction. A completed preload
+      // still needs the ordinary foreground file check below.
+      final grant = owner == null || proof == null
+          ? null
+          : PrivateFavoriteAccess.confirmedGrant(owner, widget.id);
+      final share =
+          !guest &&
+          owner != null &&
+          grant != null &&
+          held == null &&
+          widget.item['type'] == 'video' &&
+          pending?.loading != false;
+      final startedHere = share && pending?.grant != grant;
+      if (share) {
+        pending = _warmGalleryFile(
+          widget.id,
+          owner,
+          grant,
+          widget.scope,
+          key,
+          _videoRead = FeedHeroLease(),
+          () => mounted,
+          video: true,
+          swipeVideo: widget.active,
+          foreground: true,
+        );
+      } else if (pending != null &&
           pending.viewers == 0 &&
           identical(_upcomingPrivate[slot], pending)) {
         _upcomingPrivate.remove(slot);
@@ -1810,11 +1990,18 @@ class _PrivateMediumState extends State<_PrivateMedium> {
       final prefix = pending != null
           ? await pending.prefix.catchError((Object _) => null)
           : null;
+      _videoRead?.release();
+      _videoRead = null;
       if (!mounted) return;
+      if (startedHere && prefix == null) {
+        throw StateError('Private video unavailable');
+      }
       // The authorized lookahead already checked the worker before fetching
       // these bytes. A held worker URL is checked again for eviction.
       final cached = prefix?.bytes != null
           ? null
+          : startedHere && prefix != null
+          ? {'url': prefix.url, 'generation': prefix.generation}
           : await web.privateGalleryFile(widget.scope, key, existingOnly: true);
       if (!mounted) return;
       final known = prefix?.bytes != null
@@ -1822,6 +2009,17 @@ class _PrivateMediumState extends State<_PrivateMedium> {
           : cached?['generation'];
       String? url;
       final viewer = currentOwnerLogin();
+      if (share &&
+          (viewer != owner ||
+              PrivateFavoriteAccess.confirmedGrant(owner, widget.id) != grant ||
+              PrivateFavoriteAccess.mediaProof(owner, widget.id) != proof)) {
+        throw StateError('Private video access changed');
+      }
+      final sharedFile =
+          share &&
+          prefix != null &&
+          prefix.complete &&
+          prefix.generation == known;
       final sameFile =
           held != null &&
           held.available &&
@@ -1834,8 +2032,7 @@ class _PrivateMediumState extends State<_PrivateMedium> {
           held.id == widget.id &&
           held.key == key &&
           held.generation == known;
-      if (sameFile &&
-          heldFile != null &&
+      if ((sharedFile || sameFile && heldFile != null) &&
           prefix?.complete == true &&
           prefix?.bytes != null) {
         out.add(prefix!.bytes!);
@@ -1843,7 +2040,8 @@ class _PrivateMediumState extends State<_PrivateMedium> {
       } else if (cached != null &&
           known is String &&
           viewer != null &&
-          ((sameFile && held._presentedUrl == cached['url']) ||
+          ((sharedFile && prefix.url == cached['url']) ||
+              (sameFile && held._presentedUrl == cached['url']) ||
               PrivateFavoriteAccess.takeFileCheck(
                 viewer,
                 widget.id,
@@ -1855,13 +2053,15 @@ class _PrivateMediumState extends State<_PrivateMedium> {
         r = {'generation': known};
       } else {
         do {
-          r = await avatarAccess(widget.id, 'media', {
-            'key': widget.item['key'],
-            if (guest) 'accessVersion': widget.guestVersion,
-            'offset': out.length,
-            'generation': r['generation'],
-            if (out.isEmpty && known != null) 'knownGeneration': known,
-          });
+          r = out.isEmpty && disk != null
+              ? await disk.first(widget.id, known)
+              : await avatarAccess(widget.id, 'media', {
+                  'key': widget.item['key'],
+                  if (guest) 'accessVersion': widget.guestVersion,
+                  'offset': out.length,
+                  'generation': r['generation'],
+                  if (out.isEmpty && known != null) 'knownGeneration': known,
+                });
           if (!mounted) return;
           if (widget.frame case final frame?
               when frame.generation != r['generation'].toString() &&
@@ -1871,6 +2071,7 @@ class _PrivateMediumState extends State<_PrivateMedium> {
           if (cached != null &&
               r['unchanged'] == true &&
               r['generation'].toString() == cached['generation']) {
+            disk?.store(r['generation'].toString(), r['mime'] as String);
             url = cached['url'] as String;
             break;
           }
@@ -1879,14 +2080,38 @@ class _PrivateMediumState extends State<_PrivateMedium> {
                   prefix?.bytes != null &&
                   prefix!.generation == r['generation'].toString()
               ? prefix.bytes!
-              : base64Decode(r['bytes']);
+              : r['diskBytes'] as Uint8List? ?? base64Decode(r['bytes']);
           if (chunk.isEmpty) throw StateError('Empty media');
           out.add(chunk);
+          if (!guest &&
+              owner != null &&
+              proof != null &&
+              widget.active &&
+              widget.item['type'] == 'video' &&
+              web.checksHomeWheelFrame &&
+              r['unchanged'] != true &&
+              out.length == 1024 * 1024 &&
+              r['length'] > 2 * 1024 * 1024) {
+            final id = widget.id;
+            final scope = widget.scope;
+            bool allowed() =>
+                mounted &&
+                widget.id == id &&
+                widget.scope == scope &&
+                widget.item['key'] == key &&
+                PrivateFavoriteAccess.mediaProof(owner, id) == proof;
+            if (!await _finishPrivateSwipeVideo(out, id, key, r, allowed)) {
+              throw StateError('Private video access changed');
+            }
+            if (!allowed()) return;
+            break;
+          }
         } while (out.length < r['length']);
       }
       final version = r['generation'].toString();
       if (url == null) {
         final bytes = out.takeBytes();
+        disk?.store(version, r['mime'], bytes);
         final kept = await web.privateGalleryFile(
           widget.scope,
           key,
@@ -1953,6 +2178,7 @@ class _PrivateMediumState extends State<_PrivateMedium> {
 
   @override
   void dispose() {
+    _videoRead?.release();
     finishPreview();
     player?.removeListener(rememberVideo);
     if (fileGeneration != null)

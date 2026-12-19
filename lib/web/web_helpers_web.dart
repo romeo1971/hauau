@@ -85,6 +85,89 @@ void bindPrivateGalleryVideo(String key, String? url, String generation) {
     _bindGalleryVideo(key.toJS, url?.toJS, generation.toJS);
 }
 
+@JS('hauauVideoGeneration')
+external JSPromise<JSString> _diskGeneration(JSString scope, JSString key);
+@JS('hauauVideoRead')
+external JSPromise<JSUint8Array?> _readVideo(
+  JSString scope,
+  JSString key,
+  JSString generation,
+  JSString mime,
+  JSString secret,
+);
+@JS('hauauVideoWrite')
+external JSPromise<JSAny?> _writeVideo(
+  JSString scope,
+  JSString key,
+  JSString generation,
+  JSString mime,
+  JSString secret,
+  JSUint8Array bytes,
+);
+
+@JS('hauauVideoRetain')
+external JSPromise<JSAny?> _retainVideo(
+  JSString scope,
+  JSString key,
+  JSString generation,
+  JSString mime,
+  JSString secret,
+  JSNumber length,
+);
+
+bool get hasVideoDisk => globalContext.has('hauauVideoGeneration');
+Future<void> retainVideo(
+  String scope,
+  String key,
+  String generation,
+  String mime,
+  String secret,
+  int length,
+) async {
+  if (!globalContext.has('hauauVideoRetain')) return;
+  await _retainVideo(
+    scope.toJS,
+    key.toJS,
+    generation.toJS,
+    mime.toJS,
+    secret.toJS,
+    length.toJS,
+  ).toDart;
+}
+
+Future<String> videoGeneration(String scope, String key) async =>
+    (await _diskGeneration(scope.toJS, key.toJS).toDart).toDart;
+Future<Uint8List?> readVideo(
+  String scope,
+  String key,
+  String generation,
+  String mime,
+  String secret,
+) async => (await _readVideo(
+  scope.toJS,
+  key.toJS,
+  generation.toJS,
+  mime.toJS,
+  secret.toJS,
+).toDart)?.toDart;
+Future<void> writeVideo(
+  String scope,
+  String key,
+  String generation,
+  String mime,
+  String secret,
+  Uint8List bytes,
+) async {
+  await _writeVideo(
+    scope.toJS,
+    key.toJS,
+    generation.toJS,
+    mime.toJS,
+    secret.toJS,
+    bytes.toJS,
+  ).toDart;
+}
+
 Future<Map<String, dynamic>?> privateGalleryFile(
   String scope,
   String key, {

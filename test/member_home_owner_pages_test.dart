@@ -40,6 +40,16 @@ void main() {
       final next = memberHomeNeighborIds(directory, owned, favorites, 'a');
       // The visible card a occupies the first of five media slots.
       expect(next, ['b', 'c', 'd', 'f']);
+      expect(
+        memberHomeNeighborIds(
+          directory,
+          owned,
+          favorites,
+          'd',
+          preferPrevious: true,
+        ),
+        ['f', 'c', 'z', 'favorite-outside-window'],
+      );
       window.select(next, visible: 'a');
       final calls = <String, bool>{};
       final token = Object();

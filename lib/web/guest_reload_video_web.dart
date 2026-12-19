@@ -243,6 +243,7 @@ external web.HTMLVideoElement? _find(
   JSString avatar,
   JSString url,
   JSString? scope,
+  JSBoolean mountNeighbor,
 );
 
 @JS('hauauCanResumePlayer')
@@ -256,9 +257,13 @@ external web.HTMLVideoElement? _findOwner(JSString avatar, JSString url);
 @JS('hauauOwnerPhoto.videoAdopted')
 external void _ownerAdopted();
 
-web.HTMLVideoElement? _player(String id, String url, String? scope) =>
-    globalContext.has('hauauGuestReloadPlayer')
-    ? _find(id.toJS, url.toJS, scope?.toJS)
+web.HTMLVideoElement? _player(
+  String id,
+  String url,
+  String? scope, {
+  bool mountNeighbor = false,
+}) => globalContext.has('hauauGuestReloadPlayer')
+    ? _find(id.toJS, url.toJS, scope?.toJS, mountNeighbor.toJS)
     : null;
 
 bool hasGuestReloadVideo(String id, String url, {String? scope}) =>
@@ -313,7 +318,13 @@ Widget? reloadHeroVideo(
       ? (globalContext.has('hauauOwnerPhoto')
             ? _findOwner(id.toJS, url.toJS)
             : null)
-      : _player(id, url, scope) ?? opening?.video;
+      : _player(
+              id,
+              url,
+              scope,
+              mountNeighbor: prepareNeighbor && opening == null,
+            ) ??
+            opening?.video;
   return video == null
       ? null
       : _GuestReloadVideo(

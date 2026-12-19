@@ -10,6 +10,30 @@ import 'package:sunriza26/services/feed_hero_lookahead.dart';
 import 'package:sunriza26/widgets/guest_avatar_discovery.dart';
 
 void main() {
+  test(
+    'Safari Home waits for its neighbour without opening a network player',
+    () {
+      final opened = <String>[], released = <String>[];
+      void prepare(String id, {bool browser = true, bool leased = false}) {
+        final lease = FeedHeroLease();
+        lease.prepareVideo(
+          releaseBrowserVideo: leased ? () => released.add(id) : null,
+          browserOwnsLookahead: browser,
+          selected: id == 'current',
+          prepareFallback: () => opened.add(id),
+        );
+        lease.release();
+      }
+
+      prepare('pending');
+      prepare('ready', leased: true);
+      prepare('current');
+      prepare('other-platform', browser: false);
+      expect(opened, ['current', 'other-platform']);
+      expect(released, ['ready']);
+    },
+  );
+
   testWidgets('Home only prepares a public gallery original in photo mode', (
     tester,
   ) async {
@@ -127,6 +151,18 @@ void main() {
       expect(firstFrame, true);
     },
   );
+
+  test('Home can reserve both swipe directions within the HTML window', () {
+    final deck = List.generate(8, (i) => i);
+    Iterable<int> neighbors(int selected) =>
+        homeFeedNeighbors(deck, selected, preferPrevious: true);
+    expect(neighbors(0), [1, 2, 3, 4]);
+    expect(neighbors(3), [4, 2, 5, 6]);
+    expect(neighbors(2), [3, 1, 4, 5]);
+    expect(neighbors(6), [7, 5, 4, 3]);
+    expect(neighbors(7), [6, 5, 4, 3]);
+    expect(neighbors(8), isEmpty);
+  });
 
   test(
     'all three Home cards stay prepared from the first, middle or last position',

@@ -59,6 +59,20 @@ function worker(load, query = '', loadPoster = async () => ({size:100}), revisio
   };
 }
 
+test('direct card and video use one authorized snapshot',async()=>{
+  const requests=[];
+  const w=worker((_,request)=>{
+    requests.push(request);
+    return {items:[{...row('A'),mediaVersion:'7:1',hasFeedVideo:true,
+      feedVideoUrl:request.feedVideo?'wrong':'https://example.test/a.mp4'}]};
+  },'&avatar=A');
+  const visit=w.open(null);
+  w.revision(12);
+  await flush();
+  assert.deepEqual(requests,[{checkpointVersion:1,id:'A'}]);
+  assert.equal(visit.ready().active.page.items[0].feedVideoUrl,'https://example.test/a.mp4');
+});
+
 test('cold Explore obtains its confirmed public page while SDK startup is blocked',async()=>{
   const w=worker((_,request)=>{
     assert.match(request.discoverFrom,/^[A-Za-z0-9]{20}$/);
@@ -351,12 +365,12 @@ test('Home and direct reads include only server-listed passwordless gallery hint
 });
 
 test('a guest swipe interrupted by reload supersedes the older worker selection only on the verified page', async()=>{
-  for (const change of ['none','epoch','url','revision','expiry','account','chrome','safari','mobile']) {
+  for (const change of ['none','epoch','url','revision','expiry','account','chrome','safari','legacySafari','mobile']) {
     const cards=['A','B'].map(id=>({...row(id),hasFeedVideo:true,publicationEpoch:7,
       feedVideoUrl:'https://example.test/'+id+'.mp4'}));
     const saved={revision:'12:0',account:null,selected:'A',until:Date.now()+60000,
       active:{cursor:'',page:{items:cards}}};
-    const protocol = ({chrome:22,safari:25,mobile:21})[change] ?? 23;
+    const protocol = ({chrome:22,safari:26,legacySafari:25,mobile:21})[change] ?? 23;
     const w=worker(()=>({items:cards,revision:'12:0'}),'&checkpointVersion=1&protocol=guest-public-v'+protocol);
     const first=w.open(saved,{explore:true});
     await flush();
@@ -370,7 +384,7 @@ test('a guest swipe interrupted by reload supersedes the older worker selection 
     if(change==='account')next.account='member';
     const reload=w.open(next,{explore:true,reloadClip:{id:'B',url:media.video}});
     await flush();
-    assert.equal(reload.ready().selected,change==='none'?'B':'A',change);
+    assert.equal(reload.ready().selected,['none','safari'].includes(change)?'B':'A',change);
   }
 });
 
@@ -426,7 +440,7 @@ test('a running member Home worker adopts the reloaded tab selection only for th
 test('a Home video swipe reuses its prepared portrait only for the current public edition', async () => {
   for (const reason of ['same','epoch','revision','url','photo']) {
     const next = {...row('B'),publicationEpoch:7,hasFeedVideo:true,feedVideoUrl:'https://example.test/B.mp4'};
-    if (reason === 'photo') delete next.feedVideoUrl;
+    if (reason === 'photo') { delete next.feedVideoUrl; delete next.hasFeedVideo; }
     const w=worker(()=>({items:[row('A'),next]}),'&home=2');
     const tab=w.open(null,{account:'member',explore:true});
     w.revision(12);
@@ -516,11 +530,11 @@ test('sign-in adopts one ordered public page while the next page is still loadin
   assert.equal(form.events.at(-1).active,null);
 });
 
-test('Home reuses the publicly resolved neighbour clip without repeating the request on selection', async () => {
+test('legacy Home discards clip-only hints and obtains the full current projection', async () => {
   const clip = 'https://example.test/clip.mp4', latest = 'https://example.test/new.mp4';
   const w = worker((_, query) => {
-    if (query.id) return {items:[{...row(query.id),feedVideoUrl:latest}]};
-    return {items:[row('A'),{...row('B'),hasFeedVideo:true},{...row('C'),hasFeedVideo:true,feedVideoUrl:latest}]};
+    if (query.id) return {items:[{...row(query.id),firstName:'New',hasFeedVideo:true,feedVideoUrl:latest}]};
+    return {items:[row('A'),{...row('B'),hasFeedVideo:true,oldCaption:'Old'},{...row('C'),hasFeedVideo:true,feedVideoUrl:latest}]};
   },'&home=2');
   const tab = w.open(null,{account:'member',explore:true});
   w.revision(12);
@@ -531,8 +545,10 @@ test('Home reuses the publicly resolved neighbour clip without repeating the req
   assert.equal(tab.events.length,before);
   await tab.send({type:'select',id:'B'});
   await flush();
-  assert.equal(tab.ready().active.page.items[1].feedVideoUrl,clip);
-  assert.equal(w.calls.pages,1);
+  assert.equal(tab.ready().active.page.items[1].feedVideoUrl,latest);
+  assert.equal(tab.ready().active.page.items[1].firstName,'New');
+  assert.equal(tab.ready().active.page.items[1].oldCaption,undefined);
+  assert.equal(w.calls.pages,2);
   await tab.send({...hint,id:'C'});
   await tab.send({type:'select',id:'C'});
   await flush();
@@ -543,7 +559,7 @@ test('Home reuses the publicly resolved neighbour clip without repeating the req
   await tab.send({type:'select',id:'B'});
   await flush();
   assert.equal(tab.ready().active.page.items[1].feedVideoUrl,latest);
-  assert.equal(w.calls.pages,3);
+  assert.equal(w.calls.pages,4);
 });
 
 test('a late response cannot restore an avatar after its publication changed', async () => {
@@ -564,14 +580,14 @@ test('the member home resolves one clip per selected avatar and keeps the direct
   const requests = [];
   const w = worker((_after, query) => {
     requests.push(query);
-    if (query.feedVideo) return {items:[{id:query.id,feedVideoUrl:'https://example.test/' + query.id + '.mp4'}]};
+    if (query.id) return {items:[{id:query.id,isPublic:true,hasFeedVideo:true,feedVideoUrl:'https://example.test/' + query.id + '.mp4'}]};
     return {items:['A','B'].map(id => ({...row(id),hasFeedVideo:true})),next:null};
   }, '&home=1');
   const first = w.open();
   const second = w.open();
   w.revision(12);
   await flush();
-  assert.deepEqual(requests, [{memberHome:true,checkpointVersion:1},{id:'A',feedVideo:true}]);
+  assert.deepEqual(requests, [{memberHome:true,checkpointVersion:1},{id:'A',checkpointVersion:1}]);
   assert.deepEqual(second.ready().active.page.items.map(item => item.id), ['A','B']);
   await first.send({type:'select',id:'B'});
   await flush();
@@ -580,7 +596,7 @@ test('the member home resolves one clip per selected avatar and keeps the direct
   const reloaded = w.open();
   await flush();
   assert.equal(reloaded.ready().selected, 'B');
-  assert.deepEqual(requests, [{memberHome:true,checkpointVersion:1},{id:'A',feedVideo:true},{id:'B',feedVideo:true}]);
+  assert.deepEqual(requests, [{memberHome:true,checkpointVersion:1},{id:'A',checkpointVersion:1},{id:'B',checkpointVersion:1}]);
 });
 
 test('a second port retries a failed SDK import in the same worker',async () => {
@@ -634,7 +650,7 @@ test('a warm public reload reads local bytes once in parallel but waits for fres
       };
       const db={transaction:()=>({objectStore:()=>({get(key) {
         reads.push(JSON.parse(key));
-        return result({until:now+1000,blob:new Blob(['clip'])});
+        return result({key,until:now+1000,blob:new Blob(['clip'])});
       }})})};
       const w=worker(()=>({items:[row('B')]}),query,undefined,undefined,
         {indexedDB:{open:()=>result(db)},Date:{now:()=>now}});
@@ -647,12 +663,46 @@ test('a warm public reload reads local bytes once in parallel but waits for fres
       await flush();
       assert.equal(early,undefined);
       assert.equal(count,outcome==='private'?0:1);
-      if (outcome==='same') {
+      if (outcome==='same' || outcome==='expired') {
         assert.deepEqual(reads.filter(read=>read[0]!=='guest-photo'),[[binding.options.projectId,account,'A','12:0',card.feedVideoUrl,card.publicationEpoch ?? 0]]);
         assert.ok(port.events.find(event=>event.active).clipBytes,'first video response must already carry the local bytes');
         assert.equal(await port.ready().clipBytes.text(),'clip');
       } else assert.ok(!port.events.some(e=>e.clipBytes));
     }
+  }
+});
+
+test('a new Home visit and later selections wait for the local original before starting a player',async()=>{
+  const cards = Array.from('ABC',id=>({...row(id),hasFeedVideo:true,feedVideoUrl:'https://example.test/'+id+'.mp4'}));
+  const reads = new Map();
+  const db = {transaction:()=>({objectStore:()=>({get(key){
+    const request = {}, id = JSON.parse(key)[2];
+    reads.set(id,hit=>{
+      if (hit) request.result={key,blob:new Blob([id],{type:'video/mp4'})};
+      request.onsuccess();
+    });
+    return request;
+  }})})};
+  const w = worker(()=>({items:cards}),'&home=2',()=>new Promise(()=>{}),undefined,{
+    indexedDB:{open(){
+      const request={result:db};
+      queueMicrotask(()=>request.onsuccess());
+      return request;
+    }}
+  });
+  const tab = w.open(null,{account:'member',explore:true});
+  w.revision(12);
+  for (const id of 'ABC') {
+    if (id!=='A') await tab.send({type:'select',id});
+    await flush();
+    assert.ok(reads.has(id));
+    const playable = () => tab.events.filter(event=>event.active && event.selected===id);
+    assert.equal(playable().length,0,id+' must not start an HTTPS player while its cache lookup runs');
+    reads.get(id)(id!=='C');
+    await flush();
+    assert.equal(playable().length,1,id+' does not wait for the separate portrait');
+    if (id==='C') assert.equal(playable()[0].clipBytes,null);
+    else assert.equal(await playable()[0].clipBytes.text(),id);
   }
 });
 
@@ -705,7 +755,7 @@ test('a live public worker confirms the exact reload frame before handing off ev
 test('only the authorized reload frame can be shown before a pending IndexedDB clip read', async () => {
   for (const revision of [12,13]) {
     let get;
-    const result={transaction:()=>({objectStore:()=>({get(){return get={};}})})};
+    const result={transaction:()=>({objectStore:()=>({get(key){return get={key};}})})};
     const w=worker(()=>({items:[row('B')]}),'&home=2',undefined,undefined,{
       indexedDB:{open(){const req={result};queueMicrotask(()=>req.onsuccess());return req;}}
     });
@@ -719,7 +769,7 @@ test('only the authorized reload frame can be shown before a pending IndexedDB c
     w.revision(revision);
     await flush();
     assert.equal(!!tab.ready()?.pendingVideoClip,revision===12);
-    get.result={until:saved.until,blob:new Blob(['clip'])};
+    get.result={key:get.key,until:saved.until,blob:new Blob(['clip'])};
     get.onsuccess();
     await flush();
     assert.equal(tab.ready().selected,revision===12?'A':'B');
@@ -821,9 +871,9 @@ test('a synchronous SDK import cannot consume the local clip read deadline', asy
     setTimeout(()=>request.onsuccess(),1);
     return request;
   }
-  const db = {transaction:()=>({objectStore:()=>({get(){
+  const db = {transaction:()=>({objectStore:()=>({get(key){
     steps.push('get');
-    return result({until:saved.until,blob:new Blob(['clip'])});
+    return result({key,until:saved.until,blob:new Blob(['clip'])});
   }})})};
   const w = worker(()=>({items:[]}),'&home=2',undefined,undefined,{
     indexedDB:{open(){steps.push('open');return result(db);}},
@@ -841,6 +891,40 @@ test('a synchronous SDK import cannot consume the local clip read deadline', asy
   assert.equal(await p.events.find(e=>e.active)?.clipBytes?.text(),'clip');
   assert.equal(w.calls.pages,0);
 });
+
+for (const failure of ['throw','error','blocked then error']) {
+  test('Home retries the local database on the next selection after an open '+failure,async () => {
+    const cards=Array.from('AB',id=>({id,isPublic:true,hasFeedVideo:true,feedVideoUrl:'https://example.test/'+id+'.mp4'}));
+    function success(result) {
+      const request={result};
+      queueMicrotask(()=>request.onsuccess());
+      return request;
+    }
+    const db={transaction:()=>({objectStore:()=>({get:key=>success({key,blob:new Blob(['warm'],{type:'video/mp4'})})})})};
+    let opens=0;
+    const first={};
+    const w=worker(()=>({items:cards}),'&home=2',undefined,undefined,{
+      indexedDB:{open() {
+        if (++opens>1) return success(db);
+        if (failure==='throw') throw Error('temporary failure');
+        queueMicrotask(()=>failure==='error' ? first.onerror() : first.onblocked());
+        return first;
+      }}
+    });
+    const p=w.open(null,{account:'member',explore:true});
+    w.revision(12);
+    await flush();
+    assert.equal(p.ready().selected,'A');
+    assert.ok(!p.ready().clipBytes);
+    if (failure==='blocked then error') first.onerror();
+    const id=failure==='throw'?'A':'B';
+    await p.send({type:'select',id});
+    await flush();
+    assert.equal(opens,2);
+    assert.equal(p.ready().selected,id);
+    assert.equal(await p.ready().clipBytes.text(),'warm');
+  });
+}
 
 test('a blocked database or aborted local read cannot hold an authorized video page until fallback',async () => {
   for (const failure of ['blocked','aborted']) {
@@ -882,7 +966,7 @@ for (const failure of ['silent open','silent get','unreadable record','object UR
       else queueMicrotask(finish);
       return request;
     }
-    const db = {transaction:()=>({objectStore:()=>({get:()=>result({until:saved.until,blob:new Blob(['clip'])},'get')})})};
+    const db = {transaction:()=>({objectStore:()=>({get:key=>result({key,until:saved.until,blob:new Blob(['clip'])},'get')})})};
     const w=worker(()=>{throw Error('unexpected page read');},'&home=1',undefined,async()=>({
       ok:true,json:async()=>({fields:{revision:{timestampValue:'1970-01-01T00:00:12Z'}}})
     }),{
@@ -934,14 +1018,93 @@ test('a stale, repeated or private clip hint cannot replace the confirmed public
   const [a,b,c]=p.ready().active.page.items;
   assert.equal(a.feedVideoUrl,clip);
   assert.equal(b.feedVideoUrl,undefined);
-  assert.equal(c.feedVideoUrl,clip+'?neighbor');
+  assert.equal(c.feedVideoUrl,undefined,'URL-only hints do not authorize a Home clip');
   assert.equal(await p.ready().clipBytes.text(),'warm');
+});
+
+test('an unrelated directory change reuses only the freshly authorized media version', async () => {
+  const card={...row('A'),mediaVersion:'10:1',hasFeedVideo:true,feedVideoUrl:'https://example.test/a.mp4'};
+  const w=worker(()=>({items:[{...card}]}),'&home=2');
+  const p=w.open(null,{account:'member',explore:true});
+  w.revision(12);
+  await flush();
+  await p.send({type:'clipBytes',version:p.ready().version,id:'A',url:card.feedVideoUrl,blob:new Blob(['warm'])});
+  w.revision(13);
+  await flush();
+  assert.equal(await p.ready().clipBytes.text(),'warm');
+  card.mediaVersion='11:1';
+  w.revision(14);
+  await flush();
+  assert.ok(!p.ready().clipBytes);
+});
+
+for (const home of [true,false]) {
+  test((home?'Home':'Explore')+' rechecks the selected later page directly after a directory change',async()=>{
+    const card={...row('I'),mediaVersion:'10:1',hasFeedVideo:true,feedVideoUrl:'https://example.test/i.mp4'};
+    const requests=[];
+    let later=[card];
+    const w=worker(after=>{
+      requests.push(after);
+      return after==='E' ? {items:later} : {items:[row('A')],next:'E'};
+    },home?'&home=2':'');
+    const p=w.open(null,{account:home?'member':null,explore:true});
+    w.revision(12);
+    await flush();
+    await p.send({type:'read',cursor:'E',request:1});
+    await p.send({type:'select',id:'I'});
+    await flush();
+    assert.equal(p.ready().selected,'I');
+    await p.send({type:'clipBytes',version:p.ready().version,id:'I',url:card.feedVideoUrl,blob:new Blob(['warm'])});
+    requests.length=0;
+    later=[{...card,firstName:'new'}];
+    w.revision(13);
+    assert.equal(p.events.at(-1).active,null);
+    await flush();
+    assert.deepEqual(requests,['E']);
+    assert.equal(p.ready().active.cursor,'E');
+    assert.equal(p.ready().selected,'I');
+    assert.equal(p.ready().active.page.items[0].firstName,'new');
+    assert.equal(await p.ready().clipBytes.text(),'warm');
+    later=[{...card,isPublic:false}];
+    w.revision(14);
+    await flush();
+    assert.equal(p.ready().selected,'A');
+    assert.ok(!p.ready().clipBytes);
+    assert.deepEqual(requests,['E','E',undefined]);
+  });
+}
+
+test('a later Home page is re-read only for a current viewer and a still confirmed selection',async()=>{
+  for (const reason of ['neighbor','revoked','expired','another viewer']) {
+    const saved={revision:'12:0',account:reason==='another viewer'?'other':'member',selected:'I',
+      until:reason==='expired'?0:Date.now()+60000,active:{cursor:'E',page:{items:[row('I'),row('J')]}}};
+    const requests=[];
+    const w=worker((after,data)=>{
+      if (data.checkpointIds) return {revision:'13:0',items:reason==='revoked'?[]:[row('I')]};
+      requests.push(after);
+      return {items:after==='E'?[row('I')]:[row('A')]};
+    },'&home=2&checkpointVersion=1');
+    const p=w.open(saved,{account:'member',explore:true});
+    await flush();
+    assert.deepEqual(requests,[reason==='neighbor'?'E':undefined],reason);
+    assert.equal(p.ready().selected,reason==='neighbor'?'I':'A',reason);
+    assert.ok(!p.ready().active.page.items.some(item=>item.id==='J'));
+  }
+});
+
+test('a missing legacy Home card cannot inherit its old clip',async()=>{
+  const w=worker((_,q)=>({items:q.id?[]:[{...row('A'),hasFeedVideo:true}]}),'&home=2');
+  const p=w.open(null,{account:'member'});
+  w.revision(12);
+  await flush();
+  assert.equal(p.events.at(-1).type,'fallback');
+  assert.equal(p.ready(),undefined);
 });
 
 test('a stalled local cache does not queue one full video per swipe', async () => {
   for (const stall of ['open','blocked','write','revision','abort','close']) {
     const waiting = stall === 'open' || stall === 'blocked';
-    const writes = [], opening = {}, cards = Array.from('AB', id =>
+    const writes = [], opening = {}, cards = Array.from('ABCDEF', id =>
       ({id,isPublic:true,feedVideoUrl:'https://example.test/' + id + '.mp4'}));
     let resume;
     opening.result = {transaction() {
@@ -953,44 +1116,53 @@ test('a stalled local cache does not queue one full video per swipe', async () =
             stall === 'abort' ? tx.onabort() : tx.oncomplete();
           else queueMicrotask(() => tx.oncomplete());
         },
-        index:() => ({openKeyCursor:() => ({})})
+        openKeyCursor:() => ({}), index:() => ({openKeyCursor:() => ({})})
       })};
       return tx;
     }};
-    const w = worker(() => ({items:cards}), '&home=2', undefined, undefined, {
+    const w = worker(() => ({items:[row('photo'),...cards]}), '&home=2', undefined, undefined, {
       indexedDB:{open() {
         if (stall === 'blocked') queueMicrotask(() => opening.onblocked());
         if (!waiting) queueMicrotask(() => opening.onsuccess());
         return opening;
-      }}, IDBKeyRange:{upperBound:x=>x}, avatarPlayback:{lifetime:60000}
+      }}, IDBKeyRange:{upperBound:x=>x,bound:()=>null}, avatarPlayback:{lifetime:60000}
     });
-    const p = w.open();
+    const p = w.open(null,{account:'member',explore:true});
     w.revision(12);
     await flush();
     const {version} = p.ready();
     for (let i=0; i<30; ++i) {
-      const {id,feedVideoUrl:url} = cards[i%2];
+      const {id,feedVideoUrl:url} = cards[i%cards.length];
       await p.send({type:'select',id});
       await p.send({type:'clipBytes',version,id,url,blob:new Blob([String(i)])});
       await flush();
     }
     assert.equal(writes.length,waiting ? 0 : 1,stall);
+    if (stall === 'write') {
+      // Reversing course before the DB commits must not start another stream.
+      for (const [id,bytes] of [['E','28'],['D','27'],['A','0']]) {
+        await p.send({type:'select',id});
+        await flush();
+        assert.equal(p.ready().selected,id);
+        assert.equal(await p.ready().clipBytes.text(),bytes);
+      }
+    }
     if (stall === 'revision' || stall === 'abort') w.revision(13);
     if (stall === 'close') await p.send({type:'close',abandon:true});
     if (waiting) opening.onsuccess();
     else resume();
     await flush();
     assert.deepEqual(await Promise.all(writes.map(blob => blob.text())),
-      waiting ? ['29'] : stall === 'write' ? ['0','29'] : ['0'],stall);
+      waiting ? ['27','28','29'] : stall === 'write' ? ['0','27','28','29'] : ['0'],stall);
   }
 });
 
-test('Safari reverse lookup uses only the confirmed previous guest original, without selecting it',async()=>{
+test('Safari checks either confirmed adjacent guest original without selecting it',async()=>{
   for(const action of ['hit','miss','expiry','version','revision','source','epoch','sourceEpoch','url',
-    'project','pivot','account','chrome','next','closed','changed','selected','budget','clone']){
+    'project','pivot','account','chrome','next','closed','changed','selected','budget','memberBudget','clone']){
     const cards=['A','B','C'].map(id=>({id,isPublic:true,hasFeedVideo:true,publicationEpoch:7,
       feedVideoUrl:'https://example.test/'+id+'.mp4'}));
-    const [a,b,c]=cards, account=action==='account'?'member':null;
+    const [a,b,c]=cards, account=['account','memberBudget'].includes(action)?'member':null;
     const saved={revision:'12:0',account,selected:b.id,until:Date.now()+60000,active:{cursor:'',page:{items:cards}}};
     const result=value=>{
       const request={result:value};
@@ -1003,18 +1175,18 @@ test('Safari reverse lookup uses only the confirmed previous guest original, wit
       const identity=JSON.parse(key);
       reads.push(identity);
       const blob=new Blob([identity[2]],{type:'video/mp4'});
-      const entry={blob,until:Date.now()+60000};
+      const entry={key,blob,until:Date.now()+60000};
       if(identity[2]!==a.id){
-        if(action==='budget')Object.defineProperty(blob,'size',{value:50*1024*1024-1});
+        if(action==='budget'||action==='memberBudget')Object.defineProperty(blob,'size',{value:50*1024*1024-1});
         return result(entry);
       }
       if(action==='expiry')entry.until=Date.now()-1;
-      if(action==='budget')Object.defineProperty(blob,'size',{value:2});
+      if(action==='budget'||action==='memberBudget')Object.defineProperty(blob,'size',{value:2});
       const request={result:action==='miss'?null:entry};
       finish=()=>request.onsuccess();
       return request;
     }})})};
-    const query='&checkpointVersion=1&protocol=guest-public-v'+(action==='chrome'?22:25);
+    const query='&checkpointVersion=1&protocol=guest-public-v'+(action==='chrome'?22:25)+(action==='memberBudget'?'&home=2':'');
     const w=worker(()=>({items:cards,revision:saved.revision}),query,undefined,undefined,{
       indexedDB:{open:()=>result(db)},checkMessage(m){
         if(action==='clone'&&m.type==='guestReturnClip')throw Error('cannot transfer');
@@ -1025,17 +1197,18 @@ test('Safari reverse lookup uses only the confirmed previous guest original, wit
     assert.equal(before.selected,b.id,action);
     const read={type:'guestReturnClip',project:binding.options.projectId,pivot:before.pivot,request:1,version:before.version,
       revision:before.revision,selected:b.id,source:b.feedVideoUrl,sourceEpoch:7,id:a.id,url:a.feedVideoUrl,epoch:7};
+    if(action==='memberBudget')read.account=account;
     if(['version','epoch','sourceEpoch'].includes(action))read[action]++;
     if(['revision','project','pivot','source','url'].includes(action))read[action]+='-old';
     if(action==='next')Object.assign(read,{id:c.id,url:c.feedVideoUrl});
     const count=w.calls.pages;
     const lookup=port.send(read);
     await flush();
-    const valid=['hit','miss','expiry','closed','changed','selected','budget','clone'].includes(action);
+    const valid=['hit','miss','expiry','closed','changed','selected','budget','memberBudget','clone'].includes(action);
     assert.equal(!!finish,valid,action);
     assert.equal(w.calls.pages,count);
     if(valid){
-      assert.deepEqual(reads.at(-1),[binding.options.projectId,null,a.id,before.revision,a.feedVideoUrl,7]);
+      assert.deepEqual(reads.at(-1),[binding.options.projectId,account,a.id,before.revision,a.feedVideoUrl,7]);
       await port.send({...read,request:2});
     }
     if(action==='closed')await port.send({type:'close',abandon:true});
@@ -1044,8 +1217,10 @@ test('Safari reverse lookup uses only the confirmed previous guest original, wit
     finish?.();
     await lookup;
     const replies=port.events.filter(m=>m.type==='guestReturnClip');
-    const miss=action==='miss'||action==='expiry';
-    assert.equal(replies.length,action==='hit'||miss?1:0,action);
+    const miss=action==='miss';
+    assert.equal(replies.length,action==='hit'||action==='next'||action==='expiry'||action==='memberBudget'||miss?1:0,action);
+    if(action==='expiry')assert.equal(await replies[0].blob.text(),a.id);
+    if(action==='next')assert.equal(await replies[0].blob.text(),c.id);
     if(miss){
       assert.equal(replies[0].miss,true);
       assert.equal(replies[0].blob,undefined);
@@ -1058,6 +1233,120 @@ test('Safari reverse lookup uses only the confirmed previous guest original, wit
       assert.equal(await before.clipBytes.text(),b.id);
     }
   }
+});
+
+test('a verified Home neighbor reuses its initial prefix after reload without mistaking it for the original',async()=>{
+  const rows=new Map(),adds=[];
+  const result=value=>{
+    const request={result:value};
+    queueMicrotask(()=>request.onsuccess?.());
+    return request;
+  };
+  const db={transaction(){
+    const tx={objectStore:()=>({
+      get:key=>result(rows.get(key)),
+      add(entry){
+        if (entry.prefix.bytes instanceof Blob) throw new DOMException('WebKit Blob write','UnknownError');
+        adds.push(entry.key);
+        if(rows.has(entry.key))throw Error('already stored');
+        rows.set(entry.key,structuredClone(entry));
+        queueMicrotask(()=>tx.oncomplete?.());
+        return result(entry.key);
+      },
+      put(entry){rows.set(entry.key,structuredClone(entry));queueMicrotask(()=>tx.oncomplete?.());},
+      openKeyCursor:()=>result(null)
+    })};
+    return tx;
+  }};
+  const media={ArrayBuffer,indexedDB:{open:()=>result(db)},IDBKeyRange:{bound:()=>null}};
+  async function visit(account='member',epoch=7,home=true,mediaVersion='m1'){
+    const items=['D','E','F'].map(id=>({id,isPublic:true,hasFeedVideo:true,publicationEpoch:epoch,mediaVersion,
+      feedVideoUrl:'https://example.test/'+id+'.mp4'}));
+    const [d,e,f]=items;
+    const saved={revision:'12:0',account,selected:e.id,until:Date.now()+60000,active:{cursor:'',page:{items}}};
+    const query='&checkpointVersion=1'+(home?'&home=2':'&protocol=guest-public-v26');
+    const w=worker(()=>({items,revision:saved.revision}),query,undefined,undefined,media);
+    const p=w.open(saved,{explore:true,account,reloadClip:{id:e.id,url:e.feedVideoUrl}});
+    await flush();
+    const before=p.ready();
+    const read={type:'guestReturnClip',project:binding.options.projectId,pivot:before.pivot,request:1,version:before.version,
+      revision:before.revision,selected:e.id,source:e.feedVideoUrl,sourceEpoch:epoch,account,id:f.id,url:f.feedVideoUrl,epoch};
+    return {p,read,lookup:async()=>{
+      await p.send(read);
+      return p.events.filter(m=>m.type==='guestReturnClip').at(-1);
+    },save:(prefix,change={})=>p.send({...read,type:'guestReturnPrefix',prefix,...change}),
+      leave:()=>p.send({type:'select',id:d.id})};
+  }
+  const video=text=>new Blob([text],{type:'video/mp4'});
+  const prefix={bytes:video('abc'),offset:0,end:2,total:8,etag:'v1'};
+  const first=await visit();
+  await first.save(prefix);
+  assert.equal(adds.length,0,'a write requires a prior miss');
+  assert.equal((await first.lookup()).miss,true);
+  for(const change of [{account:'other'},{request:2},{url:'wrong'},{epoch:8},{sourceEpoch:8},{revision:'13:0'}]){
+    await first.save(prefix,change);
+  }
+  for(const bad of [{offset:1},{end:3},{total:2},{total:50*1024*1024+1},{total:3.5},{etag:5},
+    {bytes:new Blob(['abc'],{type:'image/png'})},{bytes:video(''),end:-1},
+    {bytes:new Blob(['abc'],{type:'video/'})},{bytes:new Blob(['abc'],{type:'video/mp4 bad'})},
+    {bytes:video('x'.repeat(1024*1024+1)),end:1024*1024,total:2000000}]){
+    await first.save({...prefix,...bad});
+  }
+  assert.equal(adds.length,0,'reject malformed or unconfirmed prefixes');
+  for(const home of [true,false]){
+    const guest=await visit(null,7,home);
+    await guest.lookup();
+    await guest.save(prefix);
+  }
+  assert.equal(adds.length,0,'no anonymous persistence');
+  const legacy=await visit('member',7,true,null);
+  await legacy.lookup();
+  await legacy.save(prefix);
+  assert.equal(adds.length,0,'a directory revision is not a media version');
+  const late=await visit();
+  await late.lookup();
+  const pending=late.save(prefix);
+  await late.leave();
+  await pending;
+  assert.equal(adds.length,0,'selection changed before the write');
+  const racing=await visit();
+  await racing.lookup();
+  await first.save(prefix);
+  assert.equal(adds.length,1);
+  const key=adds[0];
+  assert.deepEqual(JSON.parse(key),[binding.options.projectId,'member','F','doc:m1',first.read.url,7]);
+  assert.equal(rows.get(key).until[1],3);
+  assert.equal(rows.get(key).prefix.bytes.byteLength,3);
+  const old=key.replace('doc:m1','12:0');
+  rows.set(old,{...rows.get(key),key:old});
+  assert.equal((await legacy.lookup()).prefix,undefined);
+  assert.equal((await (await visit('member',7,true,'m2')).lookup()).prefix,undefined);
+  assert.equal((await (await visit('other')).lookup()).prefix,undefined);
+  assert.equal((await (await visit('member',8)).lookup()).prefix,undefined);
+  const reloaded=await visit();
+  const hit=await reloaded.lookup();
+  assert.equal(hit.miss,true);
+  assert.equal(hit.blob,undefined);
+  assert.equal(await hit.prefix.bytes.text(),'abc');
+  assert.equal(hit.prefix.etag,'v1');
+  const entry=rows.get(key);
+  rows.set(key,{...entry,prefix:{...entry.prefix,type:'video/'}});
+  assert.equal((await (await visit()).lookup()).prefix,undefined);
+  rows.set(key,{...entry,prefix:{...entry.prefix,end:4}});
+  assert.equal((await (await visit()).lookup()).prefix,undefined);
+  rows.set(key,entry);
+  const {p,read}=reloaded;
+  await p.send({type:'select',id:read.id});
+  await flush();
+  assert.equal(p.ready().selected,read.id);
+  assert.ok(!p.ready().clipBytes);
+  await p.send({type:'clipBytes',version:read.version,id:read.id,url:read.url,blob:video('abcdefgh')});
+  await flush();
+  await racing.save(prefix);
+  assert.equal(rows.get(key).prefix,undefined);
+  const full=await (await visit()).lookup();
+  assert.equal(await full.blob.text(),'abcdefgh');
+  assert.equal(full.prefix,undefined);
 });
 
 test('a fresh worker recovers public video after a rejected Blob write only for the same viewer and revision', async () => {
@@ -1083,11 +1372,12 @@ test('a fresh worker recovers public video after a rejected Blob write only for 
             queueMicrotask(() => tx.oncomplete?.());
           }
         },
-        index:() => ({openKeyCursor:() => result(null)})
+        openKeyCursor:() => result(null),
+        index:() => ({openKeyCursor:() => {queueMicrotask(()=>tx.oncomplete());return result(null);}})
       })};
       return tx;
     }};
-    const media = {indexedDB:{open:() => result(db)}, IDBKeyRange:{upperBound:x=>x},
+    const media = {indexedDB:{open:() => result(db)}, IDBKeyRange:{upperBound:x=>x,bound:()=>null},
       avatarPlayback:{lifetime:60000}, ArrayBuffer};
     const card = {...row('A'),avatarImageUrl:null,feedVideoUrl:'https://example.test/clip.mp4'};
     const fresh = () => worker(() => ({items:[card]}),'',undefined,undefined,media);
@@ -1109,7 +1399,12 @@ test('a fresh worker recovers public video after a rejected Blob write only for 
     assert.equal(same.clipBytes.type,'video/mp4');
     assert.ok(!(await open(13)).ready().clipBytes);
     assert.ok(!(await open(12,'other')).ready().clipBytes);
-    for (const entry of rows.values()) entry.until = 0;
+    for (const entry of rows.values()) {
+      assert.equal(entry.until[1],4);
+      entry.until = Date.now()-14*86400000;
+    }
+    assert.equal(await (await open(12)).ready().clipBytes.text(),'clip');
+    for (const entry of rows.values()) entry.key += 'invalid';
     assert.ok(!(await open(12)).ready().clipBytes);
   }
 });

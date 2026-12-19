@@ -1,4 +1,5 @@
 import 'owner_storage.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -529,8 +530,9 @@ class PlaylistService {
   Future<void> updateScheduler(
     Playlist playlist,
     Map<String, dynamic> previous,
-    Map<String, dynamic> draft,
-  ) async {
+    Map<String, dynamic> draft, {
+    Map<String, dynamic>? storedFields,
+  }) async {
     final patch = <String, dynamic>{};
     for (final entry in draft.entries) {
       final key = entry.key;
@@ -554,11 +556,54 @@ class PlaylistService {
       'weeklySchedules',
       'specialSchedules',
     ].where(patch.containsKey).toList();
-    if (arrays.isEmpty) return ref.update(patch);
     await _fs.runTransaction((tx) async {
       final data = (await tx.get(ref)).data();
       if (data == null) throw StateError('Playlist fehlt.');
       final fields = {...patch};
+      dynamic baseline(String key) => storedFields?.containsKey(key) == true
+          ? storedFields![key]
+          : previous[key];
+      void guard(dynamic current, dynamic before, dynamic next) {
+        if (current != before && current != next) {
+          throw StateError('Playlist wurde inzwischen geändert.');
+        }
+      }
+
+      for (final key in ['name', 'priority', 'scheduleMode', 'highlightTag']) {
+        if (!patch.containsKey(key)) continue;
+        final stored = data[key];
+        final current = key == 'priority' && stored is String
+            ? int.tryParse(stored)
+            : stored;
+        guard(current, baseline(key), draft[key]);
+      }
+      if (patch.containsKey('targeting') ||
+          patch.keys.any((key) => key.startsWith('targeting.'))) {
+        final current = data['targeting'];
+        final old = baseline('targeting');
+        final next = draft['targeting'];
+        if (current != null && current is! Map) {
+          throw StateError('Ungültige Zielgruppe.');
+        }
+        if (patch.containsKey('targeting')) {
+          // Enabling or disabling touches the whole group. Never erase fields
+          // from a concurrently created or edited group.
+          if (!mapEquals(current as Map?, old as Map?) &&
+              !mapEquals(current, next as Map?)) {
+            throw StateError('Zielgruppe wurde inzwischen geändert.');
+          }
+        } else {
+          if (current is! Map || old is! Map || next is! Map) {
+            throw StateError('Zielgruppe wurde inzwischen entfernt.');
+          }
+          for (final key in patch.keys.where(
+            (k) => k.startsWith('targeting.'),
+          )) {
+            final field = key.substring('targeting.'.length);
+            guard(current[field], old[field], next[field]);
+          }
+        }
+      }
       for (final key in arrays) {
         final stored = data[key];
         if (stored != null && stored is! List) {
@@ -602,7 +647,16 @@ class PlaylistService {
                     ..sort())
                 : storedSlots;
             final oldSlots = before[k]?['timeSlots'] ?? const [];
-            if (jsonEncode(current ?? const []) != jsonEncode(oldSlots) &&
+            // A historical weekly entry with no slots runs all day.
+            final legacyDay =
+                key == 'weeklySchedules' &&
+                (current == null || current is List && current.isEmpty) &&
+                jsonEncode(oldSlots) ==
+                    jsonEncode(
+                      TimeSlot.values.map((slot) => slot.index).toList(),
+                    );
+            if (!legacyDay &&
+                jsonEncode(current ?? const []) != jsonEncode(oldSlots) &&
                 jsonEncode(current) != jsonEncode(replacement?['timeSlots'])) {
               throw StateError('Playlist-Termin wurde inzwischen geändert.');
             }

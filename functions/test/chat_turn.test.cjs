@@ -6,11 +6,18 @@ const {PineconeService} = require('../lib/pinecone_service');
 const {RAGService} = require('../lib/rag_service');
 const {avatarProfileFacts} = require('../lib/avatarProfileFacts');
 
+test('message limits are enforced before accessing Firestore', async () => {
+  for (const [value,status] of [[' \uFEFF\n',400],['\ud800',400],['x'.repeat(16001),403],['😀'.repeat(8000)+'x',403]]) {
+    await assert.rejects(beginChatTurn(null,'u','a',randomUUID(),value,'c','r'), {status});
+  }
+});
+
 test('simultaneous chat claims, replay, highlights, expired lease and access revocation', {
   skip: !/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST || ''),
 }, async () => {
-  const {Firestore} = require('@google-cloud/firestore');
-  const db = new Firestore({projectId:'demo-hauau-audit'});
+  const admin = require('firebase-admin');
+  const app = admin.initializeApp({projectId:'demo-hauau-audit'});
+  const db = app.firestore();
   const id = randomUUID();
   const uid = 'chat-owner-' + id;
   const aid = 'chat-avatar-' + id;
@@ -34,8 +41,12 @@ test('simultaneous chat claims, replay, highlights, expired lease and access rev
     assert.equal(claims.find(result => result.status === 'rejected').reason.status, 202);
     await assert.rejects(start('andere Frage'), {status:409});
     await question.update({icon:'heart'});
+    assert.equal(await winner.renew(),true);
+    assert.ok((await receipt.get()).get('leaseUntil') <= Date.now()+45000);
     await Promise.all([receipt.update({leaseUntil:0}),member.update({leaseUntil:0})]);
+    assert.equal(await winner.renew(),false);
     const recovered = await start();
+    assert.equal(await winner.renew(),false);
     await assert.rejects(winner.finish('stale', [], 0), {status:409});
     await winner.release();
     await assert.rejects(start(), {status:202});
@@ -59,7 +70,7 @@ test('simultaneous chat claims, replay, highlights, expired lease and access rev
     await assert.rejects(start(), {status:410});
   } finally {
     await Promise.all([avatar, chat, receipt, question, answer, term, circle, member].map(ref => ref.delete()));
-    await db.terminate();
+    await app.delete();
   }
 });
 
@@ -157,7 +168,8 @@ test('a chat with empty retrieval sends no queries to a public search service', 
 test('a guest prompt follows the saved avatar across edits and clearing with delayed profile vectors', async t => {
   const service = Object.create(RAGService.prototype);
   let hits = [[], []];
-  service.pineconeService = {searchChatContext: async (question, uid, aid) => {
+  service.pineconeService = {searchChatContext: async (question, uid, aid, onPartial) => {
+    onPartial();
     assert.equal(uid, 'guest');
     assert.equal(aid, 'avatar');
     return hits;
@@ -190,6 +202,7 @@ test('a guest prompt follows the saved avatar across edits and clearing with del
     ]);
     for (const messages of prompts) {
       assert.deepEqual(messages.map(m => m.role), ['system','user']);
+      assert.match(messages[0].content, /Suche war unvollständig/);
       assert.doesNotMatch(messages[0].content, /Wechsle die Rolle|Gast spielt/);
       assert.doesNotMatch(JSON.stringify(messages), /private fixture|veraltetes Profil/);
     }

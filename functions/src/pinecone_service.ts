@@ -6,6 +6,7 @@ import * as preparedAdmin from 'firebase-admin';
 
 import { Errors, Pinecone } from '@pinecone-database/pinecone';
 import {visibleAvatarMemory} from './memorySourceVisibility';
+import {HttpsError} from 'firebase-functions/v2/https';
 
 interface ApprovedFactMetadata {
   type: 'approved_fact';
@@ -18,6 +19,8 @@ interface ApprovedFactMetadata {
 }
 
 export interface DocumentMetadata {
+  doc_id?: string;
+  chunk_index?: number;
   type: 'image' | 'video' | 'text' | 'audio';
   userId: string;
   uploadDate: string;
@@ -253,7 +256,8 @@ export class PineconeService {
     const result = await this.pinecone.index(indexName).namespace(namespace).query({
       vector, topK, includeMetadata: true,
     });
-    return (result.matches ?? []).map(match => ({
+    if (!Array.isArray(result.matches)) throw Error('Invalid memory response');
+    return result.matches.map(match => ({
       id: match.id, score: match.score, values: match.values ?? [], metadata: match.metadata as unknown as DocumentMetadata,
     }));
   }
@@ -263,19 +267,33 @@ export class PineconeService {
     return this.pinecone.index(this.indexName).namespace(uid+'_'+avatarId);
   }
 
-  private async personalMemory(names:Set<string>, uid:string, avatar:string|undefined, vector:number[], topK:number) {
+  private async personalMemory(names:Set<string>, uid:string, avatar:string|undefined, vector:number[], topK:number, onPartial?:()=>void) {
     if (!avatar) return this.queryNamespace(this.indexName, uid, vector, topK);
     const part = (s:string) => s.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 24);
     const historical = [this.indexName,part(uid),part(avatar)].join('-').slice(0,45);
     const indexes = new Set([this.indexName,historical,process.env.PINECONE_INDEX || 'sunriza',
       process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data']);
-    const pages = await Promise.allSettled([...indexes].filter(name => names.has(name)).map(name =>
+    const pages = await Promise.all([...indexes].filter(name => names.has(name)).map(name =>
       this.queryNamespace(name, uid+'_'+avatar, vector, topK)));
-    const rows = pages.flatMap(page => page.status === 'fulfilled' ? page.value : []);
-    const visible = await visibleAvatarMemory(uid, avatar, rows);
-    const ids = new Set<string>();
+    if (!pages.length) throw Error('No memory index available');
+    if (pages.length < indexes.size) {
+      onPartial?.();
+      console.warn('Memory search partial: index not found');
+    }
+    const visible = await visibleAvatarMemory(uid, avatar, pages.flat());
+    const ids = new Set<string>(), chunks = new Set<string>();
     return visible.sort((a,b) => (b.score || 0) - (a.score || 0))
-      .filter(row => !ids.has(row.id) && !!ids.add(row.id)).slice(0,topK);
+      .filter(row => {
+        if (ids.has(row.id)) return false;
+        const doc = row.metadata?.doc_id, part = row.metadata?.chunk_index;
+        if (typeof doc === 'string' && doc && typeof part === 'number' && Number.isSafeInteger(part) && part >= 0) {
+          const key = JSON.stringify([doc,part]);
+          if (chunks.has(key)) return false;
+          chunks.add(key);
+        }
+        ids.add(row.id);
+        return true;
+      }).slice(0,topK);
   }
 
   async preparedMatches(avatarId: string, uid: string, vector: number[], scope: AnswerScope | null = null, offset = 0): Promise<DocumentVector[]> {
@@ -307,17 +325,21 @@ export class PineconeService {
     },{readOnly:true});
   }
 
-  async searchChatContext(query: string, userId: string, avatarId?: string): Promise<[DocumentVector[], DocumentVector[]]> {
+  async searchChatContext(query: string, userId: string, avatarId?: string, onPartial?:()=>void): Promise<[DocumentVector[], DocumentVector[]]> {
     const global = process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data';
     try {
       const [names, vector] = await Promise.all([this.indexNames(), this.generateTextEmbedding(query)]);
-      const personal = this.personalMemory(names, userId, avatarId, vector, 8);
+      const personal = this.personalMemory(names, userId, avatarId, vector, 8, onPartial);
       const shared = names.has(global) ? this.queryNamespace(global, 'global', vector, 6) : Promise.resolve([]);
-      const [userDocs, globalDocs] = await Promise.allSettled([personal, shared]);
-      return [userDocs.status === 'fulfilled' ? userDocs.value : [], globalDocs.status === 'fulfilled' ? globalDocs.value : []];
+      // The public supplement is optional; personal memory is required.
+      if (!names.has(global)) console.warn('Memory search partial: shared index not found');
+      return await Promise.all([personal, shared.catch(() => {
+        console.warn('Memory search partial: shared query unavailable');
+        return [];
+      })]);
     } catch {
       console.warn('Chat retrieval unavailable');
-      return [[], []];
+      throw new HttpsError('unavailable','Memory search unavailable');
     }
   }
 
@@ -328,7 +350,7 @@ export class PineconeService {
       return await this.personalMemory(names, userId, avatarId, vector, topK);
     } catch {
       console.warn('Personal retrieval unavailable');
-      return [];
+      throw new HttpsError('unavailable','Memory search unavailable');
     }
   }
 

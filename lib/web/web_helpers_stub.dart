@@ -87,6 +87,32 @@ void restorePrivateHomePortrait(
   String? revision, {
   required bool pending,
 }) {}
+bool get hasVideoDisk => false;
+Future<String> videoGeneration(String scope, String key) async => '';
+Future<void> retainVideo(
+  String scope,
+  String key,
+  String generation,
+  String mime,
+  String secret,
+  int length,
+) async {}
+Future<Uint8List?> readVideo(
+  String scope,
+  String key,
+  String generation,
+  String mime,
+  String secret,
+) async => null;
+Future<void> writeVideo(
+  String scope,
+  String key,
+  String generation,
+  String mime,
+  String secret,
+  Uint8List bytes,
+) async {}
+
 Future<Map<String, dynamic>?> privateGalleryFile(
   String scope,
   String key, {

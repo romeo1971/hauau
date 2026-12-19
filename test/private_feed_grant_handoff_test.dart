@@ -28,6 +28,7 @@ import 'package:sunriza26/screens/favorites_screen.dart'
 import 'package:sunriza26/services/public_avatar_service.dart'
     show PublicAvatarPages;
 import 'package:sunriza26/services/feed_count_window.dart';
+import 'package:sunriza26/services/feed_hero_lookahead.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/services/owner_start_session.dart';
 import 'package:sunriza26/services/private_favorite_access.dart';
@@ -903,6 +904,101 @@ void main() {
         homeBackend.delayFirst.clear();
       },
     );
+  }
+
+  for (final first in ['preload', 'foreground', 'completed', 'revoked']) {
+    testWidgets('private Home video handoff, $first first', (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+      store.FirebaseFirestorePlatform.instance = homeBackend;
+      FirebaseFunctionsPlatform.instance = server;
+      final previous = VideoPlayerPlatform.instance;
+      final video = VideoPlayerPlatform.instance = _GalleryVideo();
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      final owner = currentOwnerLogin()!;
+      final id = 'video-handoff-$first';
+      final member = 'avatars/$id/avatarMembers/${owner.uid}';
+      homeBackend.accessDocuments['avatars/$id/accessState/current'] = {
+        'revision': 'v1',
+      };
+      homeBackend.accessDocuments[member] = {'joined': true, 'version': 'v1'};
+      server.data['media'] = [
+        {'key': 'clip', 'type': 'video'},
+      ];
+      final file = Completer<Map<String, dynamic>>();
+      final reads = <Object?>[];
+      server.calls['avatarAccess'] = (args) {
+        if (args['action'] == 'open') return Map.of(server.data);
+        expectSync(args['action'], 'media');
+        expectSync(args['key'], 'clip');
+        reads.add(args['knownGeneration']);
+        if (args['knownGeneration'] == 'g1') {
+          return {
+            'generation': 'g1',
+            'unchanged': true,
+            'length': 1,
+            'mime': 'video/webm',
+          };
+        }
+        return file.future;
+      };
+      final tap = FavoriteGrantHandoff.forTap(owner, id);
+      await tester.pump();
+      expect(await tap.tapStatus, 'granted');
+      final lease = FeedHeroLease();
+      Future<PrivateFeedPreview?> preload() =>
+          preparePrivateFeedHero(id, owner, lease, (_) {}, home: true);
+      void complete() => file.complete({
+        'generation': 'g1',
+        'length': 1,
+        'bytes': 'AA==',
+        'mime': 'video/webm',
+      });
+      final warm = first == 'foreground' ? null : preload();
+      await tester.pump();
+      if (first == 'completed') {
+        complete();
+        await tester.pump();
+        await warm;
+      }
+      await tester.pumpWidget(
+        ChangeNotifierProvider<LocalizationService>(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            home: PrivateAvatarScreen(
+              id: id,
+              inHomeNavigation: true,
+              homePhotos: false,
+              feedBuilder: (grant) => Scaffold(
+                body: HeroSoundScope(avatarId: id, child: grant.hero((_) {})),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final preparation = warm ?? preload();
+      await tester.pump();
+      lease.release();
+      // The visible card must survive the old preloader's two-second expiry.
+      await tester.pump(const Duration(seconds: 3));
+      if (first == 'revoked') {
+        server.data['state'] = 'blocked';
+        homeBackend.accessDocuments[member]!['blocked'] = true;
+        homeBackend.accessChanges.add(member);
+        await tester.pumpAndSettle();
+        expect(PrivateFavoriteAccess.mediaProof(owner, id), isNull);
+      }
+      if (!file.isCompleted) complete();
+      await tester.pumpAndSettle();
+      await preparation;
+      expect(reads, [null, if (first == 'completed') 'g1']);
+      expect(video.players, first == 'revoked' ? 0 : 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+      tap.release();
+      await tester.pump(const Duration(seconds: 2));
+    });
   }
 
   testWidgets(

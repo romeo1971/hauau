@@ -120,6 +120,7 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
         return refund == 'refunded';
       }
       final navigator = Navigator.of(context, rootNavigator: true);
+      final loc = context.read<LocalizationService>();
       final receipt = DialogRoute<void>(
         context: context,
         themes: InheritedTheme.capture(from: context, to: navigator.context),
@@ -131,12 +132,17 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
                   borderRadius: BorderRadius.circular(12),
                 ),
                 title: Row(
-                  children: const [
+                  children: [
                     Icon(Icons.check_circle, color: Colors.white, size: 28),
                     SizedBox(width: 12),
-                    Text(
-                      'Zahlung erfolgreich',
-                      style: TextStyle(color: Colors.white, fontSize: 18),
+                    Flexible(
+                      child: Text(
+                        loc.t('payment.success'),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -145,12 +151,12 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Credits: $credits',
+                      '${loc.t('campaignShop.creditUnit')}: $credits',
                       style: const TextStyle(color: Colors.white, fontSize: 16),
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'Betrag: ${amountTotal.toStringAsFixed(2)} $currency',
+                      '${loc.t('payment.amount')}: ${amountTotal.toStringAsFixed(2)} $currency',
                       style: const TextStyle(color: Colors.white70),
                     ),
                   ],
@@ -158,7 +164,7 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
                 actions: [
                   TextButton(
                     onPressed: () => Navigator.pop(context),
-                    child: const Text('Okay'),
+                    child: Text(loc.t('avatars.details.ok')),
                   ),
                 ],
               ),
@@ -199,6 +205,7 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -208,8 +215,8 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
           icon: const Icon(Icons.arrow_back, color: Colors.white),
           onPressed: () => Navigator.pop(context),
         ),
-        title: const Text(
-          'Zahlungen & Credits',
+        title: Text(
+          loc.t('payment.overview'),
           style: TextStyle(color: Colors.white, fontSize: 20),
         ),
       ),
@@ -254,8 +261,8 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
             // Haupt-Aktionen
             _buildActionCard(
               icon: Icons.diamond,
-              title: 'Credits kaufen',
-              subtitle: 'Kaufe Credits für bequeme Zahlungen',
+              title: loc.t('campaignShop.buyCredits'),
+              subtitle: loc.t('payment.buy'),
               onTap: () {
                 Navigator.pushNamed(context, '/credits-shop');
               },
@@ -264,8 +271,8 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
 
             _buildActionCard(
               icon: Icons.receipt_long,
-              title: 'Transaktionen',
-              subtitle: 'Alle Käufe & Rechnungen',
+              title: loc.t('payment.history'),
+              subtitle: loc.t('payment.purchases'),
               onTap: () {
                 Navigator.push(
                   context,
@@ -308,6 +315,7 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
 
   /// Credits-Übersichtskarte
   Widget _buildCreditsCard(UserProfile? profile) {
+    final loc = context.read<LocalizationService>();
     final credits = profile?.credits ?? 0;
     final earned = profile?.creditsEarned ?? 0;
     final spent = profile?.creditsSpent ?? 0;
@@ -332,8 +340,8 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
             children: [
               const Icon(Icons.diamond, color: Colors.white, size: 32),
               const SizedBox(width: 12),
-              const Text(
-                'Deine Credits',
+              Text(
+                loc.t('payment.balance'),
                 style: TextStyle(
                   color: Colors.white,
                   fontSize: 20,
@@ -354,8 +362,8 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
             ),
           ),
           const SizedBox(height: 8),
-          const Text(
-            'Verfügbar',
+          Text(
+            loc.t('media.available').replaceFirst(RegExp(r'[:：]$'), ''),
             style: TextStyle(color: Colors.white, fontSize: 16),
           ),
 
@@ -367,13 +375,13 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: [
-              _buildCreditStat('Ausgaben', spent),
+              _buildCreditStat(loc.t('payment.spent'), spent),
               Container(
                 width: 1,
                 height: 40,
                 color: Colors.white.withValues(alpha: 0.3),
               ),
-              _buildCreditStat('Einnahmen', earned),
+              _buildCreditStat(loc.t('payment.earned'), earned),
             ],
           ),
         ],

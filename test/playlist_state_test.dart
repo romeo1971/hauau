@@ -196,6 +196,110 @@ void main() {
     return results;
   }
 
+  testWidgets('remove an all-day legacy weekday, return and reopen', (
+    tester,
+  ) async {
+    final db = _Store();
+    final row = db.rows[path] = {
+      'name': 'Legacy',
+      'weeklySchedules': [
+        {'weekday': 1},
+        {'weekday': 2, 'timeSlots': []},
+      ],
+    };
+    await openScheduler(tester, db);
+    await tester.tap(find.text('Mo'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.remove_circle_outline).first);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(row['weeklySchedules'], [
+      {'weekday': 2, 'timeSlots': []},
+    ]);
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Di'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.remove_circle_outline).first);
+    await tester.pump(const Duration(milliseconds: 650));
+    await tester.pumpAndSettle();
+    expect(row['weeklySchedules'], isEmpty);
+  });
+
+  test(
+    'scheduler protects concurrent targeting edits, disable and deletion',
+    () async {
+      final db = _Store();
+      final row = db.rows[path] = {
+        'name': 'Initial',
+        'targeting': <String, dynamic>{'gender': 'female'},
+      };
+      final service = PlaylistService(db);
+      final playlist = (await service.getOne('a', 'schedule'))!;
+      final old = {
+        'targeting': {'gender': 'female'},
+      };
+      row['targeting'] = <String, dynamic>{
+        'gender': 'other',
+        'matchUserDob': true,
+      };
+      await expectLater(
+        service.updateScheduler(playlist, old, {
+          'targeting': {'gender': 'male'},
+        }),
+        throwsStateError,
+      );
+      await expectLater(
+        service.updateScheduler(playlist, old, {'targeting': null}),
+        throwsStateError,
+      );
+      await service.updateScheduler(playlist, old, {
+        'targeting': {'gender': 'female', 'activeWithinDays': 5},
+      });
+      expect(row['targeting'], {
+        'gender': 'other',
+        'matchUserDob': true,
+        'activeWithinDays': 5,
+      });
+      row.remove('targeting');
+      await expectLater(
+        service.updateScheduler(playlist, old, {
+          'targeting': {'gender': 'male'},
+        }),
+        throwsStateError,
+      );
+      await service.updateScheduler(
+        playlist,
+        {'scheduleMode': 'weekly'},
+        {'scheduleMode': 'special'},
+        storedFields: {'scheduleMode': null},
+      );
+      row.remove('scheduleMode');
+      await expectLater(
+        service.updateScheduler(
+          playlist,
+          {'scheduleMode': 'special'},
+          {'scheduleMode': 'weekly'},
+          storedFields: {'scheduleMode': 'special'},
+        ),
+        throwsStateError,
+      );
+    },
+  );
+
+  test('scheduler rejects a concurrent rename', () async {
+    final db = _Store();
+    final row = db.rows[path] = {'name': 'Initial'};
+    final service = PlaylistService(db);
+    final playlist = (await service.getOne('a', 'schedule'))!;
+    row['name'] = 'New';
+    await expectLater(
+      service.updateScheduler(playlist, {'name': 'Initial'}, {'name': 'Stale'}),
+      throwsStateError,
+    );
+    expect(row['name'], 'New');
+  });
+
   testWidgets(
     'shortening both dates trims a legacy range, including on immediate back and reopen',
     (tester) async {

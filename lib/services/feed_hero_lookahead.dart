@@ -10,16 +10,26 @@ Iterable<T> upcomingFeedHeroes<T>(List<T> rows, int selected) =>
     : rows.skip(selected + 1).take(feedHeroLookahead);
 
 /// Keep all neighbours of a short Home feed warm in both swipe directions.
-Iterable<T> homeFeedNeighbors<T>(List<T> rows, int selected) sync* {
+Iterable<T> homeFeedNeighbors<T>(
+  List<T> rows,
+  int selected, {
+  bool preferPrevious = false,
+}) sync* {
   if (selected < 0 || selected >= rows.length) return;
-  final ahead = upcomingFeedHeroes(rows, selected);
-  yield* ahead;
-  for (
-    int i = selected - 1, slots = feedHeroLookahead - ahead.length;
-    i >= 0 && slots > 0;
-    i--, slots--
-  ) {
-    yield rows[i];
+  var remaining = feedHeroLookahead;
+  var previous = selected - 1;
+  for (final next in upcomingFeedHeroes(rows, selected)) {
+    yield next;
+    if (--remaining == 0) return;
+    // Match the HTML players on Mac Safari. PageView can mount the
+    // previous card even when four more cards follow the current one.
+    if (preferPrevious && previous == selected - 1 && previous >= 0) {
+      yield rows[previous--];
+      if (--remaining == 0) return;
+    }
+  }
+  while (previous >= 0 && remaining-- > 0) {
+    yield rows[previous--];
   }
 }
 
@@ -95,6 +105,22 @@ class FeedHeroWindow<K> {
 class FeedHeroLease {
   bool active = true;
   void Function()? onRelease;
+
+  // A missing browser lease can mean that Home is still confirming the row.
+  // Don't open a second network player for a speculative Safari neighbour.
+  void prepareVideo({
+    required void Function()? releaseBrowserVideo,
+    required bool browserOwnsLookahead,
+    required bool selected,
+    required void Function() prepareFallback,
+  }) {
+    if (releaseBrowserVideo != null) {
+      onRelease = releaseBrowserVideo;
+    } else if (selected || !browserOwnsLookahead) {
+      prepareFallback();
+    }
+  }
+
   void release() {
     active = false;
     onRelease?.call();

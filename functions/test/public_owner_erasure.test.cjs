@@ -37,6 +37,43 @@ before(async () => {
   await seed.commit();
 });
 
+test('image preview checks the current file, viewer, withdrawal and password on every read',async()=>{
+  const {thumbnailUrl,thumbnailFile}=require('../lib/imageThumbnail');
+  const {randomUUID}=require('node:crypto');
+  const avatar=db.doc('avatars/d-locked'), member=avatar.collection('avatarMembers').doc('viewer');
+  const row=avatar.collection('images').doc('photo');
+  const file=randomUUID();
+  const url=thumbnailUrl(avatar.id,row.id,file,'101',projectId);
+  const check=(link,uid)=>thumbnailFile(db,Object.fromEntries(new URL(link).searchParams),projectId,uid);
+  const denied={code:'permission-denied'};
+  await row.set({rightsUid:'owner',url:'source',thumbUrl:url,thumbnailLocator:url,thumbnailSource:'source'});
+  try {
+    await assert.rejects(check(url),denied);
+    assert.equal((await check(url,'owner')).generation,'101');
+    assert.equal((await check(url,'viewer')).path,'avatars/d-locked/images/thumbs/photo_'+file+'.jpg');
+    await assert.rejects(check(url,'other'),denied);
+    await assert.rejects(check(url+'&viewer=viewer&ticket=old'),denied);
+    assert.equal(await check(url.replace('generation=101','generation=102'),'viewer'),null);
+    await member.update({blocked:true});
+    await assert.rejects(check(url,'viewer'),denied);
+    await member.update({blocked:false,version:'old'});
+    await assert.rejects(check(url,'viewer'),denied);
+    await member.update({version:'v'});
+    await row.update({saleSuspended:true});
+    assert.equal(await check(url,'viewer'),null);
+    await row.update({saleSuspended:false,url:'replacement'});
+    assert.equal(await check(url,'viewer'),null);
+    await row.delete();
+    assert.equal(await check(url,'viewer'),null);
+  } finally {await member.update({blocked:false,version:'v'});await row.delete();}
+});
+
+test('direct public checkpoint binds media to its document version',async()=>{
+  const [card]=(await read({id:'b-live',checkpointVersion:1})).items;
+  assert.equal(card.feedVideoUrl,'https://example.invalid/video.mp4');
+  assert.match(card.mediaVersion,/^\d+:\d+$/);
+});
+
 test('filtered directory and search pages advance by source cursor, discovery remains bounded', async () => {
   for (const mode of [{},{search:'example'}]) {
     const first = await read(mode);

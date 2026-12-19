@@ -3,6 +3,16 @@ const assert = require('node:assert/strict');
 const {attachVideoPoster, mediaDocuments, needsVideoPoster, publishImageThumbnail, repairDocumentThumbs,
   repairOriginalName, repairVideoDocuments, restoreSelectedProfileCover, updateUnchanged} = require('../lib/mediaMaintenance');
 
+test('thumbnail input belongs to the current avatar and declared object', () => {
+  const {avatarImageObject} = require('../lib/mediaMaintenance');
+  const path = 'avatars/a/images/example.jpg';
+  assert.equal(avatarImageObject(url(path), bucketName, 'a', path), path);
+  assert.equal(avatarImageObject(signed(path), bucketName, 'a'), path);
+  assert.equal(avatarImageObject(url(path), bucketName, 'b'), null);
+  assert.equal(avatarImageObject(url(path), bucketName, 'a', path+'2'), null);
+  assert.equal(avatarImageObject('gs://other/'+path, bucketName, 'a'), null);
+  assert.equal(avatarImageObject(url('avatars/a/images/../other'), bucketName, 'a'), null);
+});
 const base = 'avatars/avatar';
 const bucketName = 'example.test';
 const url = object => 'https://firebasestorage.googleapis.com/v0/b/' + bucketName +
@@ -240,9 +250,13 @@ test('rotated video URL placeholders accept actual posters and a concurrent crop
   }
 });
 
-for (const state of ['success','deleted','manual crop','signing failed','create conflict',
+for (const state of ['success','deleted','manual crop','invalid project','create conflict',
   'replaced object','unknown generation','lost commit reply','retry after commit']) {
-  test('image thumbnail cleanup respects the upload generation and commit state: '+state, async()=>{
+  test('image thumbnail cleanup respects the upload generation and commit state: '+state, async t=>{
+    t.mock.method(require('../lib/config'),'activeProjectId',()=>{
+      if(state==='invalid project')throw Error('invalid project');
+      return 'hauau-dev';
+    });
     const f=fixture(), path=base+'/images/photo', jpeg=Buffer.from('encoded jpeg');
     f.put(path,{url:'original'});
     const row=f.ref(path).get();
@@ -257,15 +271,12 @@ for (const state of ['success','deleted','manual crop','signing failed','create 
           assert.equal(bytes,jpeg);
           assert.deepEqual(options.preconditionOpts,{ifGenerationMatch:0});
           assert.equal(options.contentType,'image/jpeg');
-          assert.equal(options.metadata.cacheControl,'public,max-age=31536000,immutable');
+          assert.equal(options.metadata.cacheControl,'private,no-store');
           if(state==='create conflict')throw Error('already exists');
           if(state!=='unknown generation')this.metadata.generation='1001';
           actions.push('saved');
         },
-        async getSignedUrl() {
-          if(state==='signing failed')throw Error('signing failed');
-          return [signed(name)];
-        },
+        async getSignedUrl() { throw Error('thumbnail must never issue an annual Storage link'); },
         async delete(options) {
           assert.deepEqual(options,{ifGenerationMatch:'1001',ignoreNotFound:true});
           if(state==='replaced object')throw Object.assign(Error('generation mismatch'),{code:412});
@@ -287,14 +298,20 @@ for (const state of ['success','deleted','manual crop','signing failed','create 
     }
     const result=publishImageThumbnail(row,bucket,jpeg,9/16);
     if(state==='create conflict')await assert.rejects(result,/already exists/);
-    else if(state==='signing failed')await assert.rejects(result,/signing failed/);
+    else if(state==='invalid project')await assert.rejects(result,/invalid project/);
     else if(state==='replaced object')await assert.rejects(result,{code:412});
     else if(state==='lost commit reply')await assert.rejects(result,/lost commit reply/);
     else assert.equal(await result,state==='success');
     assert.deepEqual(actions,state==='create conflict'?[]:
-      ['deleted','manual crop','signing failed'].includes(state)?['saved','removed']:['saved']);
+      ['deleted','manual crop','invalid project'].includes(state)?['saved','removed']:['saved']);
     if(['success','lost commit reply','retry after commit'].includes(state)){
-      assert.deepEqual(f.rows.get(path).data,{url:'original',thumbUrl:signed(dest),aspectRatio:9/16});
+      const data=f.rows.get(path).data;
+      assert.equal(data.thumbnailLocator,data.thumbUrl);
+      assert.equal(data.thumbnailSource,'original');
+      assert.equal(data.aspectRatio,9/16);
+      assert.equal(new URL(data.thumbUrl).searchParams.get('generation'),'1001');
+      assert.equal(require('../lib/mediaDeletion').storageObjectPath(data.thumbUrl,'hauau-dev.firebasestorage.app'),dest);
+      assert.equal(require('../lib/mediaDeletion').storageObjectPath(data.thumbUrl,'hauau-prod.firebasestorage.app'),null);
     }
     if(state==='manual crop')assert.equal(f.rows.get(path).data.thumbUrl,'manual');
     if(state==='deleted')assert.equal(f.rows.has(path),false);

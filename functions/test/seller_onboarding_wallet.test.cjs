@@ -126,11 +126,17 @@ test('Standard onboarding only sends the verified email, retries once and preser
     error=>error.details?.reason==='email_changed');
   assert.equal((await user.collection('sellerOnboarding').doc('current').get()).exists,false);
   assert.equal(accounts.size,0);
+  await user.update({sellerDisconnectRequested:true,sellerDisconnectRequestedAt:admin.firestore.Timestamp.now(),
+    sellerDisconnectRequestedAccountId:'acct_previous'});
   await assert.rejects(startSellerOnboarding(stripe,user.id,data,data.origin),/timeout/);
   const result=await startSellerOnboarding(stripe,user.id,data,data.origin);
   assert.equal(result.accountId,'acct_0');
   assert.equal(accounts.size,1);
   assert.equal((await user.get()).get('stripeConnectAccountId'),'acct_0');
+  const linkedProfile=await user.get();
+  for(const field of ['sellerDisconnectRequested','sellerDisconnectRequestedAt','sellerDisconnectRequestedAccountId']) {
+    assert.equal(linkedProfile.get(field),undefined);
+  }
   assert.equal((await user.get()).get('businessType'),undefined);
   const account=[...accounts.values()][0];
   assert.equal(await sellerUidForStripeAccount(account),user.id);

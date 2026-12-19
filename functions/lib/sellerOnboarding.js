@@ -206,6 +206,9 @@ async function startSellerOnboarding(stripe, uid, input, host) {
             }
             tx.set(binding, { uid, status: 'active', onboardingId: draft.id, linkedAt: admin.firestore.FieldValue.serverTimestamp() });
             tx.update(user, { isSeller: true, stripeConnectAccountId: account.id,
+                sellerDisconnectRequested: admin.firestore.FieldValue.delete(),
+                sellerDisconnectRequestedAt: admin.firestore.FieldValue.delete(),
+                sellerDisconnectRequestedAccountId: admin.firestore.FieldValue.delete(),
                 stripeDirectChargeAccountId: (0, directChargeAccount_1.isDirectChargeAccount)(account) ? account.id : admin.firestore.FieldValue.delete(),
                 stripeConnectStatus: (0, directChargeAccount_1.sellerAccountStatus)(account), payoutsEnabled: account.payouts_enabled === true,
                 updatedAt: admin.firestore.FieldValue.serverTimestamp() });

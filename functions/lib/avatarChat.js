@@ -167,6 +167,7 @@ exports.avatarChat = (0, https_1.onRequest)({
         return;
     }
     let turn;
+    let heartbeat;
     try {
         const { message, avatarId, userId, room, turnId } = (req.body || {});
         if (typeof message !== 'string' || !message.trim() || !avatarId || !userId || (turnId !== undefined && typeof turnId !== 'string')) {
@@ -193,6 +194,24 @@ exports.avatarChat = (0, https_1.onRequest)({
             res.status(200).json({ ...turn.replay, avatarId, turnId });
             return;
         }
+        const active = turn;
+        let renewing = false;
+        const deadline = Date.now() + 15 * 60000;
+        heartbeat = setInterval(async () => {
+            if (renewing)
+                return;
+            renewing = true;
+            try {
+                if (Date.now() >= deadline || !await active.renew())
+                    clearInterval(heartbeat);
+            }
+            catch (_a) {
+                // A failed refresh cannot grant a claim. Finish rechecks both owners.
+            }
+            finally {
+                renewing = false;
+            }
+        }, 15000);
         const rag = new rag_service_1.RAGService();
         const response = await rag.generateAvatarResponse({
             query: message,
@@ -246,6 +265,9 @@ exports.avatarChat = (0, https_1.onRequest)({
         }
         console.warn('Chat generation failed');
         res.status(500).json({ error: 'Chat-Verarbeitung fehlgeschlagen' });
+    }
+    finally {
+        clearInterval(heartbeat);
     }
 });
 //# sourceMappingURL=avatarChat.js.map

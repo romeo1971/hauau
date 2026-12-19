@@ -1,4 +1,4 @@
-// Private visitor media stay in memory. The caller must revalidate the grant
+// Decrypted private media stay in memory. The caller must revalidate the grant
 // and the Storage generation before displaying a retained blob.
 if (typeof document === 'undefined') {
   const files = new Map();
@@ -164,7 +164,7 @@ if (typeof document === 'undefined') {
         warmed = false;
         try {
           if (!self.hauauGalleryAuthorization) {
-            const version = self.location?.search === '?v=14' ? 10 : 8;
+            const version = ['?v=14','?v=16'].includes(self.location?.search) ? 10 : 8;
             importScripts('private-gallery-authorization.js?v='+version);
           }
           config = data.prepare;
@@ -296,6 +296,13 @@ if (typeof document === 'undefined') {
         return;
       }
       let file = files.get(data.key);
+      // Imported neighbors are only candidates for the foreground
+      // knownGeneration check. Never overwrite this worker's own file.
+      if (!file && data.neighbor?.blob instanceof Blob && data.neighbor.blob.type.startsWith('video/') &&
+          data.neighbor.generation && (!data.generation || data.neighbor.generation === data.generation)) {
+        const {blob,generation} = data.neighbor;
+        file = store(data.key,generation,blob.type,blob,false);
+      }
       if (data.bytes && (file?.generation !== data.generation || (file?.previewOnly && !data.previewOnly))) {
         const blob = new Blob([data.bytes], {type:data.mime});
         file = store(data.key,data.generation,data.mime,blob,data.previewOnly === true);
@@ -314,13 +321,15 @@ if (typeof document === 'undefined') {
       if (file) { files.delete(data.key); files.set(data.key,file); }
       // A playable prefix may supply the checked startup frame. Full-file reads
       // still go to the foreground loader until the complete object is present.
-      reply.postMessage(file && (!file.previewOnly || data.previewOnly) ? {url:file.url,generation:file.generation,mime:file.mime} : null);
+      const retain = data.retain && file && !file.previewOnly && file.blob.type.startsWith('video/');
+      reply.postMessage(file && (!file.previewOnly || data.previewOnly) ? {url:file.url,generation:file.generation,mime:file.mime,
+        ...(retain && {blob:file.blob})} : null);
     };
   };
 } else {
   (() => {
     const safariHome = typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari;
-    const protocol = safariHome ? 14 : 11;
+    const protocol = safariHome ? 16 : 11;
     const scriptFor = version => new URL('private-gallery-cache.js?v='+version,document.baseURI).href;
     const script = scriptFor(protocol);
     const parkedPort = entry => new SharedWorker(scriptFor(entry.protocol ?? 2),{name:entry.name,extendedLifetime:true}).port;
@@ -352,12 +361,24 @@ if (typeof document === 'undefined') {
     }
     function parkVideo(event) {
       const offer = active?.offer;
-      if (!offer?.blob || offer.ticket || event.defaultPrevented || event.persisted) return;
+      if (!offer || offer.ticket || event.defaultPrevented || event.persisted) return;
       try {
         const worker = controller();
         if (!worker || !sameViewer(active.scope) || window.privateHomeAvatar?.() !== JSON.parse(active.scope)[3]) return;
+        const {identity,ownerPath} = offer;
+        let blob = offer.blob;
+        if (!blob) {
+          // A reload can beat the worker's offer message. Only a complete
+          // copy of the exact mounted Home video can cover that interval.
+          // The receiving worker still requires a fresh grant and generation.
+          const item = videos.get(active.scope);
+          const home = JSON.parse(sessionStorage.getItem(marker) || 'null')?.homeFile;
+          if (active.stopped || active.transferring || !item || !home?.video ||
+              home.scope !== item.scope || home.key !== item.key || home.generation !== item.generation ||
+              identity !== JSON.stringify([item.scope,item.key,item.generation])) return;
+          blob = item.blob;
+        }
         const ticket = crypto.randomUUID();
-        const {identity,blob,ownerPath} = offer;
         sessionStorage.setItem(handoffKey,JSON.stringify({ticket,identity,at:Date.now()}));
         worker.postMessage({type:'gallery-park',ticket,identity,blob,ownerPath,rail:active.rail});
         offer.ticket = ticket;
@@ -384,14 +405,89 @@ if (typeof document === 'undefined') {
       } catch (_) { return; }
     }
     if (safariHome) window.addEventListener('beforeunload',parkVideo);
-    // Keep only tab-local worker handles. Private file bytes stay in worker memory.
+    // Keep only tab-local worker handles in storage. Private blobs stay in memory.
     const windowKey = 'hauau.privateGallery.window.v1';
+    const neighborKey = 'hauau.privateGallery.neighbors.v1';
+    const videos = new Map();
+    const retainVideo = item => {
+      videos.delete(item.scope);
+      videos.set(item.scope,item);
+      while (videos.size > 4 || [...videos.values()].reduce((sum,v) => sum + v.blob.size,0) > 50*1024*1024) {
+        videos.delete(videos.keys().next().value);
+      }
+    };
+    // Safari may discard all the tab's SharedWorkers at once. Offer only
+    // complete neighbors across this navigation. No private bytes on disk.
+    let parkedNeighbors;
+    function cancelNeighbors() {
+      if (!parkedNeighbors) return;
+      const {ticket,timer} = parkedNeighbors;
+      parkedNeighbors = null;
+      clearTimeout(timer);
+      try {
+        sessionStorage.removeItem(neighborKey);
+        controller()?.postMessage({type:'gallery-forget',ticket,neighbors:true});
+      } catch (_) {}
+    }
+    function parkNeighbors(event) {
+      if (event.persisted || event.defaultPrevented || !videos.size || parkedNeighbors) return;
+      try {
+        const worker = controller();
+        const neighbors = [...videos.values()].filter(item => sameViewer(item.scope) &&
+          !(active?.scope === item.scope && (active.offer?.ticket ||
+            window.privateHomeAvatar?.() === JSON.parse(item.scope)[3])));
+        if (!worker || !neighbors.length) return;
+        const ticket = crypto.randomUUID();
+        sessionStorage.setItem(neighborKey,JSON.stringify({ticket,at:Date.now()}));
+        worker.postMessage({type:'gallery-park',ticket,identity:neighborKey,neighbors});
+        parkedNeighbors = {ticket,timer:setTimeout(cancelNeighbors,2500)};
+        Promise.resolve().then(() => { if (event.defaultPrevented) cancelNeighbors(); });
+      } catch (_) { /* Optional handoff only. */ }
+    }
+    let receiving;
+    function takeNeighbors() {
+      try {
+        const hint = JSON.parse(sessionStorage.getItem(neighborKey) || 'null');
+        sessionStorage.removeItem(neighborKey);
+        const worker = controller();
+        if (!worker || !hint?.ticket || !Number.isFinite(hint.at) ||
+            Date.now()<hint.at || Date.now()-hint.at>2500 ||
+            performance.getEntriesByType('navigation')[0]?.type !== 'reload') return;
+        const {port1,port2} = new MessageChannel();
+        const known = new Set(entries().map(item=>item.scope));
+        known.add(JSON.parse(sessionStorage.getItem(marker) || 'null')?.scope);
+        let complete;
+        const ready = new Promise(resolve => { complete = resolve; });
+        receiving = {known,ready};
+        const done = () => { clearTimeout(timer); port1.close(); receiving = null; complete(); };
+        const timer = setTimeout(done,500);
+        port1.onmessageerror = done;
+        port1.onmessage = ({data}) => {
+          try {
+            for (const item of data?.neighbors || []) {
+              if (known.has(item.scope) && !videos.has(item.scope)) retainVideo(item);
+            }
+          } finally { done(); }
+        };
+        try { worker.postMessage({type:'gallery-take',ticket:hint.ticket,identity:neighborKey,neighbors:true},[port2]); }
+        catch (_) { done(); }
+      } catch (_) { /* An empty or expired handoff falls back to the server. */ }
+    }
+    function forgetNeighbor(scope) {
+      if (videos.delete(scope)) cancelNeighbors();
+      receiving?.known.delete(scope);
+    }
+    if (safariHome) {
+      takeNeighbors();
+      window.addEventListener('beforeunload',parkNeighbors);
+    }
     const sparePorts = new Map();
     function entries() {
       const value = JSON.parse(sessionStorage.getItem(windowKey) || '[]');
       return Array.isArray(value) ? value : [];
     }
     function discard(entry) {
+      forgetNeighbor(entry.scope);
       const port = sparePorts.get(entry.scope) || parkedPort(entry);
       port.postMessage({clear:true});
       port.close();
@@ -415,6 +511,152 @@ if (typeof document === 'undefined') {
       return uid != null && login != null && window.hauauAvatarViewer?.() === JSON.stringify({project,uid,login}) &&
         (!binding || binding.options.projectId === project);
     }
+    // Disk holds ciphertext and a generation hint only. The server checks
+    // access and the exact Storage generation before releasing a per-file key.
+    let videoDatabase;
+    function openVideos() {
+      if (!videoDatabase) videoDatabase = new Promise((resolve,reject) => {
+        const open = indexedDB.open('hauau.privateVideo.v1',1);
+        open.onupgradeneeded = () => {
+          open.result.createObjectStore('versions').createIndex('written','written');
+          open.result.createObjectStore('videos');
+        };
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          db.onclose = () => { videoDatabase = null; };
+          db.onversionchange = () => { videoDatabase = null; db.close(); };
+          resolve(db);
+        };
+      }).catch(() => { videoDatabase = null; return null; });
+      return videoDatabase;
+    }
+    const encode = value => new TextEncoder().encode(JSON.stringify(value));
+    async function videoSlot(scope,key) {
+      const digest = await crypto.subtle.digest('SHA-256',encode([scope,key]));
+      return btoa(String.fromCharCode(...new Uint8Array(digest)));
+    }
+    function videoSecret(secret,usage) {
+      const bytes = Uint8Array.from(atob(secret),c => c.charCodeAt(0));
+      if (bytes.length !== 32) throw Error('Invalid video key');
+      return crypto.subtle.importKey('raw',bytes,'AES-GCM',false,[usage]);
+    }
+    async function diskRead(scope,key,store,decode,miss,timeout) {
+      let timer;
+      try {
+        if (!sameViewer(scope)) return miss;
+        // A suspended IndexedDB connection must not block normal playback.
+        const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(miss),timeout); });
+        const lookup = async () => {
+          const [db,id] = await Promise.all([openVideos(),videoSlot(scope,key)]);
+          if (!db || !sameViewer(scope)) return miss;
+          const row = await new Promise((resolve,reject) => {
+            const request = db.transaction(store).objectStore(store).get(id);
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          return row && sameViewer(scope) ? decode(row) : miss;
+        };
+        const value = await Promise.race([lookup(),deadline]);
+        return sameViewer(scope) ? value : miss;
+      } catch (_) { return miss; }
+      finally { clearTimeout(timer); }
+    }
+    window.hauauVideoGeneration = (scope,key) => diskRead(scope,key,'versions',
+      row => typeof row.generation === 'string' ? row.generation : '', '',400);
+    window.hauauVideoRead = (scope,key,generation,mime,secret) =>
+      diskRead(scope,key,'videos',async ({iv,cipher}) => {
+        const additionalData = encode([scope,key,generation,mime]);
+        const plain = await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData},
+          await videoSecret(secret,'decrypt'),cipher);
+        return new Uint8Array(plain);
+      },null,1500);
+    // A previous response may have supplied the full video without a disk
+    // key. An unchanged, authorized response can now persist that same Blob.
+    const saving = new WeakSet();
+    window.hauauVideoRetain = async (scope,key,generation,mime,secret,length) => {
+      const item = videos.get(scope);
+      if (!item || saving.has(item)) return;
+      saving.add(item);
+      try {
+        const current = () => sameViewer(scope) && videos.get(scope) === item;
+        if (!current() || item.key !== key || item.generation !== generation ||
+            !Number.isSafeInteger(length) || length <= 0 || item.blob.size !== length ||
+            item.blob.type !== mime.toLowerCase() || !mime.startsWith('video/')) return;
+        const previous = await window.hauauVideoGeneration(scope,key);
+        if (!current() || previous === generation) return;
+        const bytes = new Uint8Array(await item.blob.arrayBuffer());
+        if (current()) await window.hauauVideoWrite(scope,key,generation,mime,secret,bytes,{current,previous});
+      } catch (_) { /* A missing retained copy never triggers a network read. */ }
+      finally { saving.delete(item); }
+    };
+    // Reserve the slot before encrypting. Generation strings are opaque, and
+    // IndexedDB is shared by tabs. Keep the last readable generation intact.
+    const writing = new Map();
+    function updateVersion(db,id,stores,update) {
+      return new Promise((resolve,reject) => {
+        const tx = db.transaction(stores,'readwrite');
+        const versions = tx.objectStore('versions'), prior = versions.get(id);
+        let changed;
+        prior.onsuccess = () => { changed = update(prior.result,versions,tx); };
+        tx.oncomplete = () => resolve(changed);
+        tx.onabort = () => reject(tx.error);
+      });
+    }
+    window.hauauVideoWrite = async (scope,key,generation,mime,secret,bytes,retained) => {
+      const slot = JSON.stringify([scope,key]);
+      let ticket, release;
+      try {
+        if (!sameViewer(scope) || !mime.startsWith('video/') || !generation || !bytes?.byteLength) return;
+        if (retained) {
+          if (writing.has(slot) || !retained.current()) return;
+        } else {
+          ticket = crypto.randomUUID();
+          writing.set(slot,ticket);
+        }
+        const current = () => sameViewer(scope) && (retained
+          ? !writing.has(slot) && retained.current()
+          : writing.get(slot) === ticket);
+        const [db,id,secretKey] = await Promise.all([openVideos(),videoSlot(scope,key),videoSecret(secret,'encrypt')]);
+        if (!db || !current()) return;
+        if (!retained) {
+          const reserved = await updateVersion(db,id,'versions',(row,versions) => {
+            if (!current()) return false;
+            versions.put({...row,pending:ticket},id);
+            return true;
+          });
+          if (!reserved) return;
+          release = () => updateVersion(db,id,'versions',(row,versions) => {
+            if (row?.pending !== ticket) return;
+            delete row.pending;
+            if (row.generation) versions.put(row,id);
+            else versions.delete(id);
+          });
+          if (!current()) return;
+        }
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const additionalData = encode([scope,key,generation,mime]);
+        const cipher = await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData},secretKey,bytes);
+        if (!current()) return;
+        const committed = await updateVersion(db,id,['versions','videos'],(row,versions,tx) => {
+          if (!current()) return false;
+          if (retained) {
+            if ((row?.generation ?? '') !== retained.previous) return false;
+          } else if (row?.pending !== ticket) return false;
+          // A RAM copy cannot cancel a concurrent full write in another tab.
+          const next = {generation,written:Date.now(),size:cipher.byteLength};
+          if (retained && row?.pending) next.pending = row.pending;
+          versions.put(next,id);
+          tx.objectStore('videos').put({iv,cipher},id);
+          return true;
+        });
+        if (committed) release = null;
+      } catch (_) { /* Optional cache. Quota errors leave the last transaction intact. */ }
+      finally {
+        if (ticket && writing.get(slot) === ticket) writing.delete(slot);
+        if (release) await release().catch(() => {});
+      }
+    };
     function spare(scope,create) {
       if (!sameViewer(scope)) return null;
       let entry = entries().find(item => item.scope === scope);
@@ -451,6 +693,7 @@ if (typeof document === 'undefined') {
     }
     function clear() {
       playing = null;
+      if (active) forgetNeighbor(active.scope);
       const cancelResume = active?.cancelResume;
       if (active) {
         active.blockedRail = true;
@@ -519,23 +762,41 @@ if (typeof document === 'undefined') {
     }
     window.hauauPrivateGalleryFile = async (scope,key,generation,mime,bytes,existingOnly = false,previewOnly = false,preload = false) => {
       try {
+        // An early cache lookup must not race the in-flight reload transfer.
+        // Share its existing deadline and recheck invalidation before opening a port.
+        const pending = receiving;
+        if (existingOnly && !bytes && !videos.has(scope) && pending?.known.has(scope) && sameViewer(scope)) {
+          await pending.ready;
+          if (!pending.known.has(scope) || !sameViewer(scope)) return '';
+        }
         const foreground = (active?.scope ?? JSON.parse(sessionStorage.getItem(marker) || 'null')?.scope) === scope;
         if (existingOnly && !foreground && !entries().some(item => item.scope === scope)) return '';
         const port = preload && !foreground ? spare(scope,!!bytes) : connect(scope);
         if (!port) return '';
+        const retain = safariHome && sameViewer(scope);
+        const candidate = retain && existingOnly && !bytes && videos.get(scope);
+        const neighbor = candidate?.key === key ? candidate : undefined;
         return await new Promise(resolve => {
           const channel = new MessageChannel();
           const finish = file => {
             channel.port1.close();
-            resolve((active?.port === port || sparePorts.get(scope) === port && sameViewer(scope)) && file ? JSON.stringify(file) : '');
+            if (!file || !(active?.port === port || sparePorts.get(scope) === port && sameViewer(scope))) return resolve('');
+            if (retain && file.blob && sameViewer(scope)) {
+              retainVideo({scope,key,generation:file.generation,blob:file.blob});
+              delete file.blob;
+            }
+            resolve(JSON.stringify(file));
           };
           const timeout = setTimeout(() => finish(null),500);
           channel.port1.onmessage = e => { clearTimeout(timeout); finish(e.data); };
-          port.postMessage({key,generation,mime,bytes,previewOnly},[channel.port2]);
+          port.postMessage({key,generation,mime,bytes,previewOnly,...(retain && {retain,neighbor})},[channel.port2]);
         });
       } catch (_) { return ''; }
     };
-    window.hauauClearPrivateGallery = scope => { if (active?.scope === scope) clear(); else forgetSpare(scope); };
+    window.hauauClearPrivateGallery = scope => {
+      forgetNeighbor(scope);
+      if (active?.scope === scope) clear(); else forgetSpare(scope);
+    };
     window.hauauPrivateGalleryConnection = {
       owns(scope) { return active?.scope === scope; },
       warmOwner(scope) {
@@ -561,7 +822,7 @@ if (typeof document === 'undefined') {
           const offer = active.offer = {channel:port1,identity:JSON.stringify([scope,key,generation])};
           port1.onmessage = ({data}) => {
             if (active?.offer !== offer) return;
-            if (!data?.blob) return forgetVideo();
+            if (!data?.blob) { forgetNeighbor(scope); return forgetVideo(); }
             offer.blob = data.blob;
             offer.ownerPath = ownerHint ? data.ownerPath : null;
           };
@@ -605,8 +866,16 @@ if (typeof document === 'undefined') {
       resume(scope, name, key, generation, receive, neighbor = false, ownerHint = false, home = false) {
         const previous = JSON.parse(sessionStorage.getItem(marker) || 'null');
         if (previous?.scope !== scope || (previous.name !== name && previous.legacy?.name !== name)) return false;
+        // Keep the worker handle so a different private card can park it
+        // before the foreground reader asks for this neighbor.
         const port = connect(scope,true);
         if (!port) return false;
+        // Public Home can still have a hint for the last private card.
+        // An empty replacement worker would answer that speculative resume
+        // with stop, discarding the video arriving from the service worker.
+        // Let the regular file read use it for the fresh knownGeneration check.
+        if (safariHome && neighbor && !home && window.memberHomeLogin?.() && !window.privateHomeAvatar?.() &&
+            (receiving?.known.has(scope) || videos.has(scope))) return false;
         const channel = home && takeVideo(scope,key,generation);
         active.transferring = !!channel;
         active.cancelResume = () => receive({stop:true});
@@ -619,6 +888,7 @@ if (typeof document === 'undefined') {
             window.hauauPrivateGalleryConnection.trackHome(scope,key,generation,ownerHint);
           }
           if (active.stopped) {
+            forgetNeighbor(scope);
             active.rail = active.liveRail = null;
             delete data.rail;
           } else if (!active.blockedRail && (data.rail || active.rail)) {
@@ -648,6 +918,9 @@ if (typeof document === 'undefined') {
       }
     };
     window.addEventListener('hauau-avatar-viewer', () => {
+      for (const scope of [...videos.keys(),...(receiving?.known || [])]) {
+        if (scope && !sameViewer(scope)) forgetNeighbor(scope);
+      }
       for (const entry of entries()) if (!sameViewer(entry.scope)) forgetSpare(entry.scope);
       if (!active) return;
       const viewer = JSON.parse(window.hauauAvatarViewer?.() || 'null');
@@ -671,6 +944,11 @@ if (typeof document === 'undefined') {
       if (safariHome) {
         if (event.persisted && active?.offer) cancelTicket(active.offer);
         else parkVideo(event);
+        if (event.persisted) cancelNeighbors();
+        else {
+          parkNeighbors(event);
+          if (parkedNeighbors) clearTimeout(parkedNeighbors.timer);
+        }
       }
       checkpoint();
       detach(true);

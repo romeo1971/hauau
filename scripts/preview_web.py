@@ -10,6 +10,9 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'test/support'))
+import safari_home_probe
+
 APP_BUNDLES = ("/main.dart.js", "/canvaskit/canvaskit.wasm", "/canvaskit/chromium/canvaskit.wasm")
 
 
@@ -79,8 +82,25 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         # Do not log preview URLs, which can include private query parameters.
         self.log_message("%s %s", self.command, code)
 
+    def do_POST(self):
+        safari_home_probe.record(self)
+
     def send_head(self):
         route, _, query = self.path.partition("?")
+        if route.startswith(safari_home_probe.prefix):
+            if self.headers.get("Host") not in safari_home_probe.hosts:
+                return self.send_error(403)
+            page = safari_home_probe.render(Path(self.directory), route)
+            if page is None:
+                return self.send_error(404)
+            mime, body = page
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            return io.BytesIO(body)
         if route not in APP_BUNDLES:
             return super().send_head()
 

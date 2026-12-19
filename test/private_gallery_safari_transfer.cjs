@@ -238,10 +238,13 @@ test('only Safari Home adopts the already playing preview over a parked decoder 
 
 // Keep the tab's session, but discard its entire SharedWorker between documents.
 // Both documents and both worker instances run the actual cache script.
-for (const scenario of ['reload','late controller','navigate','changed login','leaveHome','other browser']) {
+for (const scenario of ['reload','late controller','navigate','changed login','leaveHome','other browser',
+  'fast reload','neighbor','neighbor immediate','neighbor startup','neighbor startup detour','neighbor logout pending','neighbor clear pending',
+  'neighbor login','neighbor clear','neighbor version','neighbor prefix']) {
   test('private Home video across documents: ' + scenario, {timeout:2000}, async t => {
     const desktopSafari = scenario !== 'other browser';
     const baseURI = 'https://demo.test/';
+    const publicHome = scenario.startsWith('neighbor startup');
     const values = new Map(), messages = [], requests = [];
     const sessionStorage = {
       getItem:key => values.get(key) ?? null,
@@ -254,7 +257,7 @@ for (const scenario of ['reload','late controller','navigate','changed login','l
       postMessage(message,ports) {
         messages.push(structuredClone(message));
         if (message.type !== 'gallery-take') return;
-        const parked = messages.find(item => item.type === 'gallery-park');
+        const parked = messages.find(item => item.type === 'gallery-park' && !!item.neighbors===!!message.neighbors);
         assert.equal(message.ticket,parked.ticket);
         assert.equal(message.identity,parked.identity);
         ports[0].postMessage(parked);
@@ -288,7 +291,8 @@ for (const scenario of ['reload','late controller','navigate','changed login','l
       const events = {}, frames = [];
       const window = {
         addEventListener:(name,fn) => (events[name] ??= []).push(fn),
-        hauauAvatarViewer:() => viewer, privateHomeAvatar:() => 'private',
+        hauauAvatarViewer:() => viewer, privateHomeAvatar:() => publicHome ? null : 'private',
+        memberHomeLogin:() => viewer,
       };
       const document = {baseURI,getElementById:() => ({textContent:'{"options":{"projectId":"demo"}}'})};
       const serviceWorker = {controller:type === 'navigate' && scenario === 'late controller' ? null : controller};
@@ -309,6 +313,66 @@ for (const scenario of ['reload','late controller','navigate','changed login','l
       return {window,document,api:window.hauauPrivateGalleryConnection,fire,frames,serviceWorker};
     }
     const first = openDocument('navigate',true);
+    if (scenario.startsWith('neighbor')) {
+      const {window}=first, bytes=new Uint8Array([5,4,3]);
+      const sent=await window.hauauPrivateGalleryFile(scope,key,generation,'video/mp4',bytes,
+        false,scenario==='neighbor prefix',!publicHome);
+      assert.ok(sent);
+      assert.equal(JSON.parse(sent).blob,undefined);
+      if (publicHome) {
+        // A prior private selection remains the last worker hint even when
+        // the selected card at reload is a public one.
+        const marker='hauau.privateGallery.connection.v1';
+        values.set(marker,JSON.stringify({...JSON.parse(values.get(marker)),key,generation}));
+      }
+      first.fire('pagehide');
+      if(scenario==='neighbor login')viewer=JSON.stringify({project:'demo',uid:'owner',login:8});
+      const second=openDocument('reload',publicHome);
+      if(scenario==='neighbor startup detour'){
+        const other=JSON.stringify(['demo','owner',7,'other','version']);
+        assert.ok(await second.window.hauauPrivateGalleryFile(other,'photo','p','image/jpeg',new Uint8Array([9])));
+      }
+      if(scenario==='neighbor clear')second.window.hauauClearPrivateGallery(scope);
+      if (!/immediate|pending/.test(scenario)) { await nextTurn(); await nextTurn(); }
+      const read=second.window.hauauPrivateGalleryFile(scope,key,
+        scenario==='neighbor version'?'g2':null,null,null,true,false,true);
+      if (scenario==='neighbor clear pending') second.window.hauauClearPrivateGallery(scope);
+      if (scenario==='neighbor logout pending') {
+        viewer=null;
+        second.fire('hauau-avatar-viewer');
+      }
+      const candidate=await read;
+      if(!publicHome && !['neighbor','neighbor immediate'].includes(scenario))return assert.equal(candidate,'');
+      assert.ok(candidate,'the foreground grant needs the retained generation');
+      const {url,generation:version}=JSON.parse(candidate);
+      assert.equal(version,generation);
+      assert.deepEqual(new Uint8Array(await resolveObjectURL(url).arrayBuffer()),bytes);
+      if (scenario==='neighbor') {
+        // The server can start issuing keys after the original download.
+        // Only a matching complete retained file can seed the encrypted cache.
+        const api=second.window, writes=[];
+        api.hauauVideoGeneration=async()=>generation;
+        api.hauauVideoWrite=async(...args)=>writes.push(args);
+        const save=(id=key,version=generation,type='video/mp4',length=3)=>
+          api.hauauVideoRetain(scope,id,version,type,'test-key',length);
+        await save();
+        api.hauauVideoGeneration=async()=>'';
+        await save('other');
+        await save(key,'other');
+        await save(key,generation,'video/webm');
+        await save(key,generation,'video/mp4',4);
+        assert.equal(writes.length,0);
+        await save();
+        assert.equal(writes.length,1);
+        assert.deepEqual(writes[0].slice(0,5),[scope,key,generation,'video/mp4','test-key']);
+        assert.deepEqual([...writes[0][5]],[...bytes]);
+        const pending=save();
+        api.hauauClearPrivateGallery(scope);
+        await pending;
+        assert.equal(writes.length,1,'an invalidated RAM entry cannot be restored');
+      }
+      return;
+    }
     // Neither a grant nor the first frame may introduce a second layer.
     const created = [];
     const slot = {isConnected:true,clientWidth:320,clientHeight:640,append(el) { el.parentNode=this; }};
@@ -342,8 +406,8 @@ for (const scenario of ['reload','late controller','navigate','changed login','l
     // Exercise both orders: grant before the first frame and frame before grant.
     if (scenario === 'reload') { await nextTurn(); await nextTurn(); }
     video.frame();
-    await nextTurn();
-    await nextTurn();
+    const fast = scenario === 'fast reload';
+    if (!fast) { await nextTurn(); await nextTurn(); }
     assert.deepEqual(created,['video']);
     assert.equal(video.parentNode,slot);
     assert.equal(video.src,JSON.parse(saved).url);
@@ -355,7 +419,7 @@ for (const scenario of ['reload','late controller','navigate','changed login','l
     const types = () => messages.map(item => item.type);
     assert.deepEqual(types(),desktopSafari ? ['gallery-park'] : []);
     if (desktopSafari) {
-      assert.equal(messages[0].ownerPath,ownerPath);
+      assert.equal(messages[0].ownerPath,fast ? undefined : ownerPath);
       assert.ok(![...values.values()].some(value=>value.includes(ownerPath)));
       assert.equal(requests.some(data=>data.checkNavigation),false);
       assert.equal(messages[0].identity,file.identity);
@@ -381,13 +445,13 @@ for (const scenario of ['reload','late controller','navigate','changed login','l
       if (message.url || message.stop) result.resolve(message);
     },false,true,true);
     assert.equal(resumed,scenario !== 'changed login');
-    const expected = scenario === 'reload' || scenario === 'late controller';
+    const expected = fast || scenario === 'reload' || scenario === 'late controller';
     assert.equal(types().filter(type => type === 'gallery-take').length,Number(expected));
     assert.equal(requests.some(data => data.resume?.transfer),expected);
     if (!resumed) return;
     const reply = await result.promise;
     if (!expected) return assert.equal(reply.stop,true);
-    assert.deepEqual(requests.filter(data=>data.path),[{path:ownerPath}]);
+    assert.deepEqual(requests.filter(data=>data.path),fast ? [] : [{path:ownerPath}]);
     assert.deepEqual({...reply.rail},rail);
     assert.equal(await resolveObjectURL(reply.url).text(),'private fixture');
   });

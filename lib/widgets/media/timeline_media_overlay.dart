@@ -1,3 +1,4 @@
+import 'gallery_network_thumbnail.dart';
 import '../../models/media_money.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -283,8 +284,8 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
           alignment: Alignment.center,
           children: [
             if (thumb != null && thumb.isNotEmpty)
-              Image.network(
-                thumb,
+              Image(
+                image: GalleryNetworkThumbnail.forViewer(thumb),
                 fit: BoxFit.contain,
                 errorBuilder: (_, _, _) => const SizedBox.shrink(),
               ),
@@ -301,8 +302,8 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
       }
       if (thumb != null && thumb.isNotEmpty) {
         return Center(
-          child: Image.network(
-            thumb,
+          child: Image(
+            image: GalleryNetworkThumbnail.forViewer(thumb),
             fit: BoxFit.contain,
             errorBuilder: (_, _, _) => _buildErrorWidget(),
           ),
@@ -818,8 +819,8 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
       children: [
         Flexible(
           child: thumb != null && thumb.isNotEmpty
-              ? Image.network(
-                  thumb,
+              ? Image(
+                  image: GalleryNetworkThumbnail.forViewer(thumb),
                   fit: BoxFit.contain,
                   errorBuilder: (_, _, _) => documentPage(),
                 )

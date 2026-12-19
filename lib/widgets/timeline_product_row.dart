@@ -1,3 +1,4 @@
+import 'media/gallery_network_thumbnail.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/media_models.dart';
@@ -74,8 +75,8 @@ class _TimelineMediaThumb extends StatelessWidget {
         height: size,
         child: url == null
             ? fallback
-            : Image.network(
-                url,
+            : Image(
+                image: GalleryNetworkThumbnail.forViewer(url),
                 fit: BoxFit.cover,
                 errorBuilder: (_, _, _) => fallback,
               ),

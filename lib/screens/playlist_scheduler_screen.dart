@@ -15,7 +15,8 @@ import '../widgets/custom_dropdown.dart';
 import '../widgets/playlist_route.dart';
 import '../widgets/playlist_cover_image.dart';
 import 'package:intl/intl.dart';
-// removed provider/language_service dependency from this screen
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
 
 class PlaylistSchedulerScreen extends StatefulWidget {
   final Playlist playlist;
@@ -41,6 +42,8 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
   bool _saving = false; // verhindert doppelte Saves/Races beim Navigieren
 
   late final Map<String, dynamic> _savedFields;
+  // UI defaults are not necessarily stored (notably legacy mode and priority).
+  late final Map<String, dynamic> _storedFields;
   Future<void> _pendingSave = Future.value();
 
   // Dirty State (für Save-Button Anzeige)
@@ -336,7 +339,9 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
 
     // Initialize weekly schedule from playlist
     for (final ws in widget.playlist.weeklySchedules) {
-      _weeklySchedule[ws.weekday] = Set.from(ws.timeSlots);
+      _weeklySchedule[ws.weekday] = Set.from(
+        ws.timeSlots.isEmpty ? TimeSlot.values : ws.timeSlots,
+      );
     }
 
     _specialSchedules = _normalizeSpecials(widget.playlist.specialSchedules);
@@ -429,6 +434,12 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
     }
 
     _savedFields = _schedulerFields(includeDetails: true);
+    _storedFields = {
+      'scheduleMode': widget.playlist.scheduleMode,
+      'priority': widget.playlist.priority,
+      'highlightTag': widget.playlist.highlightTag,
+      'targeting': widget.playlist.targeting,
+    };
     _load();
   }
 
@@ -672,12 +683,28 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
   Future<void> _persist(Playlist playlist, Map<String, dynamic> fields) {
     final write = _pendingSave.then((_) async {
       if (!mounted) return;
-      await _svc.updateScheduler(playlist, _savedFields, fields);
+      await _svc.updateScheduler(
+        playlist,
+        _savedFields,
+        fields,
+        storedFields: _storedFields,
+      );
+      for (final key in _storedFields.keys.toList()) {
+        if (fields.containsKey(key) && fields[key] != _savedFields[key]) {
+          _storedFields[key] = fields[key];
+        }
+      }
       _savedFields.addAll(fields);
     });
     _pendingSave = write.catchError((Object _) {});
     return write;
   }
+
+  String _saveStatus(bool saved) =>
+      context.read<LocalizationService?>()?.t(
+        saved ? 'avatars.details.savedTitle' : 'avatars.details.saveFailed',
+      ) ??
+      (saved ? 'Erfolgreich gespeichert' : 'Speichern fehlgeschlagen');
 
   Future<void> _save({bool includeDetails = true}) async {
     if (_saving) return;
@@ -700,7 +727,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
         });
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(SnackBar(content: Text('Speichern fehlgeschlagen: $e')));
+        ).showSnackBar(SnackBar(content: Text(_saveStatus(false))));
       }
     }
   }
@@ -725,7 +752,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
       setState(() => _autoSaving = false);
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('Scheduler gespeichert')));
+      ).showSnackBar(SnackBar(content: Text(_saveStatus(true))));
     } catch (e) {
       if (!mounted || write != _autoWrite) return;
       _autoWrite = null;
@@ -733,7 +760,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
       setState(() => _autoSaving = false);
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('Auto-Save fehlgeschlagen: $e')));
+      ).showSnackBar(SnackBar(content: Text(_saveStatus(false))));
     }
   }
 

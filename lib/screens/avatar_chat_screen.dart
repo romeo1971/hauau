@@ -27,7 +27,6 @@ import '../widgets/avatar_community.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
-import 'package:crypto/crypto.dart' show sha256;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -204,7 +203,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   );
   String? _answeredAdTurn;
   GravityChatAdTurn? _gravityAd;
-  ({String uid, String avatar, String text, String id})? _retryTurn;
+  final _retryTurns = PendingChatTurns();
   bool _isProcessingResponse =
       false; // Gesamter Response-Zyklus (bis TTS/Streaming fertig)
   double _chatHeight = 200.0; // Resizable Chat-Höhe
@@ -3560,10 +3559,10 @@ class _AvatarChatScreenState extends State<_AccountChat>
     final raw = _messageController.text;
     // Verhindere Kosten: Nur senden, wenn echter Inhalt vorhanden ist
     final text = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
-    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final login = currentOwnerLogin();
     final avatar = _avatarData?.id;
     if (text.isEmpty ||
-        uid == null ||
+        login == null ||
         avatar == null ||
         widget.answers >= 5 ||
         (widget.fromFeed && !_avatarData!.offersPrivateChat) ||
@@ -3584,51 +3583,30 @@ class _AvatarChatScreenState extends State<_AccountChat>
         await _lipsync.stop();
       } catch (_) {}
 
-      if (!mounted ||
-          FirebaseAuth.instance.currentUser?.uid != uid ||
-          _avatarData?.id != avatar) {
-        return;
-      }
+      bool current() =>
+          mounted && currentOwnerLogin() == login && _avatarData?.id == avatar;
+      if (!current()) return;
       final db = FirebaseFirestore.instance;
-      final key =
-          'hauau.pendingChatTurn.${jsonEncode([db.app.options.projectId, uid, avatar, widget.circleId, widget.revision])}';
-      final digest = sha256.convert(utf8.encode(text)).toString();
-      final previous = _retryTurn;
-      var id =
-          previous?.uid == uid &&
-              previous?.avatar == avatar &&
-              previous?.text == text
-          ? previous!.id
-          : db.collection('avatarUserChats').doc().id;
-      SharedPreferences? prefs;
-      try {
-        prefs = await SharedPreferences.getInstance();
-        final saved = prefs.getStringList(key);
-        if (saved != null && saved.length == 2 && saved.first == digest) {
-          id = saved.last;
-        }
-        await prefs.setStringList(key, [digest, id]);
-      } catch (_) {
-        // Storage can be unavailable in private browsing. In-session retries keep the same key.
-      }
-      if (!mounted ||
-          FirebaseAuth.instance.currentUser?.uid != uid ||
-          _avatarData?.id != avatar) {
-        return;
-      }
-      _retryTurn = (uid: uid, avatar: avatar, text: text, id: id);
-      await _addMessage(text, true, id: 'u-$id', skipPersist: true);
-      await _chatWithBackend(text, id, uid, avatar, () async {
-        _retryTurn = null;
-        try {
-          final saved = prefs?.getStringList(key);
-          if (saved != null && saved.length == 2 && saved.last == id) {
-            await prefs?.remove(key);
-          }
-        } catch (_) {
-          // The canonical reply is already committed by the server.
-        }
-      });
+      final pending = await _retryTurns.reserve(
+        project: db.app.options.projectId,
+        uid: login.uid,
+        login: login.login,
+        avatar: avatar,
+        circle: widget.circleId,
+        revision: widget.revision,
+        text: text,
+        current: current,
+        create: () => db.collection('avatarUserChats').doc().id,
+      );
+      if (pending == null || !current()) return;
+      await _addMessage(text, true, id: 'u-${pending.id}', skipPersist: true);
+      await _chatWithBackend(
+        text,
+        pending.id,
+        login,
+        avatar,
+        pending.acknowledge,
+      );
     } finally {
       if (mounted) setState(() => _sendingTurn = false);
     }
@@ -3947,14 +3925,13 @@ class _AvatarChatScreenState extends State<_AccountChat>
   Future<void> _chatWithBackend(
     String userText,
     String turnId,
-    String uid,
+    OwnerLogin login,
     String avatarId,
     Future<void> Function() acknowledge,
   ) async {
+    final uid = login.uid;
     bool current() =>
-        mounted &&
-        FirebaseAuth.instance.currentUser?.uid == uid &&
-        _avatarData?.id == avatarId;
+        mounted && currentOwnerLogin() == login && _avatarData?.id == avatarId;
 
     if (!current()) return;
     final loc = context.read<LocalizationService>();
@@ -3980,6 +3957,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
             )
           : null;
       final res = await submitAvatarChatTurn(
+        onRemoved: acknowledge,
         stillAuthorized: current,
         hasPythonBackend:
             pythonBase != cfBase &&
@@ -4079,7 +4057,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
       }
     } catch (e) {
       if (current()) {
-        if (_retryTurn?.id == turnId && _messageController.text.isEmpty) {
+        if ((e is ChatTurnRemoved || _retryTurns.contains(turnId)) &&
+            _messageController.text.isEmpty) {
           _messageController.text = userText;
         }
         debugPrint('Avatar chat request failed: ${e.runtimeType}');

@@ -573,12 +573,14 @@ class ExploreScreenState extends State<ExploreScreen> {
           )) {
             return;
           }
-          final release = web.prepareUpcomingVideo(entry.id, video);
-          if (release != null) {
-            lease.onRelease = release;
-          } else {
-            _feedVideos?.prepare(entry.id, video);
-          }
+          final url = video;
+          lease.prepareVideo(
+            releaseBrowserVideo: web.prepareUpcomingVideo(entry.id, url),
+            browserOwnsLookahead:
+                visit?.memberHome == true && web.checksHomeWheelFrame,
+            selected: entry.id == _currentAvatarId,
+            prepareFallback: () => _feedVideos?.prepare(entry.id, url),
+          );
         }
       }
     });
@@ -2234,6 +2236,7 @@ class ExploreScreenState extends State<ExploreScreen> {
             includePrefix ? ownerIds.where(candidate) : const [],
             window.candidates,
             selected,
+            preferPrevious: web.checksHomeWheelFrame,
           ).toList();
           _homeNeighbor.select(
             prepareMedia && web.supportsPrivateGallerySurface
@@ -2506,7 +2509,14 @@ class ExploreScreenState extends State<ExploreScreen> {
         if (prepareMedia && !widget.publicEntry) {
           final neighbors =
               (widget.inHomeNavigation && _signedIn) || (kIsWeb && !_signedIn)
-              ? homeFeedNeighbors(avatars, _currentPageIndex)
+              ? homeFeedNeighbors(
+                  avatars,
+                  _currentPageIndex,
+                  preferPrevious:
+                      widget.inHomeNavigation &&
+                      _signedIn &&
+                      web.checksHomeWheelFrame,
+                )
               : upcomingFeedHeroes(avatars, _currentPageIndex);
           final next = neighbors.where((row) => !awaitingGallery(row));
           if (visible && _privateSwipeMedia.containsKey(current.id)) {
@@ -2641,13 +2651,11 @@ class ExploreScreenState extends State<ExploreScreen> {
           index: _currentPageIndex,
           itemCount: avatars.length,
           pageKey: personalHome && kIsWeb ? homePageKey : null,
-          waitingForWheelFile:
-              homeViewer == null && !(guestWheel && web.primesGuestWheelVideo)
+          waitingForWheelFile: homeViewer == null
               ? null
               : (index) {
                   final row = avatars[index];
-                  if (homeViewer != null &&
-                      directoryGallery(row) &&
+                  if (directoryGallery(row) &&
                       web.supportsPrivateGallerySurface) {
                     if (galleryProof(row) == null) return true;
                     return _homePreviewKeys[row.id]
@@ -2744,16 +2752,19 @@ class ExploreScreenState extends State<ExploreScreen> {
                           playable == true,
                     );
                   }
-                  // The guest player must match the medium Flutter will
-                  // actually mount. Until then the card still shows a photo.
-                  final waitForMode =
-                      web.primesGuestWheelVideo &&
-                      (_knownHeroPhotos(row.id) == null || url == null) &&
-                      playable != false &&
-                      _feedClips[row]?.failed != true;
-                  final ready = waitForMode
-                      ? false
-                      : web.guestWheelReady(row.id, row.publicationEpoch, url);
+                  // Mac Safari can prime the next decoder while PageView
+                  // moves. Never hold the gesture for metadata or a frame.
+                  if (web.primesGuestWheelVideo) {
+                    if (_knownHeroPhotos(row.id) == false && url != null) {
+                      web.guestWheelReady(row.id, row.publicationEpoch, url);
+                    }
+                    return null;
+                  }
+                  final ready = web.guestWheelReady(
+                    row.id,
+                    row.publicationEpoch,
+                    url,
+                  );
                   final fallback =
                       _guestFallbackFrame[row] ==
                       (pageAccount, _feedImageUrl(row));

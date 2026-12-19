@@ -247,7 +247,12 @@ extension _ExploreAvatarCard on ExploreScreenState {
 
     if (guestStart && mediaReady && !photos) {
       final url = _heroUrl(avatar);
-      if (url != null && playable == true) {
+      // On Safari the loadeddata event can precede Flutter's listener.
+      // Register the frame observer now. It verifies the actual playing
+      // element in its mounted destination before releasing the start view.
+      final observeGuest =
+          guestWheel && web.primesGuestWheelVideo && playable == null;
+      if (url != null && (playable == true || observeGuest)) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted ||
               !web.hasHomeStart ||

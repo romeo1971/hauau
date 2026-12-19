@@ -64,8 +64,9 @@ export class RAGService {
         return data.choices?.[0]?.message?.content?.trim();
       };
       const depthPrompt = 'Gib nur die Ziffer 1 oder 2 aus. Standard ist 1: Auskunft, Smalltalk oder offene Empfehlung, auch bei vielen möglichen Antworten. Beispiel: „Welche Laufschuhe kaufen?“ → 1. „Welche Zutaten brauche ich?“ → 1. Wähle 2, wenn der Nutzer eine Erklärung, Abwägung, mehrere Teilantworten oder konkrete Schritte braucht. „Wie wechsle ich einen Fahrradreifen?“ → 2. „Vergleiche die beiden Mietangebote nach Preis und Lage.“ → 2. Ordne die Aufgabe ein, unabhängig von der Sprache.';
+      let partialMemory = false;
       const [[userDocs, globalDocs], depth] = await Promise.all([
-        this.pineconeService.searchChatContext(request.query, request.userId, request.avatarId),
+        this.pineconeService.searchChatContext(request.query, request.userId, request.avatarId, () => { partialMemory = true; }),
         complete(depthPrompt, request.query, 4, 0, AbortSignal.timeout(3500)).catch(() => undefined),
       ]);
       const assembleContext = (docs: {metadata?: DocumentMetadata}[], personal: boolean) => {
@@ -93,7 +94,7 @@ export class RAGService {
 
       let response = '';
       
-      const systemPrompt = this.createSystemPrompt();
+      const systemPrompt = this.createSystemPrompt() + (partialMemory ? ' Die persönliche Suche war unvollständig. Wenn für eine persönliche Frage Belege fehlen, erwähne die eingeschränkte Suche kurz. Behaupte nicht, dass keine Informationen gespeichert sind.' : '');
       const userPrompt = JSON.stringify({
         avatarProfile: JSON.parse(request.avatarProfile || '{}'),
         personalMemory: userContext,

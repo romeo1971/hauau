@@ -19,7 +19,6 @@ import {avatarProfileFacts} from './avatarProfileFacts';
 import { authorizeAvatar, authorizedMaintenance, verifiedCaller, verifiedToken } from './avatarHttpAccess';
 import fetch from 'node-fetch';
 // import OpenAI from 'openai'; // Nicht benötigt, nutzen native fetch
-import { PassThrough } from 'stream';
 import { pipeline } from 'node:stream/promises';
 import ffmpegPath from 'ffmpeg-static';
 import ffmpeg from 'fluent-ffmpeg';
@@ -31,7 +30,7 @@ import sharp from 'sharp';
 import { applyAudioThumbnail, createAudioWaveform } from './audioWaveform';
 import { cleanupDeletedMedia, cleanupDeletedAsset, cleanupDeletedObject, cleanupRevisionJob, cleanupCancelledGalleryUpload, resolveAbandonedGalleryUpload, reconcileGalleryUploads } from './mediaDeletion';
 import { attachVideoPoster, mediaDocuments, needsVideoPoster, publishImageThumbnail, repairDocumentThumbs, repairOriginalName,
-  repairVideoDocuments, restoreSelectedProfileCover, updateUnchanged } from './mediaMaintenance';
+  avatarImageObject, repairVideoDocuments, restoreSelectedProfileCover, updateUnchanged } from './mediaMaintenance';
 import * as functionsStorage from 'firebase-functions/v2/storage';
 import { onRequest } from 'firebase-functions/v2/https';
 
@@ -78,6 +77,7 @@ export {campaignMediaDownload} from './campaignDownloads';
 export {sendPurchaseConfirmation,retryPurchaseConfirmations} from './purchaseConfirmation';
 export { onCreditMediaStageExpired } from './mediaCreditStaging';
 export { getMediaTimelineOffers } from './mediaTimeline';
+export {imageThumbnail} from './imageThumbnail';
 export { getMediaOfferPreview } from './mediaOfferPreview';
 export {queueVideoPreview, queueReplacedVideoObject, generateVideoPreview, backfillVideoPreviews} from './videoPreviewJobs';
 
@@ -181,34 +181,9 @@ export const generateLiveVideo = functions
         // Status 200 für Streaming-Start
         res.status(200);
 
-        // Debug: in GCS mitloggen und gleichzeitig an Client streamen
-        const bucket2 = admin.storage().bucket();
-        const debugPath = `debug/lipsync_${Date.now()}.mp4`;
-        let signedUrl: string | null = null;
-        const pass = new PassThrough();
-        const gcsWrite = bucket2.file(debugPath).createWriteStream({ contentType: 'video/mp4' });
-        pass.pipe(gcsWrite);
-        gcsWrite.on('finish', async () => {
-          try {
-            const [url] = await bucket2.file(debugPath).getSignedUrl({ action: 'read', expires: Date.now() + 7*24*3600*1000 });
-            signedUrl = url;
-            console.log('Lipsync recording stored');
-          } catch (e) {
-            console.warn('Signed URL creation failed');
-          }
-        });
-
-        // Video-Stream an Client weiterleiten und in pass schreiben
-        videoResponse.videoStream.on('data', (chunk: any) => {
-          res.write(chunk);
-          pass.write(chunk);
-        });
-
+        // Stream directly. No persistent copy of maintenance requests.
+        videoResponse.videoStream.pipe(res, {end:false});
         videoResponse.videoStream.on('end', () => {
-          pass.end();
-          if (signedUrl) {
-            try { res.setHeader('X-Video-URL', signedUrl); } catch {}
-          }
           console.log('Video-Stream beendet');
           res.end();
         });
@@ -663,23 +638,10 @@ export const onMediaCreateSetImageThumb = functions
       if (data.thumbUrl) return;
       const url = data.url as string | undefined;
       if (!url) return;
-      // Lade Bytes: unterstütze sowohl https Download-URLs als auch gs:// Pfade
-      let buf: Buffer | null = null;
-      try {
-        if (url.startsWith('gs://')) {
-          const u = url.replace('gs://', '');
-          const i = u.indexOf('/');
-          const pathOnly = i >= 0 ? u.substring(i + 1) : '';
-          const [bytes] = await admin.storage().bucket().file(pathOnly).download();
-          buf = Buffer.from(bytes);
-        } else {
-          const res = await (fetch as any)(url);
-          if ((res as any).ok) buf = Buffer.from(await (res as any).arrayBuffer());
-        }
-      } catch (e) {
-        console.warn('image fetch failed');
-      }
-      if (!buf) return;
+      const bucket = admin.storage().bucket();
+      const path = avatarImageObject(url, bucket.name, ctx.params.avatarId, data.storagePath);
+      if (!path) return;
+      const [buf] = await bucket.file(path).download();
       const meta = await sharp(buf).metadata();
       const ar = (meta.width || 1) / (meta.height || 1);
       const portrait = ar < 1.0;

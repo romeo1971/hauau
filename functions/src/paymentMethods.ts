@@ -86,6 +86,9 @@ export const deletePaymentMethod = functions.https.onCall(async (data: any, cont
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
   }
+  if (data?.expectedUserId !== context.auth.uid) {
+    throw new functions.https.HttpsError('failed-precondition', 'Account changed');
+  }
   const { paymentMethodId } = data || {};
   if (!paymentMethodId) {
     throw new functions.https.HttpsError('invalid-argument', 'paymentMethodId fehlt');
@@ -107,6 +110,9 @@ export const deletePaymentMethod = functions.https.onCall(async (data: any, cont
 export const setDefaultPaymentMethod = functions.https.onCall(async (data: any, context: functions.https.CallableContext) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
+  }
+  if (data?.expectedUserId !== context.auth.uid) {
+    throw new functions.https.HttpsError('failed-precondition', 'Account changed');
   }
   const { paymentMethodId } = data || {};
   if (!paymentMethodId) {

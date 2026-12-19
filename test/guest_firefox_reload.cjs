@@ -8,7 +8,7 @@ const {join} = require('node:path');
 const {setTimeout: delay} = require('node:timers/promises');
 
 test('Firefox keeps the visible guest card and its clock across reload and swipe back', {
-  timeout: process.env.HAUAU_LOOP === '1' ? 55000 : 35000,
+  timeout: process.env.HAUAU_ALL_GUESTS === '1' ? 900000 : process.env.HAUAU_LOOP === '1' ? 55000 : 35000,
   skip:process.env.HAUAU_LOCAL_FIREFOX !== '1'
 }, async t => {
   const url = 'http://127.0.0.1:8080/#/explore';
@@ -36,10 +36,12 @@ test('Firefox keeps the visible guest card and its clock across reload and swipe
   socket = new WebSocket(await listener.promise+'/session');
   clearTimeout(timeout);
   await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
+  let observe;
   let id = 0;
   const calls = new Map();
   socket.onmessage = ({data})=>{
     const msg = JSON.parse(data);
+    observe?.(msg);
     const call = calls.get(msg.id);
     if (!call) return;
     calls.delete(msg.id);
@@ -56,6 +58,8 @@ test('Firefox keeps the visible guest card and its clock across reload and swipe
   const {capabilities} = await send('session.new',{capabilities:{}});
   t.diagnostic(config.build+' Firefox '+capabilities.browserVersion);
   const [{context}] = (await send('browsingContext.getTree')).contexts;
+  if(process.env.HAUAU_ALL_GUESTS==='1')
+    return require('./support/guest_directory.cjs')(t,url,send,fn=>observe=fn,context);
   async function running(previous,otherCard) {
     for(let i=0;i<200;i++){
       await delay(35);

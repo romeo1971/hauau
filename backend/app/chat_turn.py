@@ -3,6 +3,8 @@ import hashlib
 import re
 import time
 import uuid
+from threading import Event, Thread
+from contextlib import contextmanager
 
 from fastapi import HTTPException
 import json
@@ -10,8 +12,17 @@ from firebase_admin import firestore
 from .avatar_publication import can_read_avatar
 
 
+LEASE_MS = 45_000
+# Match ECMAScript trim and String.length in avatarChat.ts.
+TRIM = "\t\n\v\f\r \xa0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff" + "".join(map(chr, range(0x2000, 0x200b)))
+
+
 class ChatTurn:
     def __init__(self, db, user_id, avatar_id, turn_id, message, circle_id, revision):
+        if not isinstance(message, str) or not message.strip(TRIM) or re.search(r"[\ud800-\udfff]", message):
+            raise HTTPException(400, "Invalid message")
+        if len(message) > 16000 or len(message.encode("utf-16-le")) > 32000:
+            raise HTTPException(403, "Message too long")
         if (not isinstance(circle_id, str) or not circle_id or circle_id in ('.', '..') or '/' in circle_id
                 or len(circle_id.encode('utf-8')) > 1500 or not revision):
             raise HTTPException(403, 'Circle required')
@@ -78,20 +89,56 @@ class ChatTurn:
                     return answer["content"]
                 if current.get("state") == "processing" and current["leaseUntil"] > now:
                     raise HTTPException(202, "Processing")
-            if member.get('answers', 0) >= 5 or member.get('leaseUntil', 0) > now:
-                raise HTTPException(409, 'Circle complete or answer pending')
-            tx.update(self.member, {'lease': self.claim, 'leaseUntil': now + 15 * 60_000})
+            if member.get('answers', 0) >= 5:
+                raise HTTPException(403, 'Circle complete')
+            if member.get('leaseUntil', 0) > now:
+                raise HTTPException(409, 'Another answer is pending')
+            tx.update(self.member, {'lease': self.claim, 'leaseUntil': now + LEASE_MS})
             if not current:
                 tx.set(self.question, self._message_data(self.question, "user", self.message))
                 chat = {"userId": self.uid, "avatarId": self.aid, "circleId": self.circle.id, "updatedAt": now}
-                if re.search(r"\b(?:mein\s+name\s+ist|ich\s+hei(?:ss|ß)e?)\s+\w", self.message, re.I):
+                if re.search(r"\b(?:mein\s+name\s+ist|ich\s+hei(?:ss|ß)e?)\s+([A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß-]*[A-Za-zÄÖÜäöüß](?:\s+[A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß-]*[A-Za-zÄÖÜäöüß]){0,2})(?![\w-])", self.message, re.I):
                     chat["nameSource"] = self.question.id
                 tx.set(self.chat, chat, merge=True)
             tx.set(self.receipt, {"circleId": self.circle.id, "revision": self.revision,
                                   "digest": self.digest, "claim": self.claim, "state": "processing",
-                                  "leaseUntil": now + 15 * 60_000})
+                                  "leaseUntil": now + LEASE_MS})
             return None
         return begin(self.db.transaction())
+
+    def renew(self):
+        @firestore.transactional
+        def renew(tx):
+            row = self.receipt.get(transaction=tx).to_dict() or {}
+            member = self.member.get(transaction=tx).to_dict() or {}
+            now = int(time.time() * 1000)
+            if (row.get("claim") != self.claim or row.get("state") != "processing" or
+                    member.get("lease") != self.claim or row.get("leaseUntil", 0) <= now or
+                    member.get("leaseUntil", 0) <= now):
+                return False
+            for ref in (self.receipt, self.member):
+                tx.update(ref, {"leaseUntil": now + LEASE_MS})
+            return True
+        return renew(self.db.transaction())
+
+    @contextmanager
+    def keep_alive(self):
+        stop = Event()
+        deadline = time.monotonic() + 15 * 60
+
+        def heartbeat():
+            while not stop.wait(15) and time.monotonic() < deadline:
+                try:
+                    if not self.renew():
+                        return
+                except Exception:
+                    # The next attempt and finish both recheck claim ownership.
+                    continue
+        Thread(target=heartbeat, daemon=True).start()
+        try:
+            yield
+        finally:
+            stop.set()
 
     def finish(self, answer):
         @firestore.transactional

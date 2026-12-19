@@ -269,6 +269,20 @@ test('private gallery handoff sends the original video to the worker port withou
   } finally { port1.close(); port2.close(); }
 });
 
+test('one-use private neighbor handoff is separate from Home and bounded',async()=>{
+  const h=galleryHandoff();
+  const item={blob:h.blob,scope:JSON.parse(h.identity)[0],key:'clip',generation:'1'};
+  const home=h.park(), adjacent=h.park({neighbors:[item]});
+  assert.equal(await h.take({neighbors:true},h.owner),null);
+  assert.equal(await h.take({neighbors:true,ticket:'wrong'}),null);
+  assert.equal((await h.take({neighbors:true})).neighbors[0].blob,h.blob);
+  assert.equal((await h.take()).blob,h.blob);
+  assert.equal(await h.take({neighbors:true}),null);
+  await Promise.all([home,adjacent]);
+  await h.park({neighbors:Array(5).fill(item)});
+  assert.equal(h.timers.size,0);
+});
+
 test('private gallery handoff is one-use and bound to the exact ticket, file and new window',async()=>{
   const h=galleryHandoff();
   const parked=h.park({rail:{...h.rail,extra:h.blob}});
@@ -411,20 +425,20 @@ test('a resumed player owns its range requests and a fresh player still fills th
   assert.equal(await saved[2].blob.text(),'123456');
 });
 
-function publicRanges(fetch, resume = true, timers = {setTimeout,clearTimeout}) {
+function publicRanges(fetch, resume = true, timers = {setTimeout,clearTimeout}, firefox=false, safari=false) {
   const handlers = {}, saved = [], pending = [];
   const url = 'https://firebasestorage.googleapis.com/v0/b/demo/o/hero';
   const client = {id:'tab',postMessage:message=>saved.push(message)};
-  const self = {registration:{scope:'https://demo.test/'}, clients:{get:async()=>client},
+  const self = {navigator:{userAgent:firefox?'Firefox/162':safari?'Macintosh AppleWebKit Safari/605':''},registration:{scope:'https://demo.test/'}, clients:{get:async()=>client},
     addEventListener:(name, fn)=>{handlers[name] = fn;}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../web/hero-media-worker.js'),'utf8'), {
     self, URL, Headers, Request, Response, Blob, AbortController, ...timers, ReadableStream, TransformStream, fetch
   });
-  const watch = (owner, cached, warmGuestResume=resume, neighbors, source=url, context='visit') => handlers.message({source:client, data:{type:'hero-watch', owner, cached, neighbors, context,
-    bucket:'demo', url:owner ? source : null, resuming:resume, warmGuestResume, localRanges:true}});
+  const watch = (owner, cached, warmGuestResume=resume, neighbors, source=url, context='visit', id=client.id, prefix) => handlers.message({source:{id}, waitUntil:p=>pending.push(p), data:{type:'hero-watch', owner, cached, neighbors, context, prefix,
+    bucket:'demo', url:owner ? source : null, resuming:resume, warmGuestResume, localRanges:!firefox}});
   watch('guest//home/1/active');
-  function read(range, signal, source=url, clientId=client.id) {
-    const request = new Request(source, {headers:{range,'x-playback-session-id':'browser-only'},signal});
+  function read(range, signal, source=url, clientId=client.id,extra={}) {
+    const request = new Request(source, {headers:{...(range!=null && {range}),'x-playback-session-id':'browser-only',...extra},signal});
     Object.defineProperty(request,'destination',{value:'video'});
     let result;
     handlers.fetch({request,clientId,respondWith:r=>{result=r;},waitUntil:p=>pending.push(p)});
@@ -438,11 +452,15 @@ function publicRanges(fetch, resume = true, timers = {setTimeout,clearTimeout}) 
   }
   const cancel = (owner,context='visit') =>
     handlers.message({source:client,data:{type:'hero-cancel-wheel',owner,context,url}});
-  return {watch,read,saved,pending,paint,cancel};
+  const warm = (url,context='visit',prefix,port,id=client.id)=>handlers.message({source:{id},ports:port && [port],
+    data:{type:'hero-prefix',url,context,prefix},waitUntil:p=>pending.push(p)});
+  const neighbor = (url,blob,until,context='visit') => handlers.message({source:client,
+    data:{type:'hero-guest-neighbor',url,blob,until,context}});
+  return {watch,read,saved,pending,paint,cancel,warm,neighbor};
 }
 
 test('a lost paint message cannot keep the public feed blocked for nine seconds',async () => {
-  for(const [query,ms] of [['guestVideo=1',1200],['feedReload=1',500],['publicReload=1',9000],['',1000]]) {
+  for(const [query,ms] of [['guestVideo=1&nativeVideo=1',4500],['guestVideo=1',1200],['feedReload=1',500],['publicReload=1',9000],['',1000]]) {
     let fire, delay;
     const h=publicRanges(null,true,{setTimeout(fn,t){fire=fn;delay=t;},clearTimeout(){}});
     const response=h.paint(query);
@@ -485,6 +503,201 @@ test('only a confirmed public neighbor in the same tab gets a bounded start, nev
   h.watch('private',null,true,[next]);
   assert.equal(read('bytes=0-'),undefined);
   assert.equal(h.saved.length,0);
+});
+
+test('Safari warms only a bounded neighbor prefix and saves the full original after selection',async()=>{
+  const next = 'https://firebasestorage.googleapis.com/v0/b/demo/o/hero2';
+  const ranges=[];
+  const h=publicRanges(async req=>{
+    ranges.push(req.headers.get('range'));
+    return ranges.length===1 ? videoRange(0,4) : videoRange(5,7);
+  });
+  h.watch('guest//home/1/active',null,true,[next]);
+  h.warm(next,'old');
+  h.warm(next+'-other');
+  assert.equal(ranges.length,0);
+  h.warm(next);
+  h.warm(next);
+  await Promise.all(h.pending);
+  assert.deepEqual(ranges,['bytes=0-1048575']);
+  assert.equal(h.saved.length,0);
+  h.watch('guest//home/1/next',null,true,[],next);
+  assert.equal(await (await h.read('bytes=0-1',undefined,next)).text(),'12');
+  assert.equal(await (await h.read('bytes=5-7',undefined,next)).text(),'678');
+  await Promise.all(h.pending);
+  assert.equal(await h.saved[0].blob.text(),'12345678');
+});
+
+test('Home and guest promotion join an in-flight prefix for both probe and playback',async()=>{
+  const next = 'https://firebasestorage.googleapis.com/v0/b/demo/o/hero2';
+  for (const scope of ['guest//home/1/','guest//1/']) {
+    const calls=[];
+    let finish;
+    const h=publicRanges(async req=>{
+      calls.push(req.headers.get('range'));
+      if (calls.length===1) {
+        await new Promise(resolve=>{finish=resolve;});
+        return videoRange(0,4);
+      }
+      return videoRange(5,7);
+    });
+    h.watch(scope+'a',null,true,[next]);
+    h.warm(next);
+    h.watch(scope+'b',null,true,[],next);
+    const probe=h.read('bytes=0-1',undefined,next);
+    const first=h.read('bytes=0-',undefined,next);
+    finish();
+    assert.deepEqual(calls,['bytes=0-1048575'],scope);
+    const result=await probe;
+    assert.equal(result.headers.get('content-range'),'bytes 0-1/8');
+    assert.equal(await result.text(),'12');
+    assert.equal(await (await first).text(),'12345');
+    assert.equal(await (await h.read('bytes=5-7',undefined,next)).text(),'678');
+    await Promise.all(h.pending);
+    assert.deepEqual(calls,['bytes=0-1048575','bytes=5-7']);
+    assert.equal(await h.saved[0].blob.text(),'12345678');
+  }
+});
+
+test('a short pending prefix saves the whole clip and respects cancelled or changed clients',async()=>{
+  const next='https://firebasestorage.googleapis.com/v0/b/demo/o/hero2';
+  for (const mode of ['same','abort','context','no-store','conditional']) {
+    const calls=[];
+    let finish;
+    const h=publicRanges(async req=>{
+      calls.push(req.headers.get('range'));
+      if (calls.length>1) return new Response('XY',{status:206,headers:videoRange(0,1).headers});
+      await new Promise(resolve=>{finish=resolve;});
+      return videoRange(0,7,mode==='no-store'?{'cache-control':'no-store'}:{});
+    });
+    h.watch('guest//home/1/a',null,true,[next]);
+    h.warm(next);
+    h.watch('guest//home/1/b',null,true,[],next);
+    const request=new AbortController();
+    const probe=h.read('bytes=0-1',request.signal,next,'tab',mode==='conditional'?{'if-match':'"v1"'}:{});
+    if (mode==='abort') request.abort();
+    if (mode==='context') h.watch('guest//home/1/b',null,true,[],next,'other');
+    finish();
+    const result=await probe;
+    if (mode==='abort'||mode==='context') assert.equal(result.type,'error',mode);
+    else assert.equal(await result.text(),mode==='same'?'12':'XY',mode);
+    await Promise.all(h.pending);
+    const bypass=mode==='conditional'||mode==='no-store';
+    assert.deepEqual(calls,bypass?['bytes=0-1048575','bytes=0-1']:['bytes=0-1048575'],mode);
+    if (mode==='context'||mode==='no-store') assert.equal(h.saved.length,0,mode);
+    else {
+      assert.equal(h.saved.length,1,mode);
+      assert.equal(await h.saved[0].blob.text(),'12345678');
+    }
+  }
+});
+
+test('Home restores a verified neighbor prefix and only reads the tail after promotion',async()=>{
+  const next = 'https://firebasestorage.googleapis.com/v0/b/demo/o/hero2';
+  for (const etag of [null,'v1']) {
+    const calls=[], replies=[];
+    let closed=0;
+    const h=publicRanges(async req=>{
+      calls.push(req.headers.get('range'));
+      return calls.length===1 ? videoRange(0,4,etag?{etag}:{}) : videoRange(5,7,etag?{etag}:{});
+    });
+    h.watch('guest//home/1/d',null,true,[next]);
+    h.warm(next,'visit',null,{postMessage:value=>replies.push(value),close:()=>closed++});
+    await Promise.all(h.pending);
+    assert.equal(closed,1);
+    assert.equal(replies.length,1);
+    const prefix=replies[0];
+    assert.deepEqual({...prefix},{bytes:prefix.bytes,offset:0,end:4,total:8,etag});
+    assert.equal(await prefix.bytes.text(),'12345');
+    assert.equal(h.saved.length,0);
+    h.watch(null);
+    h.watch('guest//home/1/e',null,true,[next],undefined,'new');
+    h.warm(next,'new',prefix);
+    assert.equal(await (await h.read('bytes=0-',undefined,next)).text(),'12345');
+    assert.deepEqual(calls,['bytes=0-1048575']);
+    h.watch('guest//home/1/f',null,true,[],next,'new');
+    assert.equal(await (await h.read('bytes=2-4',undefined,next)).text(),'345');
+    assert.equal(h.saved.length,0);
+    assert.equal(await (await h.read('bytes=5-7',undefined,next)).text(),'678');
+    await Promise.all(h.pending);
+    assert.equal(await h.saved[0].blob.text(),'12345678');
+    assert.deepEqual(calls,['bytes=0-1048575','bytes=5-7']);
+  }
+});
+
+test('only a restarted Home worker takes the active prefix, keeping it partial until the matching tail',async()=>{
+  const prefix={bytes:new Blob(['12345'],{type:'video/mp4'}),offset:0,end:4,total:8,etag:'v1'};
+  for (const mode of ['restart','changed','guest','existing']) {
+    const calls=[];
+    const h=publicRanges(async req=>{
+      calls.push(req.headers.get('range'));
+      return calls.at(-1)==='bytes=5-7' ? videoRange(5,7,{etag:mode==='changed'?'v2':'v1'}) :
+        videoRange(0,1,{etag:'v2'});
+    });
+    if (mode!=='existing') h.watch(null);
+    h.watch(mode==='guest'?'guest//1/f':'guest//home/1/f',null,true,[],undefined,'visit','tab',prefix);
+    assert.equal(await (await h.read('bytes=0-1')).text(),'12');
+    if (mode==='existing' || mode==='guest') {
+      assert.deepEqual(calls,['bytes=0-1'],mode);
+      continue;
+    }
+    assert.equal(h.saved.length,0);
+    assert.equal(await (await h.read('bytes=5-7')).text(),'678');
+    await Promise.all(h.pending);
+    assert.deepEqual(calls,['bytes=5-7']);
+    if (mode==='changed') assert.equal(h.saved.length,0);
+    else assert.equal(await h.saved[0].blob.text(),'12345678');
+  }
+});
+
+test('Home rejects invalid or incompatible prefix handoffs without starting a download',async()=>{
+  const next='https://firebasestorage.googleapis.com/v0/b/demo/o/hero2';
+  const prefix={bytes:new Blob(['12345'],{type:'video/mp4'}),offset:0,end:4,total:8,etag:'v1'};
+  for (const change of [{offset:1},{end:5},{total:4},{total:8.5},{total:52428801},{etag:42},
+    {bytes:'12345'},{bytes:new Blob(['12345'],{type:'image/png'})},
+    {bytes:new Blob([],{type:'video/mp4'}),end:-1},
+    {bytes:new Blob([new Uint8Array(1048577)],{type:'video/mp4'}),end:1048576,total:2000000},
+    'other tab','wrong context','guest','probe']) {
+    const calls=[];
+    const h=publicRanges(async req=>{
+      calls.push(req.headers.get('range'));
+      return videoRange(0,1,{etag:'v2'});
+    });
+    h.watch(change==='guest'?'guest//1/d':'guest//home/1/d',null,true,[next]);
+    if (change==='probe') {
+      await h.read('bytes=0-1',undefined,next);
+      await Promise.all(h.pending);
+    }
+    h.warm(next,change==='wrong context'?'old':'visit',typeof change==='string'?prefix:{...prefix,...change},
+      undefined,change==='other tab'?'other':'tab');
+    await Promise.all(h.pending);
+    assert.equal(h.read('bytes=2-4',undefined,next),undefined);
+    assert.deepEqual(calls,change==='probe'?['bytes=0-1']:[]);
+  }
+});
+
+test('only the requesting Home port gets a cacheable prefix for its still registered neighbor',async()=>{
+  const next='https://firebasestorage.googleapis.com/v0/b/demo/o/hero2';
+  for (const mode of ['no-store','guest','changed','removed','offline','oversized','invalid response','same']) {
+    const replies=[];
+    let closed=0;
+    const h=publicRanges(async ()=>{
+      if (mode==='offline') throw new Error('offline');
+      if (mode==='invalid response') return new Response('12345');
+      return videoRange(0,4,mode==='no-store'?{'cache-control':'private, no-store'}:
+        mode==='oversized'?{'content-range':'bytes 0-4/52428801'}:{});
+    });
+    h.watch(mode==='guest'?'guest//1/d':'guest//home/1/d',null,true,[next]);
+    h.warm(next,'visit',undefined,{postMessage:value=>replies.push(value),close:()=>closed++});
+    if (mode==='changed' || mode==='removed' || mode==='same') {
+      h.watch('guest//home/1/e',null,true,mode==='removed'?[]:[next],undefined,mode==='changed'?'other':'visit');
+    }
+    await Promise.all(h.pending);
+    assert.equal(closed,1,mode);
+    if (mode==='same') assert.equal(await replies[0].bytes.text(),'12345');
+    else assert.deepEqual(replies,[null],mode);
+    assert.equal(h.saved.length,0,mode);
+  }
 });
 
 test('parallel neighbor requests join one prefix after a two byte probe, including promotion', async () => {
@@ -602,6 +815,52 @@ test('a direct avatar drops cached bytes after a context change with the same wo
   h.watch('guest/id/1/id',new Blob(['abcdefgh'],{type:'video/mp4'}));
   h.watch('guest/id/1/id',null,true,[],undefined,'another visit');
   assert.equal(await (await h.read('bytes=0-1')).text(),'12');
+});
+
+test('a confirmed local video serves full GET, open, oversized and suffix ranges without network', async () => {
+  const requests = [];
+  const h = publicRanges(async req=>{ requests.push(req.headers.get('range')); return new Response('network'); });
+  h.watch('guest//home/1/active',new Blob(['abcdefgh'],{type:'video/mp4'}));
+  for (const [range,status,body,extent] of [
+    [null,200,'abcdefgh',null],
+    ['bytes=0-4095',206,'abcdefgh','bytes 0-7/8'],
+    ['bytes=3-999999999999999999999',206,'defgh','bytes 3-7/8'],
+    ['bytes=3-',206,'defgh','bytes 3-7/8'],
+    ['Bytes=-3',206,'fgh','bytes 5-7/8'],
+    ['bytes=-9',206,'abcdefgh','bytes 0-7/8'],
+    ['bytes=-0',416,'','bytes */8'],
+    ['bytes=8-',416,'','bytes */8'],
+  ]) {
+    const response = await h.read(range);
+    assert.equal(response.status,status,range);
+    assert.equal(response.headers.get('content-range'),extent,range);
+    assert.equal(response.headers.get('accept-ranges'),'bytes',range);
+    assert.equal(response.headers.get('content-length'),String(body.length),range);
+    assert.equal(await response.text(),body,range);
+  }
+  assert.deepEqual(requests,[]);
+  for (const [range,extra] of [
+    ['bytes=3-1'],['bytes=0-1,4-6'],['bytes=-'],['bytes=0-1',{'if-range':'"old"'}],
+    [null,{'if-none-match':'"old"'}],
+  ]) assert.equal(await (await h.read(range,undefined,undefined,undefined,extra)).text(),'network');
+  assert.equal(requests.length,5);
+});
+
+test('the last authorized local video belongs to its own client through concurrent tab activity', async () => {
+  const h=publicRanges(async()=>new Response('network'));
+  const owner='guest//home/1/active';
+  const clip=s=>new Blob([s],{type:'video/mp4'});
+  const other=file=>h.watch(owner,file,true,[],undefined,'another visit','other tab');
+  h.watch(owner,clip('abcdefgh'));
+  other(clip('12345678'));
+  assert.equal(await (await h.read('bytes=0-1',undefined,undefined,'other tab')).text(),'12');
+  assert.equal(await (await h.read('bytes=0-1')).text(),'ab');
+  h.watch(null);
+  assert.equal(h.read('bytes=0-1'),undefined);
+  assert.equal(await (await h.read('bytes=0-1',undefined,undefined,'other tab')).text(),'12');
+  other(null);
+  h.watch(owner,null,true,[],undefined,'new login','other tab');
+  assert.equal(await (await h.read('bytes=0-1',undefined,undefined,'other tab')).text(),'network');
 });
 
 test('a confirmed local hero answers WebKit probes and seeks without downloading or saving the file again', async () => {
@@ -932,5 +1191,60 @@ test('a known short range or non-cacheable probe keeps the original range', asyn
     await Promise.all(h.pending);
     assert.deepEqual(requests,['bytes=0-1',requested]);
     assert.equal(h.saved.length,0);
+  }
+});
+
+test('Firefox retains a complete guest neighbor only on promotion in the same visit',async()=>{
+  for(const mode of ['same','changed','private','partial','no-store']){
+    const next='https://firebasestorage.googleapis.com/v0/b/demo/o/next';
+    let requests=0;
+    const h=publicRanges(async request=>{
+      requests++;
+      assert.equal(request.cache,'default');
+      assert.equal(request.credentials,'omit');
+      return new Response('12345678',{headers:{'content-type':'video/mp4',
+        'content-length':mode==='partial'?'12':'8','cache-control':mode==='no-store'?'no-store':'public'}});
+    },false,undefined,true);
+    h.watch('guest//1/A',null,false,[next]);
+    assert.equal(h.read('bytes=0-',undefined,next,'other'),undefined);
+    assert.equal(h.read('bytes=0-',undefined,next,'tab',{'if-range':'old'}),undefined);
+    const response=await h.read('bytes=0-',undefined,next);
+    assert.equal(response.status,206);
+    assert.equal(await response.text(),'12345678');
+    await Promise.all(h.pending);
+    assert.equal(h.saved.length,0);
+    h.watch(mode==='private'?'private':'guest//1/B',null,false,[],next,mode==='changed'?'other':'visit');
+    await Promise.all(h.pending);
+    assert.equal(h.saved.length,mode==='same'?1:0,mode);
+    assert.equal(requests,1);
+  }
+});
+
+test('Mac Safari retains a complete guest clip through a wheel reversal only in its confirmed window',async()=>{
+  for(const change of ['same','context','version','removed','other tab','conditional']){
+    const h=publicRanges(()=>{throw Error('unexpected network')},true,undefined,false,true);
+    const a='https://firebasestorage.googleapis.com/v0/b/demo/o/hero', b=a+'2';
+    const file=new Blob(['123456'],{type:'video/quicktime'});
+    h.watch('guest//1/A',file,true,[b],a);
+    h.watch(change==='version'?'guest//2/B':'guest//1/B',null,true,change==='removed'?[]:[a],b,change==='context'?'new':'visit');
+    const result=await h.read('bytes=2-4',undefined,a,change==='other tab'?'other':'tab',change==='conditional'?{'If-Range':'other'}:{});
+    if(change!=='same'){assert.equal(result,undefined,change);continue;}
+    assert.equal(await result.text(),'345');
+    assert.equal(await (await h.read(null,undefined,a)).text(),'123456');
+    h.watch('guest//1/A',null,true,[b],a);
+    assert.equal(await (await h.read('bytes=-2',undefined,a)).text(),'56');
+  }
+});
+
+test('Safari guest neighbor accepts only live complete clips from its own public visit',async()=>{
+  for(const mode of ['live','expired','context','mobile','wrong MIME','wrong URL']){
+    const h=publicRanges(()=>{throw Error('network')},true,undefined,false,mode!=='mobile');
+    const url='https://firebasestorage.googleapis.com/v0/b/demo/o/side';
+    h.watch('guest//1/A',null,true,[url]);
+    const file=new Blob(['abcdef'],{type:mode==='wrong MIME'?'text/plain':'video/mp4'});
+    h.neighbor(mode==='wrong URL'?url+'2':url,file,Date.now()+(mode==='expired'?-1:60000),mode==='context'?'other':'visit');
+    const response=await h.read('bytes=2-3',undefined,url);
+    if(mode==='live')assert.equal(await response.text(),'cd');
+    else assert.equal(response,undefined,mode);
   }
 });
