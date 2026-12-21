@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Video berhasil dihapus",
+  "avatars.details.videosDeleted": "Video berhasil dihapus",
+  "avatars.details.imageDeleted": "Gambar berhasil dihapus",
+  "avatars.details.imagesDeleted": "Gambar berhasil dihapus",
+  "avatars.details.keepPhoto": "Avatar memerlukan setidaknya satu foto profil.",
   "payment.cards": "Kartu tersimpan",
   "payment.hint": "Opsional agar pembayaran lebih cepat tanpa memasukkan ulang kartu",
   "payment.add": "Tambah kartu",

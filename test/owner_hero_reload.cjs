@@ -7,7 +7,7 @@ const source = fs.readFileSync(require.resolve('../web/owner-avatar-worker.js'),
 const options = {projectId:'demo-owner', appId:'owner-test'};
 const owner = {uid:'owner', metadata:{lastSignInTime:new Date(1000).toUTCString()}};
 
-function fixture(initial = owner) {
+function fixture(initial = owner, ownerPoster) {
   const listeners = new Map(), errors = new Map(), opens = [];
   let authListener;
   const auth = {
@@ -27,7 +27,7 @@ function fixture(initial = owner) {
       return () => listeners.delete(path);
     }
   })})};
-  const self = {location:{href:'https://example.test/owner-avatar-worker.js?sdk=1.2.3'}};
+  const self = {location:{href:'https://example.test/owner-avatar-worker.js?sdk=1.2.3'},hauauOwnerVideoPoster:ownerPoster};
   const firebase = {
     initializeApp:() => ({options, auth:() => auth, firestore:() => db}),
     firestore:{}
@@ -199,6 +199,23 @@ test('warm owner reload keeps the single authorized row and confirmed media mode
   worker.mode(false);
   assert.equal(second.messages.at(-1).photos,false);
   second.onmessage({data:'stop'});
+});
+
+test('a late owner poster cannot cross a video or access change',async () => {
+  const posterFor = 'https://media.example/hero.mp4', poster = 'https://media.example/hero.jpg';
+  for (const change of ['none','video','access']) {
+    const reading = Promise.withResolvers();
+    const worker = fixture(owner,()=>reading.promise), port = worker.connect();
+    await turn();
+    worker.row({...photo,training:{__proto__:null,heroVideoUrl:posterFor}});
+    port.onmessage({data:{posterFor}});
+    if (change === 'video') worker.row({...photo,training:{__proto__:null,heroVideoUrl:posterFor+'2'}});
+    if (change === 'access') worker.revoke();
+    reading.resolve(poster);
+    await turn();
+    assert.equal(port.messages.at(-1).poster,change === 'none' ? poster : undefined);
+    port.onmessage({data:'stop'});
+  }
 });
 
 test('owner handoff invalidates revoked, unpublished-to-public, deleted and unconfirmed rows',async () => {
@@ -1148,6 +1165,16 @@ test('Mac Safari collects a single Home gesture across the parser gap before the
   assert.deepEqual(JSON.parse(root.dataset.homeSwipe),{login:account,favoriteId:null,avatar:'private',steps:[1]});
   delete root.dataset.homeSwipeStart;
   assert.equal(packet(160,-120),0,'Flutter owns the next gesture');
+  delete root.dataset.homeSwipe;
+  root.dataset.homeSwipeStart = '';
+  listeners.pointerdown[0]({isPrimary:true,button:0,target:{},pointerId:1,clientX:500,
+    clientY:410,timeStamp:180,stopPropagation(){}});
+  listeners.pointerup[0]({pointerId:1,clientX:500,clientY:490,timeStamp:240});
+  assert.equal(packet(260,30),1);
+  assert.equal(packet(277,9,true),1);
+  assert.deepEqual(JSON.parse(root.dataset.homeSwipe),
+    {login:account,favoriteId:null,avatar:'private',steps:[-1,1],hasDrag:true},
+    'a mixed queue must stay with the fully interactive pager');
 });
 
 test('only confirmed Mac Safari Home starts collecting before the controls exist', () => {
@@ -1330,6 +1357,12 @@ test('a second reload preserves the visible early choice and paused time until F
   const playing = first.players[0];
   assert.equal(first.media(),playing);
   playing.currentTime = 6.25;
+  const poster = 'https://media.example/hero.jpg';
+  first.worker().port.onmessage({data:{posterFor:row.training.heroVideoUrl,poster}});
+  first.worker().port.onmessage({data:{posterFor:'https://media.example/old.mp4',poster:'stale.jpg'}});
+  assert.equal(playing.poster,poster);
+  assert.equal(playing.currentTime,6.25);
+  assert.equal(first.players.length,1);
   first.unload();
   const videoReload = page({checkpoint:JSON.stringify(first.writes[0])});
   videoReload.deliver([row],true); // The earlier profile still says photos.

@@ -5,6 +5,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../services/feed_hero_lookahead.dart'
+    show feedHeroCardCount, firstRetainedHomePage;
 import '../web/web_helpers.dart' as web;
 
 const avatarPhotoShade = Positioned.fill(
@@ -75,6 +77,32 @@ class VerticalMediaFeed extends StatelessWidget {
       );
 }
 
+/// While the visible Home preview is read-only, let the same pager receive
+/// trackpad signals. Buttons, pointer drags and focus stay blocked.
+class HomePreviewInput extends StatelessWidget {
+  const HomePreviewInput({
+    super.key,
+    required this.locked,
+    required this.previewPager,
+    required this.child,
+  });
+
+  final bool locked;
+  final AvatarMediaPagesState? Function()? previewPager;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Listener(
+    onPointerSignal: locked && previewPager != null
+        ? (event) => previewPager!()?._previewSignal(event)
+        : null,
+    child: AbsorbPointer(
+      absorbing: locked,
+      child: ExcludeFocus(excluding: locked, child: child),
+    ),
+  );
+}
+
 /// A drag follows the pointer. The active avatar changes only when its whole
 /// page has settled. A wheel burst uses the same drag and snap as touch.
 class AvatarMediaPages extends StatefulWidget {
@@ -94,7 +122,11 @@ class AvatarMediaPages extends StatefulWidget {
     this.takeStartupSteps,
     this.canReplayStartupStep,
     this.wheelTarget,
+    this.wheelPhase = web.avatarWheelPhase,
     this.paintWheelNeighbors = false,
+    this.homeWheelInput = false,
+    this.nativeHomeScroll = false,
+    this.atHomeEntry = false,
     this.waitingForWheelFile,
     this.cancelWheelPreview = web.cancelGuestWheel,
   }) : assert(!paintWheelNeighbors || pageKey != null);
@@ -113,7 +145,12 @@ class AvatarMediaPages extends StatefulWidget {
   final bool Function(int from, int to)? canReplayStartupStep;
   final ({Object identity, bool ready})? Function(int from, int to)?
   wheelTarget;
+  final String Function(Duration) wheelPhase;
   final bool paintWheelNeighbors;
+  final bool homeWheelInput;
+  final bool nativeHomeScroll;
+  final bool atHomeEntry;
+  bool get usesHomeGestures => homeWheelInput || paintWheelNeighbors;
   // Null for a gallery whose preview has not mounted yet.
   final bool? Function(int index)? waitingForWheelFile;
   final VoidCallback cancelWheelPreview;
@@ -138,6 +175,14 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
   }
 
   Drag? _wheelDrag;
+  bool _homeMomentum = false;
+  Duration? _homeWheelStart;
+  Duration? _homePointerStart;
+  bool _shortWheel = false;
+  int _homeTail = 0;
+  int _quietWheelPackets = 0;
+  double _previousWheelDelta = 0;
+  double _beforePreviousMagnitude = 0;
   Timer? _wheelEnd;
   late final AnimationController _motion;
 
@@ -152,6 +197,10 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
   void didUpdateWidget(AvatarMediaPages oldWidget) {
     super.didUpdateWidget(oldWidget);
     final controller = widget.controller;
+    if (oldWidget.nativeHomeScroll &&
+        (!widget.nativeHomeScroll || oldWidget.controller != controller)) {
+      _cancelHomeScroll();
+    }
     final key = widget.pageKey;
     final moved = oldWidget.index != widget.index;
     final sameOrigin =
@@ -207,6 +256,10 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
 
   void _pageChanged(int page) {
     _renumberedPage = null;
+    // A held Home drag can cross the midpoint repeatedly. Do not change
+    // the saved selection or the actions until the user lets go.
+    if (widget.nativeHomeScroll && _wheelDrag != null && !_swipe.released)
+      return;
     widget.onVisiblePageChanged?.call(page);
     if (widget.canReplayStartupStep != null && page == widget.index) {
       _scheduleStartupStep();
@@ -242,11 +295,14 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
 
   void _beginDrag(double pixels, int currentIndex) {
     var origin = _swipe.destination ?? currentIndex;
-    for (final step in _startupSteps) {
-      origin = (origin + step).clamp(0, widget.itemCount - 1);
+    if (!widget.usesHomeGestures) {
+      for (final step in _startupSteps) {
+        origin = (origin + step).clamp(0, widget.itemCount - 1);
+      }
     }
     _startupSteps.clear();
     _swipe.begin(pixels, origin);
+    _swipe.blockPrevious = widget.atHomeEntry && origin == widget.index;
   }
 
   bool _awaitingEdge(int step, int index) =>
@@ -266,7 +322,16 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
     if (page == null || widget.itemCount == 0) return false;
     final current = page.round();
     if (current < 0 || current >= widget.itemCount) return false;
+    // A Home grant belongs to the current pair. Let onSettled rebuild
+    // wheelTarget for the newly selected card before checking the next one.
+    if (widget.paintWheelNeighbors && current != widget.index) return false;
     while (_startupSteps.isNotEmpty) {
+      if (widget.atHomeEntry &&
+          current == widget.index &&
+          _startupSteps.first < 0) {
+        _startupSteps.removeAt(0);
+        continue;
+      }
       if (_awaitingEdge(_startupSteps.first, current)) return false;
       final next = (current + _startupSteps.first).clamp(
         0,
@@ -277,7 +342,8 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
       final preview =
           current != next &&
               current == widget.index &&
-              widget.canReplayStartupStep != null
+              (widget.paintWheelNeighbors ||
+                  widget.canReplayStartupStep != null)
           ? widget.wheelTarget?.call(current, next)
           : null;
       if (preview == null &&
@@ -287,7 +353,7 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
       }
       _startupSteps.removeAt(0);
       if (current == next) continue;
-      if (preview != null && !preview.ready) {
+      if (preview != null && !preview.ready && !widget.nativeHomeScroll) {
         _waitForWheelFrame(null, next, preview.identity);
       } else {
         _animateStartupStep(next);
@@ -298,6 +364,19 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
   }
 
   void _animateStartupStep(int next) {
+    // A captured Home gesture can resume after a slow frame. Ease only
+    // this replay and released swipes, never live precision movement.
+    final position = widget.controller.position;
+    if (widget.usesHomeGestures &&
+        position is ScrollPositionWithSingleContext) {
+      _swipe.begin(position.pixels, widget.index);
+      _swipe.commit(next);
+      _swipe.released = true;
+      _swipe.wheelRelease = true;
+      _swipe.startupReplay = true;
+      position.goBallistic(0);
+      return;
+    }
     _swipe.commit(next);
     widget.controller.animateToPage(
       next,
@@ -310,6 +389,8 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
   double _applied = 0;
   static const _wheelGap = Duration(milliseconds: 90);
   static const _wheelThreshold = 24.0;
+  static const _shortGesture = Duration(milliseconds: 140);
+  static const _wheelReleaseDelay = Duration(milliseconds: 60);
 
   void _advanceWheel() {
     final delta = _applied - _motion.value;
@@ -330,6 +411,12 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
     _wheelEnd?.cancel();
     _motion.stop();
     _wheelDrag = null;
+    _homeMomentum = false;
+    _homeWheelStart = null;
+    _shortWheel = false;
+    _homeTail = 0;
+    _quietWheelPackets = 0;
+    _previousWheelDelta = _beforePreviousMagnitude = 0;
   }
 
   void _finishWheel() {
@@ -340,10 +427,37 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
       return;
     }
     final base = _swipe.origin ?? widget.index;
+    if (widget.usesHomeGestures) {
+      final position = widget.controller.position;
+      final offset = position.pixels - base * position.viewportDimension;
+      // A quick impulse needs a direction only. For a held drag the
+      // visible fraction at release decides, even after a fast reversal.
+      final step = _shortWheel && _wheelDistance * _swipe.lastDelta >= 0
+          ? _wheelDistance.sign.toInt()
+          : offset.abs() >= position.viewportDimension / 2
+          ? offset.sign.toInt()
+          : 0;
+      final next = (base + step).clamp(
+        _swipe.blockPrevious ? base : 0,
+        widget.itemCount - 1,
+      );
+      if (next == base && step != 0) _keepEdgeStep(step, base);
+      _swipe.commit(next);
+      _swipe.released = true;
+      _swipe.wheelRelease = true;
+      if (widget.nativeHomeScroll && widget.controller.page?.round() == next) {
+        _pageChanged(next);
+      }
+      drag.end(DragEndDetails(primaryVelocity: 0));
+      return;
+    }
     final step = _wheelDistance.abs() >= _wheelThreshold
         ? _wheelDistance.sign.toInt()
         : 0;
-    final next = (base + step).clamp(0, widget.itemCount - 1);
+    final next = (base + step).clamp(
+      _swipe.blockPrevious ? base : 0,
+      widget.itemCount - 1,
+    );
     if (next == base) _keepEdgeStep(step, base);
     if (widget.wheelTarget != null && next == widget.index) {
       widget.cancelWheelPreview();
@@ -492,12 +606,193 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
     });
   }
 
+  void _previewSignal(PointerSignalEvent event) {
+    if (!mounted || !widget.paintWheelNeighbors || widget.wheelTarget == null) {
+      return;
+    }
+    final box = context.findRenderObject();
+    if (box is! RenderBox ||
+        !box.hasSize ||
+        !box.size.contains(box.globalToLocal(event.position))) {
+      return;
+    }
+    _onWheelSignal(event);
+  }
+
+  void _onWheelSignal(PointerSignalEvent event) {
+    if (widget.nativeHomeScroll) return;
+    if (widget.scrollable &&
+        event is PointerScrollEvent &&
+        !HardwareKeyboard.instance.isControlPressed &&
+        event.scrollDelta.dy.abs() > event.scrollDelta.dx.abs()) {
+      GestureBinding.instance.pointerSignalResolver.register(
+        event,
+        (_) => _wheel(event),
+      );
+    }
+  }
+
+  // Only direct wheel movement drives the pager. The native snap surface
+  // reports release independently of the Flutter animation.
+  void _moveHomeScroll(double delta) {
+    final controller = widget.controller;
+    if (!mounted ||
+        !widget.nativeHomeScroll ||
+        !widget.scrollable ||
+        _pointers.isNotEmpty ||
+        controller.positions.length != 1 ||
+        !controller.position.hasContentDimensions ||
+        widget.itemCount == 0 ||
+        delta == 0) {
+      return;
+    }
+    if (widget.atHomeEntry &&
+        delta < 0 &&
+        _wheelDrag == null &&
+        _swipe.destination == null &&
+        controller.page == widget.index.toDouble()) {
+      return;
+    }
+    if (_waitingFrame != null) _cancelWaitingWheel();
+    _applyWheel(null, delta);
+  }
+
+  void _cancelHomeScroll() {
+    if (_wheelDrag == null) return;
+    _swipe.destination = _swipe.origin;
+    _swipe.released = true;
+    _swipe.wheelRelease = true;
+    _wheelDrag?.cancel();
+  }
+
+  void _releaseHomeScroll(bool? quick) {
+    if (!mounted || !widget.nativeHomeScroll || _wheelDrag == null) return;
+    if (quick == null) {
+      // Focus loss may suspend frame callbacks before a glide completes.
+      // Resolve an interrupted drag to a whole page synchronously.
+      final controller = widget.controller;
+      if (controller.positions.length == 1 &&
+          controller.position.hasContentDimensions &&
+          widget.itemCount > 0) {
+        final target = (controller.page ?? widget.index.toDouble())
+            .round()
+            .clamp(0, widget.itemCount - 1);
+        alignToPage(target);
+      } else {
+        _cancelHomeScroll();
+      }
+      return;
+    }
+    _shortWheel = quick;
+    // Only desktop Safari uses the native surface with painted Home neighbors.
+    _swipe.safariRelease = widget.paintWheelNeighbors;
+    _finishWheel();
+  }
+
   void _wheel(PointerScrollEvent event) {
     final controller = widget.controller;
     if (controller.positions.length != 1 || widget.itemCount == 0) return;
     final position = controller.position;
     var delta = event.scrollDelta.dy;
-    final phase = web.avatarWheelPhase(event.timeStamp);
+    // Drop a backward start before creating a drag, waiting for media
+    // or recording a tail that could consume the first upward gesture.
+    if (widget.atHomeEntry &&
+        delta < 0 &&
+        _wheelDrag == null &&
+        _swipe.destination == null &&
+        controller.page == widget.index.toDouble()) {
+      return;
+    }
+    final phase = widget.wheelPhase(event.timeStamp);
+    if (widget.usesHomeGestures) {
+      // A touch or mouse drag owns its position, even while the trackpad
+      // is still delivering packets from the previous gesture.
+      if (_pointers.isNotEmpty) return;
+      // Estimated decay only belongs to a flick. A held drag can slow
+      // down, stop and reverse without being released.
+      final momentum =
+          phase == 'momentum' ||
+          (phase == 'decay' && (_wheelDrag == null || _shortWheel));
+      // Count *every* packet towards the end of the gesture, including
+      // native momentum and ignored deltas after reaching the neighbor.
+      final gap = event.timeStamp - _lastWheelPacket;
+      _lastWheelPacket = event.timeStamp;
+      final magnitude = delta.abs();
+      final previousDelta = _previousWheelDelta;
+      final previous = previousDelta.abs();
+      final low = _beforePreviousMagnitude;
+      _beforePreviousMagnitude = previous;
+      _previousWheelDelta = momentum ? 0 : delta;
+      // Only direct samples move the deck. Browser inertia marks release
+      // and must never carry a held drag across the halfway point.
+      if (momentum) {
+        if (_wheelDrag != null) _finishHomeWheel();
+        _homeMomentum = true;
+        _quietWheelPackets = 0;
+        return;
+      }
+      final contact = phase == 'contact' || (_homeMomentum && phase == 'start');
+      final rising =
+          _homeTail != 0 &&
+          gap <= _wheelGap &&
+          previousDelta * delta > 0 &&
+          delta.sign == _homeTail &&
+          low > 0 &&
+          low <= 12 &&
+          previous > low &&
+          magnitude > previous &&
+          magnitude - low >= 8;
+      final fresh =
+          contact ||
+          (event.timeStamp == Duration.zero && phase.isEmpty) ||
+          gap >= _wheelGap ||
+          (_homeTail != 0 &&
+              (rising ||
+                  (_quietWheelPackets >= 2 && magnitude >= 8) ||
+                  (gap.inMilliseconds >= 40 &&
+                      (phase == 'start' ||
+                          (previous > 0 && magnitude >= previous * 2)))));
+      if (_homeTail != 0) {
+        if (!fresh && delta.sign == _homeTail) {
+          _quietWheelPackets = magnitude <= 5 ? _quietWheelPackets + 1 : 0;
+          return;
+        }
+        if (rising && !contact) delta += previousDelta;
+        _homeTail = 0;
+        _quietWheelPackets = 0;
+      }
+      // Only the fallback receives raw, possibly batched wheel packets.
+      // The native Mac surface above never infers release from a delay.
+      if (_wheelDrag != null &&
+          _shortWheel &&
+          (contact ||
+              (gap >= _wheelGap &&
+                  _wheelDistance.abs() >= position.viewportDimension))) {
+        _finishWheel();
+      }
+      if (_wheelDrag != null &&
+          _shortWheel &&
+          phase.isEmpty &&
+          _wheelDistance.abs() >= _wheelThreshold &&
+          delta * _wheelDistance > 0 &&
+          previous > 0 &&
+          previous <= 5 &&
+          magnitude <= previous) {
+        _finishHomeWheel();
+        _quietWheelPackets = 2;
+        return;
+      }
+      _homeMomentum = false;
+      if (_waitingFrame != null) _cancelWaitingWheel();
+      _homeWheelStart ??= event.timeStamp;
+      // With no event clock the duration is unknown. Use the actual
+      // fraction dragged instead of treating every stroke as instantaneous.
+      _shortWheel =
+          (event.timeStamp != Duration.zero || phase == 'start') &&
+          event.timeStamp - _homeWheelStart! <= _wheelGap;
+      _applyWheel(event, delta);
+      return;
+    }
     if (phase == 'momentum') {
       _finishWheel();
       return;
@@ -507,16 +802,6 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
         phase == 'start' || event.timeStamp - _lastWheelPacket > _wheelGap;
     _lastWheelPacket = event.timeStamp;
     if (_waitingFrame != null) {
-      // On Safari a trailing wheel packet can arrive after the HTML-to-Flutter
-      // handoff or a long frame. Cancelling here seeks the private video back.
-      // Keep the existing identity check and the original file timeout.
-      final step = delta.sign.toInt();
-      if (_paintingWheelPage == widget.index + step &&
-          (_waitingDistance == 0 ||
-              (fresh && _waitingDistance.abs() >= _wheelThreshold))) {
-        if (fresh && delta.abs() >= _wheelThreshold) _armWheelDeadline(step);
-        return;
-      }
       if (!fresh) {
         delta += _waitingDistance;
         if (delta != 0 && delta.sign == _waitingDistance.sign) {
@@ -557,7 +842,18 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
     _applyWheel(event, delta);
   }
 
-  void _applyWheel(PointerScrollEvent event, double delta) {
+  void _finishHomeWheel() {
+    if (_wheelDrag == null) return;
+    final direction = _wheelDistance.sign.toInt();
+    final previous = _previousWheelDelta;
+    final low = _beforePreviousMagnitude;
+    _finishWheel();
+    _previousWheelDelta = previous;
+    _beforePreviousMagnitude = low;
+    _homeTail = direction;
+  }
+
+  void _applyWheel(PointerScrollEvent? event, double delta) {
     final controller = widget.controller;
     final position = controller.position;
     if (_wheelDrag == null) {
@@ -569,13 +865,22 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
         _beginDrag(position.pixels, controller.page?.round() ?? widget.index);
       }
       _wheelDrag = position.drag(
-        DragStartDetails(globalPosition: event.position, kind: event.kind),
+        DragStartDetails(
+          globalPosition: event?.position ?? Offset.zero,
+          kind: event?.kind ?? PointerDeviceKind.trackpad,
+        ),
         _clearWheel,
       );
+    }
+    if (widget.usesHomeGestures && delta * _wheelDistance < 0) {
+      // Do not make the user unwind travel past the first or last card.
+      _wheelDistance = position.pixels - _swipe.startPixels;
     }
     _wheelDistance += delta;
     final base = _swipe.origin ?? widget.index;
     final height = position.viewportDimension;
+    // Keep the origin until release. A single stroke and its trailing
+    // packets can reach the adjacent card but cannot start another page.
     final target = (_swipe.startPixels + _wheelDistance)
         .clamp(
           math.min(
@@ -590,7 +895,7 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
         .toDouble();
     // Precision scrolling tracks the actual displacement until the burst ends.
     // Large mouse-wheel deltas ease to that displacement instead of jumping.
-    if (delta.abs() <= 96) {
+    if (widget.usesHomeGestures || delta.abs() <= 96) {
       _motion.stop();
       _motion.value = target;
     } else {
@@ -601,7 +906,16 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
       );
     }
     _wheelEnd?.cancel();
-    _wheelEnd = Timer(_wheelGap, _finishWheel);
+    if (event == null) return;
+    if (widget.usesHomeGestures) {
+      // Fallback for devices without a native scrollend surface.
+      _wheelEnd = Timer(
+        _shortWheel ? _wheelReleaseDelay : _wheelGap,
+        _finishHomeWheel,
+      );
+    } else {
+      _wheelEnd = Timer(_wheelGap, _finishWheel);
+    }
   }
 
   bool _onScroll(ScrollNotification event) {
@@ -644,7 +958,11 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
       final target = page.round();
       final alignment = _alignment;
       final destination = _swipe.destination;
-      if (destination != null && _swipe.released) {
+      final interrupted =
+          widget.nativeHomeScroll &&
+          destination == null &&
+          (page - target).abs() >= 0.0001;
+      if (interrupted || (destination != null && _swipe.released)) {
         // A relayout can stop a committed glide between two pages. Only
         // finish a genuinely idle release, never a hold or a new gesture.
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -659,7 +977,7 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
               controller.page != page) {
             return;
           }
-          alignToPage(destination, keepSteps: true);
+          alignToPage(destination ?? target, keepSteps: true);
         });
         WidgetsBinding.instance.ensureVisualUpdate();
       }
@@ -737,6 +1055,9 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
     _scheduleStartupStep();
     final pageKey = widget.pageKey;
     final painting = _paintingWheelPage;
+    // Same bounds as homeFeedNeighbors(preferPrevious: true). Only retain
+    // pages the user has already reached or PageView has already laid out.
+    final firstKept = firstRetainedHomePage(widget.index, widget.itemCount);
     Widget card(BuildContext context, int index) {
       final child = widget.itemBuilder(context, index);
       if (!widget.paintWheelNeighbors) return child;
@@ -774,6 +1095,7 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
                 ? _AvatarPagePhysics(
                     swipe: _swipe,
                     isWheel: () => _wheelDrag != null,
+                    homeWheel: widget.usesHomeGestures,
                     onEdgeStep: _keepEdgeStep,
                     parent: const ClampingScrollPhysics(),
                   )
@@ -792,34 +1114,83 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
                     key: pageKey(index),
                     child: index == painting
                         ? const SizedBox.expand()
+                        : widget.paintWheelNeighbors
+                        ? _HomeCard(
+                            retain:
+                                index >= firstKept &&
+                                index < firstKept + feedHeroCardCount,
+                            child: card(context, index),
+                          )
                         : card(context, index),
                   ),
           ),
+          if (widget.nativeHomeScroll)
+            web.homeScrollInput(_moveHomeScroll, _releaseHomeScroll),
           // PageView ignores hits on its children during motion. Keep receiving
           // wheel momentum here, including packets arriving between two pages.
           Listener(
             behavior: HitTestBehavior.translucent,
             onPointerDown: (event) {
               _cancelWaitingWheel();
+              if (widget.usesHomeGestures && _pointers.isEmpty) {
+                _homePointerStart = event.timeStamp;
+                _swipe.quickTouch = false;
+              }
+              if (widget.usesHomeGestures && _wheelDrag == null) {
+                // A real contact ends the preceding wheel sequence.
+                _homeTail = 0;
+                _homeMomentum = false;
+                _quietWheelPackets = 0;
+                _previousWheelDelta = _beforePreviousMagnitude = 0;
+              }
               _pointers.add(event.pointer);
             },
-            onPointerUp: (event) => _pointers.remove(event.pointer),
-            onPointerCancel: (event) => _pointers.remove(event.pointer),
-            onPointerSignal: (event) {
-              if (widget.scrollable &&
-                  event is PointerScrollEvent &&
-                  !HardwareKeyboard.instance.isControlPressed &&
-                  event.scrollDelta.dy.abs() > event.scrollDelta.dx.abs()) {
-                GestureBinding.instance.pointerSignalResolver.register(
-                  event,
-                  (_) => _wheel(event),
-                );
-              }
+            onPointerUp: (event) {
+              final start = _homePointerStart;
+              _swipe.quickTouch =
+                  start != null &&
+                  _pointers.length == 1 &&
+                  event.timeStamp - start <= _shortGesture;
+              _homePointerStart = null;
+              _pointers.remove(event.pointer);
             },
+            onPointerCancel: (event) {
+              _homePointerStart = null;
+              _swipe.quickTouch = false;
+              _pointers.remove(event.pointer);
+            },
+            onPointerSignal: _onWheelSignal,
           ),
         ],
       ),
     );
+  }
+}
+
+class _HomeCard extends StatefulWidget {
+  const _HomeCard({required this.retain, required this.child});
+  final bool retain;
+  final Widget child;
+
+  @override
+  State<_HomeCard> createState() => _HomeCardState();
+}
+
+class _HomeCardState extends State<_HomeCard>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => widget.retain;
+
+  @override
+  void didUpdateWidget(_HomeCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.retain != oldWidget.retain) updateKeepAlive();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
   }
 }
 
@@ -837,11 +1208,18 @@ class _AvatarSwipe {
 
   double startPixels = 0, lastDelta = 0, boundaryOverscroll = 0;
   bool released = false, wheelRelease = false;
+  bool startupReplay = false;
+  bool safariRelease = false;
+  bool blockPrevious = false;
+  bool quickTouch = false;
 
   void begin(double pixels, int currentIndex) {
     origin = currentIndex;
     destination = null;
     startPixels = pixels;
+    startupReplay = false;
+    safariRelease = false;
+    blockPrevious = false;
     lastDelta = 0;
     boundaryOverscroll = 0;
     released = false;
@@ -849,6 +1227,8 @@ class _AvatarSwipe {
   }
 
   void reset() {
+    startupReplay = false;
+    safariRelease = false;
     boundaryOverscroll = 0;
     origin = null;
     destination = null;
@@ -872,6 +1252,7 @@ class _AvatarSwipe {
     double velocity,
     double threshold,
     double minVelocity,
+    bool home,
     void Function(int, int) onEdgeStep,
   ) {
     if (origin case final base? when !released) {
@@ -880,13 +1261,27 @@ class _AvatarSwipe {
       final deliberate =
           distance.abs() >= threshold && distance * lastDelta > 0;
       final flick = velocity.abs() >= minVelocity && distance * velocity > 0;
-      final step = far || deliberate || flick ? distance.sign.toInt() : 0;
+      final offset = position.pixels - base * position.viewportDimension;
+      final step = home
+          ? quickTouch
+                ? distance.sign.toInt()
+                : offset.abs() >= position.viewportDimension / 2
+                ? offset.sign.toInt()
+                : 0
+          : far || deliberate || flick
+          ? distance.sign.toInt()
+          : 0;
       final lastPage = (position.maxScrollExtent / position.viewportDimension)
           .round();
       if ((step > 0 && base == lastPage) || (step < 0 && base == 0)) {
         onEdgeStep(step, base);
       }
-      commit((base + step).clamp(0, lastPage));
+      commit(
+        (base + step).clamp(
+          blockPrevious ? math.min(base, lastPage) : 0,
+          lastPage,
+        ),
+      );
       released = true;
     }
     return destination;
@@ -897,17 +1292,20 @@ class _AvatarPagePhysics extends PageScrollPhysics {
   const _AvatarPagePhysics({
     required this.swipe,
     required this.isWheel,
+    required this.homeWheel,
     required this.onEdgeStep,
     super.parent,
   });
   final _AvatarSwipe swipe;
   final bool Function() isWheel;
+  final bool homeWheel;
   final void Function(int, int) onEdgeStep;
 
   @override
   _AvatarPagePhysics applyTo(ScrollPhysics? ancestor) => _AvatarPagePhysics(
     swipe: swipe,
     isWheel: isWheel,
+    homeWheel: homeWheel,
     onEdgeStep: onEdgeStep,
     parent: buildParent(ancestor),
   );
@@ -925,6 +1323,7 @@ class _AvatarPagePhysics extends PageScrollPhysics {
       velocity,
       isWheel() ? 24 : 32,
       minFlingVelocity,
+      homeWheel,
       onEdgeStep,
     );
     if (page == null) {
@@ -940,6 +1339,32 @@ class _AvatarPagePhysics extends PageScrollPhysics {
     // over at the exact current pixel throughout this glide.
     final pages = remaining.abs() / position.viewportDimension;
     if (swipe.wheelRelease) {
+      if (homeWheel) {
+        if (swipe.safariRelease) {
+          // A delayed WebKit frame can otherwise consume a whole short flick.
+          // Start at the release pixel. A new drag can take over on any tick.
+          return _HomeWheelGlide(
+            position.pixels,
+            target,
+            (0.048 + 0.080 * pages).clamp(0.048, 0.200),
+          );
+        }
+        if (swipe.startupReplay) {
+          return _HomeWheelGlide(
+            position.pixels,
+            target,
+            (0.038 + 0.034 * pages).clamp(0.038, 0.072),
+          );
+        }
+        // A short remaining distance should not hold up the next stroke.
+        final seconds = (0.072 * pages).clamp(0.016, 0.072);
+        return _AvatarGlide(
+          position.pixels,
+          target,
+          2 * remaining / seconds,
+          seconds,
+        );
+      }
       // Wheel packets carry distance but no release velocity. Ease out from
       // the actual release pixel, so another short stroke can take over.
       final seconds = (0.095 + 0.045 * pages).clamp(0.10, 0.18);
@@ -950,6 +1375,21 @@ class _AvatarPagePhysics extends PageScrollPhysics {
         seconds,
       );
     }
+    if (homeWheel) {
+      // Touch releases use the same one-card destination and can be
+      // interrupted immediately. Keep the finger's release velocity.
+      if (swipe.quickTouch) {
+        const seconds = 0.072;
+        return _AvatarGlide(
+          position.pixels,
+          target,
+          2 * remaining / seconds,
+          seconds,
+        );
+      }
+      final duration = (0.055 + 0.05 * pages).clamp(0.055, 0.105);
+      return _AvatarGlide(position.pixels, target, velocity, duration);
+    }
     final seconds = (0.12 + 0.18 * pages).clamp(0.13, 0.55);
     return _AvatarGlide(position.pixels, target, velocity, seconds);
   }
@@ -959,6 +1399,9 @@ class _AvatarPagePhysics extends PageScrollPhysics {
     final start = swipe.origin;
     if (start != null) {
       final height = position.viewportDimension;
+      if (swipe.blockPrevious && value < swipe.startPixels) {
+        return value - math.min(position.pixels, swipe.startPixels);
+      }
       final low = math.min(
         position.pixels,
         math.min((start - 1) * height, swipe.startPixels - height),
@@ -972,6 +1415,29 @@ class _AvatarPagePhysics extends PageScrollPhysics {
     }
     return super.applyBoundaryConditions(position, value);
   }
+}
+
+// A slow WebKit frame must not consume the entire remaining Home glide.
+// The scroll activity queries position, velocity and completion at the same
+// timestamp. Advance the animation clock only once for that timestamp.
+class _HomeWheelGlide extends _AvatarGlide {
+  _HomeWheelGlide(double from, double to, double duration)
+    : super(from, to, (to - from) / duration, duration);
+  double _last = 0, _elapsed = 0;
+  double _clock(double time) {
+    if (time > _last) {
+      _elapsed += math.min(time - _last, 0.024);
+      _last = time;
+    }
+    return _elapsed;
+  }
+
+  @override
+  double x(double time) => super.x(_clock(time));
+  @override
+  double dx(double time) => super.dx(_clock(time));
+  @override
+  bool isDone(double time) => super.isDone(_clock(time));
 }
 
 // A cubic Hermite glide ending at rest. Limiting the initial tangent keeps

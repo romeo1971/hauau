@@ -46,6 +46,7 @@
   let visibleOwner, fileConfirmation, releaseHomeFrame, pendingMount;
   let transferDecodeUntil = 0;
   let awaitingTransfer = false;
+  let checkAfterMiss;
   function waitForFile() {
     if (!fileConfirmation) {
       let resolve;
@@ -68,9 +69,9 @@
     window.hauauPrivateGalleryConnection.warmOwner?.(scope);
     if (selectedPreview?.scope === scope) trackHome(selectedPreview);
   }
-  function trackHome(file) {
+  function trackHome(file,presentedUrl) {
     if (window.privateHomeAvatar?.() && current(file.scope)) {
-      window.hauauPrivateGalleryConnection.trackHome?.(file.scope,file.key,file.generation,wasOwner(file.scope));
+      window.hauauPrivateGalleryConnection.trackHome?.(file.scope,file.key,file.generation,wasOwner(file.scope),presentedUrl);
     }
   }
   function wasOwner(scope) {
@@ -119,6 +120,22 @@
     if (file?.video && el.readyState >= 2 && !el.seeking) {
       sessionStorage.setItem(stateKey(file),JSON.stringify([file.generation,Math.round(el.currentTime*1000),!el.paused]));
     }
+  }
+  // An incoming preview can be visible before its spare port is promoted.
+  // Save its file identity while the document is alive. Never borrow another
+  // card's worker, or treat a stored hint as permission to show a frame.
+  function rememberDiskSelection(file,element) {
+    if (typeof avatarPlayback === 'undefined' || !avatarPlayback.desktopSafari ||
+        !window.privateHomeAvatar?.() || !sameHomeRoute(file) || !current(file.scope)) return;
+    try {
+      if (!file.video) {
+        if (read(sessionStorage,checkpoint)?.diskOnly) sessionStorage.removeItem(checkpoint);
+        return;
+      }
+      if (element && !element.error && Number.isFinite(element.currentTime)) saveVideo({...file,element});
+      const {scope,key,generation,hash} = file;
+      sessionStorage.setItem(checkpoint,JSON.stringify({scope,key,generation,hash,video:true,diskOnly:true,at:Date.now()}));
+    } catch (_) { /* A suspended tab may no longer have writable storage. */ }
   }
   function stop(keepHome = false) {
     releaseHomeFrame?.();
@@ -171,20 +188,50 @@
     if (keepOwner) rememberOwner(scope);
     return action || '';
   }
-  function medium(scope,key,generation,url,video,preview,active = true) {
+  function macHome(scope) {
+    return typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari &&
+      !!window.privateHomeAvatar?.() && current(scope) &&
+      globalThis.performance?.getEntriesByType?.('navigation')?.[0]?.type === 'reload';
+  }
+  // WebKit can acknowledge a frame before the private blob's surface has
+  // pixels. Inspect only this transition, never block a
+  // genuine dark scene. A paused or unreadable source keeps its native path.
+  function drawable(element, unreadable = true) {
+    if (!element.videoWidth || !element.videoHeight) return true;
+    let canvas;
+    try {
+      canvas = document.createElement('canvas');
+      canvas.width = 16;
+      canvas.height = 24;
+      const ctx = canvas.getContext('2d',{willReadFrequently:true});
+      ctx.drawImage(element,0,0,16,24);
+      return ctx.getImageData(0,0,16,24).data.some((value,i) => i % 4 !== 3 && value >= 12);
+    } catch (_) { return unreadable; }
+    finally { if (canvas) canvas.width = canvas.height = 0; }
+  }
+  function setPoster(element,poster) {
+    if (poster && element.poster !== poster) element.poster = poster;
+    else if (!poster && element.poster) element.removeAttribute('poster');
+  }
+  const originalSource = el => window.hauauGalleryBoundSource?.(el) ?? el?.src;
+  function medium(scope,key,generation,url,video,preview,active = true,waitForSlot = false,poster) {
     const element = document.createElement(video ? 'video' : 'img');
     const file = {scope,key,generation,url,video,element};
     element.style.cssText = 'display:block;width:100%;height:100%;object-fit:cover;pointer-events:none';
     let startAt = 0;
     if (video) {
-      element.autoplay = active;
+      element.autoplay = active && !waitForSlot;
       element.loop = element.playsInline = true;
       element.defaultMuted = element.muted = true;
       window.hauauHeroSound?.prepare(element);
       element.preload = 'auto';
+      setPoster(element,poster);
       const position = read(sessionStorage,stateKey(file));
       if (preview || (position?.[0] === generation && Number.isFinite(position[1]) && position[1] > 0)) {
-        const nativeResume = active && !preview && window.hauauPrivateGalleryConnection.transferring;
+        // A verified disk hit can reach Flutter without an HTML transfer.
+        // Set the native start time before play in that path too.
+        const nativeResume = active && !preview && (window.hauauPrivateGalleryConnection.transferring ||
+          (macHome(scope) && typeof avatarPlayback.startGuestClip === 'function'));
         if (nativeResume) startAt = position[1] / 1000;
         element.addEventListener('loadedmetadata',() => {
           const seconds = preview?.readyState >= 2 && !preview.seeking
@@ -195,15 +242,81 @@
         },{once:true});
       }
     } else element.alt = '';
-    if (startAt && typeof avatarPlayback !== 'undefined') avatarPlayback.startGuestClip(element,url,startAt);
-    else element.src = url;
-    if (video && active) element.play().catch(() => {});
+    const source = video ? window.hauauGalleryVideoSource?.(element,url) ?? url : url;
+    if (startAt && typeof avatarPlayback !== 'undefined') avatarPlayback.startGuestClip(element,source,startAt);
+    else element.src = source;
+    if (video && active && !waitForSlot) element.play().catch(() => {});
     return file;
   }
   // WebKit presents the seek target before playback actually advances.
   // Wait on the same player, including after a move to Flutter's live slot.
+  // Count elapsed playback, not callbacks. WebKit can deliver a burst of
+  // black frames after a seek. Bound the wait for genuinely dark footage.
+  function initialPicture(element) {
+    let firstDark, attempts = 0;
+    return time => {
+      if (drawable(element)) return true;
+      if (firstDark == null || time < firstDark) firstDark = time;
+      return time - firstDark >= .5 || ++attempts >= 32;
+    };
+  }
+  // This slot is supplied by the live, authorized gallery. Only the exact
+  // session, file and generation can supply a still while WebKit seeks.
+  function coverUntilFrame(file,slot,signal,valid) {
+    let task = window.hauauTakeVideoPoster?.(file.scope,file.key,file.generation);
+    if (!task) return;
+    let image, url, done = false;
+    const clear = () => {
+      done = true;
+      image?.remove();
+      image = null;
+      if (url) URL.revokeObjectURL(url);
+      url = null;
+    };
+    const cancel = () => { task = null; clear(); };
+    signal.addEventListener('abort',cancel,{once:true});
+    // Drop the one-shot writer on timeout. A valid visible poster must
+    // survive a slow seek until the frame arrives or the grant ends.
+    const expire = setTimeout(() => { task = null; },3000);
+    signal.addEventListener('abort',() => clearTimeout(expire),{once:true});
+    const {element} = file;
+    element.addEventListener('error',cancel,{once:true,signal});
+    const read = task.read;
+    read.then(jpeg => {
+      if (done || !jpeg || !valid()) return;
+      image = document.createElement('img');
+      image.alt = '';
+      image.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none';
+      image.dataset.privatePoster = '';
+      image.src = url = URL.createObjectURL(jpeg);
+      slot.append(image);
+    }).catch(clear);
+    return success => {
+      const previousEdge = image && Math.max(image.naturalWidth,image.naturalHeight);
+      clear();
+      clearTimeout(expire);
+      const save = task?.save;
+      task = null;
+      if (!success || !save || !element.videoWidth || !element.videoHeight) return;
+      read.then(jpeg => {
+        const edge = Math.max(element.videoWidth,element.videoHeight);
+        // Upgrade an old small cover once, from the already decoded frame.
+        if (jpeg && (!previousEdge || previousEdge >= Math.min(1600,edge))) return;
+        if (!valid() || element.seeking || !drawable(element,false)) return;
+        const canvas = document.createElement('canvas');
+        try {
+          const scale = Math.min(1,1600 / edge);
+          canvas.width = Math.max(1,Math.round(element.videoWidth*scale));
+          canvas.height = Math.max(1,Math.round(element.videoHeight*scale));
+          canvas.getContext('2d').drawImage(element,0,0,canvas.width,canvas.height);
+          canvas.toBlob(blob => { if (blob && valid()) save(blob); },'image/jpeg',.92);
+        } finally { canvas.width = canvas.height = 0; }
+      }).catch(() => {});
+    };
+  }
   function movingVideo(element,signal,ready) {
-    let last, handle, progressTimer, done = false;
+    let last, handle, progressTimer, done = false, dark = 0;
+    const picture = initialPicture(element);
     const finish = () => {
       if (done || signal.aborted) return;
       done = true;
@@ -218,12 +331,21 @@
       if (element.readyState < 2 || element.seeking || element.paused || !Number.isFinite(time)) {
         last = undefined;
       } else {
-        if (time > last) return finish();
+        if (time > last && (typeof avatarPlayback === 'undefined' || !avatarPlayback.desktopSafari ||
+            (window.privateHomeAvatar?.() ? picture(time) : dark++ >= 3 || drawable(element)))) return finish();
         last = time;
       }
       handle = element.requestVideoFrameCallback(frame);
     };
     handle = element.requestVideoFrameCallback(frame);
+    // WebKit can lose an outstanding callback while a tab is hidden.
+    // Request a new pair on return without seeking or replacing the player.
+    document.addEventListener?.('visibilitychange',() => {
+      if (done || signal.aborted || document.hidden || !element.cancelVideoFrameCallback) return;
+      if (handle != null) element.cancelVideoFrameCallback(handle);
+      last = undefined;
+      handle = element.requestVideoFrameCallback(frame);
+    },{signal});
     // A render blocker also suspends WebKit's compositor callbacks. Only
     // while it is active, accept playback of a decoded range after the seek.
     // Once rendering starts the compositor is the sole source of progress.
@@ -247,7 +369,9 @@
         if (time - start < .04 || !element.videoWidth || !element.videoHeight) return;
         const played = element.played;
         for (let i = 0; i < played.length; ++i) {
-          if (played.start(i) <= start + .01 && played.end(i) >= time - .01) return finish();
+          // A progressing clock can still belong to WebKit's black seek
+          // surface. Use the same bounded pixel check as the frame callback.
+          if (played.start(i) <= start + .01 && played.end(i) >= time - .01 && picture(time)) return finish();
         }
       };
       for (const event of ['seeking','waiting','pause']) element.addEventListener(event,reset,{signal});
@@ -305,7 +429,10 @@
     const moving = file.waitForMotion = !!homeId && file.video &&
       window.hauauPrivateGalleryConnection.transferring && !!file.element.requestVideoFrameCallback;
     panel.hidden = !moving;
-    if (moving) outer.querySelector('main').style.opacity = '0';
+    if (moving) {
+      outer.dataset.privateDecoding = '1';
+      outer.querySelector('main').style.opacity = '0';
+    }
     panel.querySelector(':scope > img, :scope > video').replaceWith(file.element);
     const canSwitch = profile.media.some(item=>item.type==='image') && profile.media.some(item=>item.type==='video');
     function onTool(action) {
@@ -391,7 +518,10 @@
         return early === file && shell === outer && outer.isConnected && current(file.scope) &&
           (!file.video || (file.element.readyState >= 2 && !file.element.seeking));
       },() => {
-        if (moving) outer.querySelector('main').style.opacity = '';
+        if (moving) {
+          outer.querySelector('main').style.opacity = '';
+          delete outer.dataset.privateDecoding;
+        }
         file.presented = true;
         releaseHomeFrame?.();
         performance.mark('hauau-private-gallery-ready');
@@ -410,8 +540,11 @@
       return;
     }
     if (data.stop || !current(saved.scope) || !data.profile) {
+      const retryDisk = data.stop && !restoredProfile && current(saved.scope);
       if (read(sessionStorage,portraitMarker)?.scope === saved.scope) sessionStorage.removeItem(portraitMarker);
-      return stop();
+      stop();
+      if (retryDisk) checkAfterMiss?.();
+      return;
     }
     const wanted = sessionStorage.getItem('private.mode.'+saved.scope);
     if ((wanted === 'photo' || wanted === 'video') && (wanted === 'video') !== saved.video &&
@@ -426,10 +559,15 @@
     // before its initial reply reaches this page. Start that first file.
     if (data.homeCheck === 'checking') waitForFile();
     else finishFileCheck();
-    if (data.homeCheck === 'confirmed' && hadFile) return;
+    const poster = saved.video && data.homeCheck !== 'checking' &&
+      data.profile.media.find(item => item.type === 'video' && item.key === saved.key)?.poster;
+    if (data.homeCheck === 'confirmed' && hadFile) {
+      if (early?.video && early.key === saved.key) setPoster(early.element,poster);
+      return;
+    }
     if (data.profile.isOwner) rememberOwner(saved.scope);
-    const file = early = medium(saved.scope,saved.key,saved.generation,data.url,saved.video);
-    if (file.video && window.hauauPrivateGalleryConnection.transferring) {
+    const file = early = medium(saved.scope,saved.key,saved.generation,data.url,saved.video,null,true,false,poster);
+    if (window.hauauPrivateGalleryConnection.transferring) {
       transferDecodeUntil = performance.now() + 1200;
     }
     const first = data.profile.media[0];
@@ -463,7 +601,7 @@
       });
     });
   }
-  function mount(slot,scope,key,generation,url,video,labels,onAction,onError,onFrame,preview,covered = !!onFrame,active = true,proof = null,claimPreview = null) {
+  function mount(slot,scope,key,generation,url,video,labels,onAction,onError,onFrame,preview,covered = !!onFrame,active = true,proof = null,claimPreview = null,homeSlot = false,poster) {
     const reuse = active && early && early.scope===scope && early.key===key && early.generation===generation && early.url===url;
     // mount receives the URL only after the foreground grant and file check.
     const returning = video && pausedVideo?.scope === scope && pausedVideo.key === key &&
@@ -471,10 +609,14 @@
     const pending = preview && borrowed.get(preview);
     const adopting = !!pending && proof && pending.proof === proof && pending.scope === scope &&
       pending.key === key && pending.generation === generation && pending.url === url;
-    const prepared = !reuse && !adopting && !returning && proof && claimPreview && preview?.src === url &&
+    const prepared = !reuse && !adopting && !returning && proof && claimPreview && originalSource(preview) === url &&
       (video ? preview.readyState >= 2 && !preview.seeking : preview.naturalWidth > 0);
+    // The disk hint carries no URL or access decision. Only the authorized
+    // Flutter mount supplies the source. Start playback in its final slot.
+    const diskMount = homeSlot && active && video && !reuse && !adopting && !returning && !preview &&
+      macHome(scope) && window.hauauPrivateGalleryConnection.owns(scope);
     let file = reuse ? early : adopting ? pending : returning ? pausedVideo : prepared ?
-      {scope,key,generation,url,video,element:preview} : medium(scope,key,generation,url,video,preview,active);
+      {scope,key,generation,url,video,element:preview} : medium(scope,key,generation,url,video,preview,active,diskMount,poster);
     let claimed = false;
     if (file === pending) borrowed.delete(preview);
     file.proof = proof;
@@ -487,11 +629,15 @@
     file.labels = labels;
     let el = file.element;
     const listeners = new AbortController();
-    let ready = false;
+    let ready = false, finishPoster;
     function setActive(next) {
       if (listeners.signal.aborted) return;
+      if (next && !active && ready && proof && el.parentNode === slot && current(scope)) {
+        window.hauauPrivateGalleryConnection.resumeMountedHome?.(scope);
+      }
       active = next;
       if (!active && video) {
+        finishPoster?.(false);
         window.hauauHeroSound?.silence(el);
         saveVideo(file);
         el.pause();
@@ -502,15 +648,36 @@
           // A reload will revalidate this hint. A standby file never replaces it.
           const homeFile = {scope,key,generation,video,labels,hash:globalThis.location?.hash};
           sessionStorage.setItem(marker,JSON.stringify({...connection,key,generation,homeFile}));
-          if (ready && globalThis.location && current(scope)) { selectedPreview = homeFile; trackHome(homeFile); }
+          if (ready && globalThis.location && current(scope)) { selectedPreview = homeFile; trackHome(homeFile,url); }
         }
         if (video && (el.paused || el.ended)) el.play().catch(() => {});
       }
     }
     el.addEventListener('error',onError,{signal:listeners.signal});
+    // Flutter keeps the other mode offstage with a zero-sized slot. Decode
+    // the already authorized image now, but only present it after attachment.
+    let photoReady;
+    if (!video && !active && proof && !preview && typeof avatarPlayback !== 'undefined' &&
+        avatarPlayback.desktopSafari && window.privateHomeAvatar?.() && current(scope) &&
+        window.hauauPrivateGalleryConnection.owns(scope)) {
+      photoReady = el.decode();
+      photoReady.catch(() => { photoReady = null; });
+    }
+    const sized = () => slot.isConnected && slot.clientWidth !== 0 && slot.clientHeight !== 0;
     const observer = new ResizeObserver(() => {
-      if (!slot.isConnected || slot.clientWidth === 0 || slot.clientHeight === 0) return;
+      if (homeSlot && typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari &&
+          typeof requestAnimationFrame === 'function') requestAnimationFrame(attach);
+      else attach();
+    });
+    function attach() {
+      if (listeners.signal.aborted || !sized()) return;
       observer.disconnect();
+      if (diskMount && (!current(scope) || !window.hauauPrivateGalleryConnection.owns(scope))) {
+        listeners.abort();
+        el.removeAttribute('src');
+        el.load();
+        return;
+      }
       if (reuse && early !== file) return;
       if (prepared && !(claimed = claimPreview())) return;
       // If the parked decoder was seeking, the swipe has already started the
@@ -519,7 +686,7 @@
       if (returning && !reuse && !adopting && active && proof && claimPreview &&
           typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari &&
           window.privateHomeAvatar?.() && current(scope) && window.hauauPrivateGalleryConnection.owns(scope) &&
-          preview !== el && preview?.src === url && preview.isConnected && !preview.error &&
+          preview !== el && originalSource(preview) === url && preview.isConnected && !preview.error &&
           !preview.paused && !preview.ended && !preview.seeking && preview.readyState >= 2 && claimPreview()) {
         el.removeEventListener?.('error',onError);
         el.removeAttribute('src');
@@ -549,6 +716,7 @@
         }};
       }
       const safariVideo = video && typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari;
+      if (video) setPoster(el,poster);
       const reparenting = safariVideo && el.isConnected && !slot.moveBefore && !el.paused;
       if (el.isConnected && slot.moveBefore) slot.moveBefore(el,null);
       else slot.append(el);
@@ -567,7 +735,7 @@
         const resume = () => {
           if (retried || listeners.signal.aborted || !active || live !== file || !slot.isConnected ||
               el.parentNode !== slot || document.hidden || !el.paused || el.error || el.ended ||
-              el.src !== url || !current(scope) || !window.hauauPrivateGalleryConnection.owns(scope)) return;
+              originalSource(el) !== url || !current(scope) || !window.hauauPrivateGalleryConnection.owns(scope)) return;
           retried = true;
           el.play().catch(() => {});
         };
@@ -585,23 +753,65 @@
       }
       const restoringFrame = active && saved?.scope === scope && !file.presented;
       if (onFrame) {
+        const picture = initialPicture(el);
+        const checkPixels = safariVideo && active && !file.waitForMotion && !file.presented && macHome(scope);
+        if (safariVideo && !el.poster && active && !preview && !reuse && !returning && !covered &&
+            window.privateHomeAvatar?.() && current(scope)) {
+          const valid = () => !listeners.signal.aborted && active && live === file && !el.error &&
+            el.parentNode === slot && slot.isConnected && current(scope) &&
+            window.hauauPrivateGalleryConnection.owns(scope);
+          finishPoster = coverUntilFrame(file,slot,listeners.signal,valid);
+          if (finishPoster) {
+            const check = () => { if (!valid()) finishPoster(false); };
+            for (const event of ['offline','hashchange','storage','hauau-avatar-viewer','pagehide'])
+              window.addEventListener(event,event==='pagehide' ? () => finishPoster(false) : check,{signal:listeners.signal});
+          }
+        }
         const presented = () => {
-          if (listeners.signal.aborted || el.parentNode !== slot) return;
+          if (ready || listeners.signal.aborted || el.parentNode !== slot) return;
+          if (checkPixels && active && !el.paused && el.requestVideoFrameCallback &&
+              !picture(el.currentTime)) {
+            el.requestVideoFrameCallback(presented);
+            return;
+          }
           ready = true;
           el.style.opacity = '';
+          finishPoster?.(true);
           if (active && globalThis.location && current(scope)) {
             selectedPreview = {scope,key,generation,video,labels,hash:location.hash};
-            trackHome(selectedPreview);
+            trackHome(selectedPreview,url);
           }
           const action = active && saved ? finishForeground(scope,file) : '';
           if (listeners.signal.aborted || el.parentNode !== slot) return;
           onFrame();
           if (action && current(scope)) onAction(action);
         };
+        // A tab switch can discard the frame callback while the authorized
+        // foreground player keeps advancing. A clock tick alone is not enough.
+        if (checkPixels && !restoringFrame && el.requestVideoFrameCallback) {
+          let lastTime;
+          const progress = () => {
+            if (ready || listeners.signal.aborted) return;
+            if (!active || live !== file || !slot.isConnected || el.parentNode !== slot ||
+                document.hidden || el.paused || el.seeking || el.error || el.ended ||
+                originalSource(el) !== url || el.readyState < 2 || !el.videoWidth || !el.videoHeight ||
+                !current(scope) || !window.hauauPrivateGalleryConnection.owns(scope)) {
+              lastTime = undefined;
+              return;
+            }
+            const time = el.currentTime;
+            if (time > lastTime && drawable(el,false)) presented();
+            lastTime = time;
+          };
+          const options = {signal:listeners.signal};
+          el.addEventListener('timeupdate',progress,options);
+          el.addEventListener('seeking',()=>{lastTime=undefined;},options);
+          document.addEventListener?.('visibilitychange',progress,options);
+        }
         // The authorized swipe frame underneath stays visible until this
         // element has actually presented, including a buffered video.
-        if (covered && !reuse && !adopting && !claimed) el.style.opacity = '0';
-        if (!video) el.decode().then(() => {
+        if ((covered || finishPoster) && !reuse && !adopting && !claimed) el.style.opacity = '0';
+        if (!video) (photoReady || el.decode()).then(() => {
           if (listeners.signal.aborted || el.parentNode !== slot) return;
           el.style.opacity = '';
           if (restoringFrame) presented();
@@ -639,10 +849,16 @@
       const action = saved && active && ((reuse && !restoringFrame) || !onFrame) ? finishForeground(scope,file) : '';
       if (video ? el.error : el.complete && !el.naturalWidth) onError();
       if (action && current(scope)) onAction(action);
-    });
-    observer.observe(slot);
-    return foreground => {
-      if (typeof foreground === 'boolean') return setActive(foreground);
+    }
+    if (diskMount && sized()) attach();
+    else observer.observe(slot);
+    return (foreground,nextPoster = poster) => {
+      if (typeof foreground === 'boolean') {
+        if (video && nextPoster !== poster && !listeners.signal.aborted) {
+          setPoster(el,poster = nextPoster);
+        }
+        return setActive(foreground);
+      }
       observer.disconnect();
       if (listeners.signal.aborted) return;
       if (pendingMount?.file === file) pendingMount = null;
@@ -668,6 +884,26 @@
     };
   }
   window.hauauPrivateGalleryStart = {
+    // Safari can clear the outgoing video's surface before replacing the
+    // document. Keep its exact frame in the old slot only, never in storage.
+    holdExitFrame(identity) {
+      const file = live || early;
+      if (!file?.video || document.hidden || !current(file.scope) ||
+          identity !== JSON.stringify([file.scope,file.key,file.generation])) return;
+      const el = file.element;
+      if (!el.isConnected || el.style.opacity === '0' || el.paused || el.error || el.seeking || el.readyState < 2 ||
+          !el.videoWidth || !el.videoHeight || el.videoWidth * el.videoHeight > 3840 * 2160 ||
+          originalSource(el) !== file.url) return;
+      const rect = el.getBoundingClientRect();
+      if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= innerHeight) return;
+      const frame = document.createElement('canvas');
+      frame.width = el.videoWidth;
+      frame.height = el.videoHeight;
+      frame.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;z-index:1;transform:translateZ(0)';
+      frame.getContext('2d').drawImage(el,0,0);
+      el.after(frame);
+      return frame;
+    },
     soundVideo(id) {
       if (live?.video && JSON.parse(live.scope)[3] === id && current(live.scope) &&
           window.hauauPrivateGalleryConnection.owns(live.scope)) return live.element;
@@ -698,6 +934,7 @@
       selectedPreview = file.video && element && typeof WeakRef === 'function'
         ? {...hint,player:new WeakRef(element)} : hint;
       const connection = read(sessionStorage,marker);
+      if (connection?.scope !== file.scope || !file.video) rememberDiskSelection(hint,element);
       if (connection?.scope === file.scope) {
         const previous = connection.homeFile;
         if (previous?.scope === file.scope && previous.hash === location.hash &&
@@ -759,7 +996,16 @@
   for (const event of ['hashchange','storage','offline','hauau-avatar-viewer']) window.addEventListener(event,invalidate);
   window.addEventListener('pagehide',event => {
     const markerData = read(sessionStorage,marker);
-    if (event.persisted || !markerData) return;
+    if (event.persisted) return;
+    // The visible, decoded neighbour can still belong to a spare worker.
+    // Preserve just its identity. Never associate it with the other port.
+    if (selectedPreview?.video && selectedPreview.scope !== markerData?.scope &&
+        typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari &&
+        sameHomeRoute(selectedPreview) && window.privateHomeAvatar?.() && current(selectedPreview.scope)) {
+      rememberDiskSelection(selectedPreview,selectedPreview.player?.deref());
+      return;
+    }
+    if (!markerData) return;
     function visible(file) {
       const el = file?.element;
       if (!el?.isConnected || el.style.opacity === '0') return false;
@@ -806,19 +1052,86 @@
     // lookup: the worker still verifies this login, grant and generation.
     const reloading = performance.getEntriesByType('navigation')[0]?.type === 'reload';
     const age = Date.now() - saved?.at;
-    if (!reloading || !saved?.layout || !saved.labels || saved.hash !== location.hash ||
+    if (!reloading || !saved || saved.hash !== location.hash ||
         !(age >= 0 && age <= 5000) || !current(saved.scope)) saved = null;
+    const diskOnly = saved?.diskOnly === true ? saved : null;
+    if (diskOnly || !saved?.layout || !saved.labels) saved = null;
     if (!saved && reloading) {
       const markerData = read(sessionStorage,marker), last = markerData?.homeFile;
-      if (sameHomeRoute(last) && last?.labels && last.scope === markerData.scope && last.key === markerData.key &&
+      // A neighbouring file can be promoted after its disk-only checkpoint.
+      // Try the live worker only for that same video, never an older selection.
+      const matching = !diskOnly || (diskOnly.video && last?.video && diskOnly.scope === last.scope &&
+        diskOnly.key === last.key && diskOnly.generation === last.generation);
+      if (matching && sameHomeRoute(last) && last?.labels && last.scope === markerData.scope && last.key === markerData.key &&
           last.generation === markerData.generation && current(last.scope)) {
         saved = {...last,name:markerData.name,hash:location.hash,at:Date.now(),layout:{bottom:64}};
       }
     }
+    // Keep only the identity for one speculative generation check. No URL,
+    // secret or profile passes through this hint. The worker may clear saved
+    // on a cold miss before Flutter starts its private access subscriptions.
+    const hint = saved || diskOnly;
+    if (hint?.video === true && macHome(hint.scope)) {
+      const {scope,key,generation} = hint;
+      const [project,uid,login,avatar] = JSON.parse(scope);
+      const account = JSON.stringify({project,uid,login});
+      const eligible = () => macHome(scope) && window.hauauAvatarViewer?.() === account &&
+        !restoredProfile && typeof key === 'string' && key &&
+        typeof generation === 'string' && !!generation;
+      const matches = () => eligible() && !awaitingTransfer;
+      // Reading the identity only reserves layout. Dart also checks the
+      // generation asynchronously. Only the actual claim below wins the
+      // race with an outstanding SDK import, disk read or worker miss.
+      let requested = false;
+      window.hauauPrepareHomeMedia = async (app,loadFunctions) => {
+        delete window.hauauPrepareHomeMedia;
+        try {
+          if (!eligible() || !window.hauauVideoGeneration || !uid || !Number.isSafeInteger(login) ||
+              !avatar || avatar.includes('/') || app.name !== '[DEFAULT]' || app.options.projectId !== project ||
+              !config.options.appId || app.options.appId !== config.options.appId) return;
+          let result, closed = false;
+          const release = () => {
+            closed = true;
+            delete window.hauauTakeHomeMedia;
+            checkAfterMiss = null;
+          };
+          const expiry = setTimeout(release,3000);
+          window.hauauTakeHomeMedia = (target,file,version) => {
+            if (closed || target !== scope || file !== key || version !== generation) return null;
+            clearTimeout(expiry);
+            release();
+            if (!result || !matches()) return null;
+            return result.then(data => matches() ? data : null);
+          };
+          const [sdk,version] = await Promise.all([loadFunctions(),window.hauauVideoGeneration(scope,key)]);
+          if (closed || !sdk || version !== generation || !eligible()) return;
+          const read = sdk.httpsCallable(sdk.getFunctions(app,'us-central1'),'avatarAccess');
+          const issue = () => {
+            checkAfterMiss = null;
+            if (closed || result || !matches()) return;
+            try {
+              result = read({avatarId:avatar,action:'media',key,offset:0,videoCache:true,knownGeneration:generation})
+                .then(response => response.data).catch(() => null);
+            } catch (_) { /* Dart can still perform the check. */ }
+          };
+          if (saved && !requested) checkAfterMiss = issue;
+          else issue();
+        } catch (_) { /* Dart still runs its normal foreground check. */ }
+      };
+      window.hauauTakeHomeDiskHint = (viewer,id) => {
+        if (window.hauauAvatarViewer?.() === undefined) return '';
+        delete window.hauauTakeHomeDiskHint;
+        delete window.hauauPrepareHomeMedia;
+        if (id !== avatar || viewer !== account || !matches()) return '';
+        requested = true;
+        checkAfterMiss?.();
+        return JSON.stringify([scope,key,generation]);
+      };
+    }
     const ownerResume = !!saved && wasOwner(saved.scope);
     const home = !!saved && !!window.privateHomeAvatar?.();
     if (!saved || !window.hauauPrivateGalleryConnection.resume(saved.scope,saved.name,saved.key,saved.generation,
-        resume,ownerResume,ownerResume,home)) {
+        resume,ownerResume,ownerResume,home,home && saved.video === false)) {
       saved = null;
     } else {
       if (home) {

@@ -1,4 +1,5 @@
 import 'owner_storage.dart';
+import 'dart:async';
 import 'dart:io';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/foundation.dart';
@@ -240,6 +241,7 @@ class FirebaseStorageService {
     String fileName = 'video.mp4',
     String? customPath,
     String? revisionId,
+    Future<void>? abort,
     void Function(double progress)? onProgress,
   }) async {
     try {
@@ -264,20 +266,33 @@ class FirebaseStorageService {
       // Content-Type anhand Dateiendung setzen
       final contentType = videoContentType(filePath);
 
-      final uploadTask = ref.putData(
-        bytes,
-        await ref.reserveStorage(
-          bytes.length,
-          SettableMetadata(
-            contentType: contentType,
-            customMetadata: revisionId == null
-                ? null
-                : {'mediaRevision': revisionId},
-          ),
+      var cancelled = false;
+      UploadTask? active;
+      if (abort != null) {
+        unawaited(
+          abort.then((_) async {
+            cancelled = true;
+            try {
+              await active?.cancel();
+            } on FirebaseException {
+              // A transfer may already have finished. The revision is cancelled separately.
+            }
+          }),
+        );
+      }
+      final permit = await ref.reserveStorage(
+        bytes.length,
+        SettableMetadata(
+          contentType: contentType,
+          customMetadata: revisionId == null
+              ? null
+              : {'mediaRevision': revisionId},
         ),
       );
-
+      if (cancelled) return null;
+      final uploadTask = active = ref.putData(bytes, permit);
       final snapshot = await finishUpload(uploadTask, onProgress);
+      if (cancelled) return null;
       debugPrint(
         '✅ uploadVideoBytes Upload abgeschlossen, hole Download-URL...',
       );

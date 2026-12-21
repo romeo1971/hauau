@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Usunięto film",
+  "avatars.details.videosDeleted": "Usunięto filmy",
+  "avatars.details.imageDeleted": "Usunięto zdjęcie",
+  "avatars.details.imagesDeleted": "Usunięto zdjęcia",
+  "avatars.details.keepPhoto": "Awatar wymaga co najmniej jednego zdjęcia profilowego.",
   "payment.cards": "Zapisane karty",
   "payment.hint": "Opcjonalnie dla szybszych płatności bez ponownego wpisywania danych karty",
   "payment.add": "Dodaj kartę",

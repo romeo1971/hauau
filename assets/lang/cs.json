@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Video bylo úspěšně smazáno",
+  "avatars.details.videosDeleted": "Videa byla úspěšně smazána",
+  "avatars.details.imageDeleted": "Obrázek byl úspěšně smazán",
+  "avatars.details.imagesDeleted": "Obrázky byly úspěšně smazány",
+  "avatars.details.keepPhoto": "Avatar potřebuje alespoň jednu profilovou fotku.",
   "payment.cards": "Uložené karty",
   "payment.hint": "Volitelné pro rychlejší platbu bez opětovného zadání karty",
   "payment.add": "Přidat kartu",

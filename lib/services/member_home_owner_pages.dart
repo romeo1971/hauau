@@ -290,6 +290,15 @@ Iterable<String> _memberHomeIds(
   }
 }
 
+/// Put the entry card at page zero without changing the order of the rest.
+/// Only reorder rows already present in this access-checked window.
+List<T> homeEntryFirst<T>(List<T> rows, String? entry, String Function(T) id) {
+  if (entry == null || rows.length < 2) return rows;
+  final index = rows.indexWhere((row) => id(row) == entry);
+  if (index <= 0) return rows;
+  return [rows[index], ...rows.take(index), ...rows.skip(index + 1)];
+}
+
 /// Ask for gallery metadata only in the same swipe slots used by media warmup.
 /// Pending IDs establish order only. The visible deck still requires grants.
 Iterable<String> memberHomeNeighborIds(
@@ -298,11 +307,16 @@ Iterable<String> memberHomeNeighborIds(
   Iterable<String> favorites,
   String? selected, {
   bool preferPrevious = false,
+  String? entry,
 }) {
   final origin = selected ?? directory.firstOrNull?.id;
   final nearby = <String>[];
   var index = -1;
-  for (final id in _memberHomeIds(directory, owned, favorites)) {
+  final ids = _memberHomeIds(directory, owned, favorites);
+  final ordered = entry == null
+      ? ids
+      : homeEntryFirst(ids.toList(), entry, (id) => id);
+  for (final id in ordered) {
     if (index < 0 && (id == origin || origin == null)) index = nearby.length;
     nearby.add(id);
     if (index >= 0 && nearby.length - index > feedHeroLookahead) break;

@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Το βίντεο διαγράφηκε με επιτυχία",
+  "avatars.details.videosDeleted": "Τα βίντεο διαγράφηκαν με επιτυχία",
+  "avatars.details.imageDeleted": "Η εικόνα διαγράφηκε με επιτυχία",
+  "avatars.details.imagesDeleted": "Οι εικόνες διαγράφηκαν με επιτυχία",
+  "avatars.details.keepPhoto": "Το άβαταρ χρειάζεται τουλάχιστον μία φωτογραφία προφίλ.",
   "payment.cards": "Αποθηκευμένες κάρτες",
   "payment.hint": "Προαιρετικά για πληρωμές χωρίς νέα εισαγωγή κάρτας",
   "payment.add": "Προσθήκη κάρτας",

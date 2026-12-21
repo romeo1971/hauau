@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "వీడియో తొలగించబడింది",
+  "avatars.details.videosDeleted": "వీడియోలు తొలగించబడ్డాయి",
+  "avatars.details.imageDeleted": "చిత్రం తొలగించబడింది",
+  "avatars.details.imagesDeleted": "చిత్రాలు తొలగించబడ్డాయి",
+  "avatars.details.keepPhoto": "అవతార్‌కు కనీసం ఒక ప్రొఫైల్ ఫోటో అవసరం.",
   "payment.cards": "సేవ్ చేసిన కార్డులు",
   "payment.hint": "వేగంగా చెల్లించడానికి కావాలంటే కార్డు వివరాలు సేవ్ చేయండి",
   "payment.add": "కార్డు జోడించండి",

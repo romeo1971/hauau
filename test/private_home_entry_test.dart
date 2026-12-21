@@ -46,7 +46,7 @@ import 'package:sunriza26/screens/favorites_screen.dart' show FavoritesScreen;
 import 'package:sunriza26/models/avatar_data.dart';
 import 'package:sunriza26/services/public_avatar_service.dart';
 import 'package:sunriza26/screens/private_avatar_screen.dart'
-    show PrivateAvatarScreen;
+    show PrivateAvatarScreen, HomeDiskCheck;
 import 'package:sunriza26/screens/user_profile_public_screen.dart';
 import 'package:sunriza26/screens/user_profile_screen.dart';
 import 'package:sunriza26/services/auth_service.dart';
@@ -617,6 +617,47 @@ class _DelayedTranslations extends LocalizationService {
 }
 
 void main() {
+  test(
+    'private Home overlaps validation and consumes only its exact disk generation once',
+    () async {
+      final check = HomeDiskCheck();
+      addTearDown(check.clear);
+      final reply = Completer<Map<String, dynamic>>();
+      var calls = 0;
+      check.start(('viewer-version', 'key', '1'), () {
+        calls++;
+        return reply.future;
+      });
+      expect(calls, 1);
+      expect(check.pendingFor('viewer-version', 'key'), isTrue);
+      expect(check.pendingFor('other', 'key'), isFalse);
+      expect(check.pendingFor('viewer-version', 'other'), isFalse);
+      expect(check.take('other', 'key', '1'), isNull);
+      expect(check.take('viewer-version', 'other', '1'), isNull);
+      expect(check.take('viewer-version', 'key', '2'), isNull);
+      Future<Map<String, dynamic>> fallback() async {
+        calls++;
+        return {'fallback': true};
+      }
+
+      final pending = check.resolve('viewer-version', 'key', '1', fallback);
+      expect(check.pendingFor('viewer-version', 'key'), isFalse);
+      expect(check.take('viewer-version', 'key', '1'), isNull);
+      reply.complete({'unchanged': true});
+      expect(await pending, {'unchanged': true});
+      expect(calls, 1);
+      check.start((
+        'viewer-version',
+        'key',
+        '1',
+      ), () async => throw StateError('offline'));
+      expect(await check.resolve('viewer-version', 'key', '1', fallback), {
+        'fallback': true,
+      });
+      expect(calls, 2);
+    },
+  );
+
   test('only the explicit admin user view resumes Home for the same login', () {
     const owner = (project: 'dev', uid: 'principal', login: 1000);
     const later = (project: 'dev', uid: 'principal', login: 2000);

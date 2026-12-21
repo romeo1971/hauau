@@ -31,8 +31,9 @@ typedef ProfileVideoClip = ({
 
 /// Select a profile clip, using the downloaded source for browser exports.
 class ProfileVideoClipDialog extends StatefulWidget {
-  const ProfileVideoClipDialog.picked(this.file, {super.key})
+  const ProfileVideoClipDialog.picked(this.file, {super.key, this.setup = true})
     : url = null,
+      localPath = null,
       preview = null,
       initialStartMs = null,
       initialEndMs = null,
@@ -41,6 +42,8 @@ class ProfileVideoClipDialog extends StatefulWidget {
   const ProfileVideoClipDialog.stored(
     this.url, {
     super.key,
+    this.localPath,
+    this.setup = true,
     this.preview,
     this.initialStartMs,
     this.initialEndMs,
@@ -52,8 +55,10 @@ class ProfileVideoClipDialog extends StatefulWidget {
   final void Function(int start, int end)? onRangeChanged;
   final VoidCallback? onRangeCommitted;
   final PlatformFile? file;
+  final bool setup;
   final web.ProfileClipPreview? preview;
   final String? url;
+  final Future<String>? localPath;
   static const limit = ProfileVideoExport.maxDuration;
 
   @override
@@ -64,7 +69,10 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
   final _trimmer = Trimmer();
   late final Future<void> _ready = _load();
   String? _sourceBlob;
+  Uint8List? _pickedBytes;
   late final _browserPreview = widget.preview ?? web.ProfileClipPreview();
+  final _abort = Completer<void>();
+  Future<String>? _download;
   int? _preparationPercent;
   int? _exportPercent;
   Directory? _temp;
@@ -83,17 +91,22 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
       final buffer = BytesBuilder(copy: false);
       if (picked.bytes == null) {
         await for (final chunk in picked.readStream!) {
+          if (!mounted || _abort.isCompleted) return;
           buffer.add(chunk);
         }
       }
       if (!mounted) return;
+      _pickedBytes = picked.bytes ?? buffer.takeBytes();
       path = XFile.fromData(
-        picked.bytes ?? buffer.takeBytes(),
+        _pickedBytes!,
         mimeType: FirebaseStorageService.videoContentType(picked.name),
       ).path;
       _sourceBlob = path;
     } else if (picked != null) {
       path = picked.path!;
+    } else if (widget.localPath != null) {
+      path = await widget.localPath!;
+      if (!mounted || _abort.isCompleted) return;
     } else if (kIsWeb) {
       path = widget.url!;
     } else {
@@ -112,20 +125,43 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
       }
     }
     if (kIsWeb) {
-      path = await _browserPreview.prepare(path, (percent) {
+      final download = _download = _browserPreview.prepare(path, (percent) {
         if (mounted && _preparationPercent != percent) {
           setState(() => _preparationPercent = percent);
         }
       });
-      if (!mounted) return;
+      path = await download;
+      if (!mounted || _abort.isCompleted) return;
     }
-    await _trimmer.loadVideo(videoPath: path);
-    if (!mounted) return;
-    _duration = _trimmer.videoPlayerController!.value.duration.inMilliseconds;
+    await _trimmer
+        .loadVideo(videoPath: path)
+        .timeout(const Duration(seconds: 15));
+    if (!mounted || _abort.isCompleted) return;
+    final playerDuration = _trimmer.videoPlayerController!.value.duration;
+    _duration = (playerDuration.inMicroseconds / 1000).ceil();
+    if (_pickedBytes case final bytes?) {
+      _duration = math.max(
+        _duration,
+        ProfileVideoExport.sourceDurationMs(bytes) ?? 0,
+      );
+    }
     if (_duration <= 0) throw const FormatException('Video');
     _end = math
         .min(_duration, ProfileVideoClipDialog.limit.inMilliseconds)
         .toDouble();
+    if (picked != null &&
+        !widget.setup &&
+        ProfileVideoExport.acceptsDuration(_duration)) {
+      // Short clips need no edit. Keep the existing native file upload streaming.
+      Navigator.pop(context, (
+        startMs: 0,
+        endMs: _duration,
+        wholeVideo: true,
+        bytes: _pickedBytes,
+        name: picked.name,
+      ));
+      return;
+    }
     if (widget.initialStartMs case final int start) {
       _start = start.clamp(0, _duration - 1).toDouble();
       _end =
@@ -161,13 +197,16 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
     });
     try {
       await _trimmer.videoPlayerController!.pause();
+      if (!mounted || _abort.isCompleted) return;
       final whole = start == 0 && end == _duration;
       final picked = widget.file;
       Uint8List? bytes;
       var durationMs = end - start;
       String? name = picked?.name;
       if (whole && picked != null) {
-        bytes = await XFile(_trimmer.currentVideoPath!).readAsBytes();
+        bytes =
+            _pickedBytes ??
+            await XFile(_trimmer.currentVideoPath!).readAsBytes();
         if (!ProfileMedia.acceptsGuideVideo(bytes.length)) {
           throw const FormatException('≤ 50 MB');
         }
@@ -178,6 +217,7 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
             endMs: end,
             encode: (cutoff) async {
               if (kIsWeb) {
+                if (_abort.isCompleted) throw StateError('Editor closed');
                 if (picked != null) name = p.setExtension(picked.name, '.mp4');
                 return web.cutProfileVideo(
                   _trimmer.currentVideoPath!,
@@ -189,6 +229,7 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
                       setState(() => _exportPercent = percent);
                     }
                   },
+                  abort: _abort.future,
                 );
               }
               String? exported;
@@ -224,7 +265,7 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
           if (picked != null) rethrow;
         }
       }
-      if (mounted) {
+      if (mounted && !_abort.isCompleted) {
         Navigator.pop(context, (
           startMs: start,
           endMs: start + durationMs,
@@ -265,12 +306,18 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
 
   @override
   void dispose() {
+    _cancelExport();
     _trimmer.dispose();
     if (widget.preview == null) _browserPreview.dispose();
     if (_sourceBlob != null) web.releaseVideoBlob(_sourceBlob!);
     final temp = _temp;
     if (temp != null) unawaited(temp.delete(recursive: true));
     super.dispose();
+  }
+
+  void _cancelExport() {
+    if (!_abort.isCompleted) _abort.complete();
+    if (_download case final request?) _browserPreview.cancelPending(request);
   }
 
   @override
@@ -287,7 +334,10 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
     }
 
     return PopScope(
-      canPop: !_saving,
+      canPop: !_saving || kIsWeb,
+      onPopInvokedWithResult: (popped, _) {
+        if (popped) _cancelExport();
+      },
       child: Dialog(
         backgroundColor: Colors.black,
         insetPadding: const EdgeInsets.all(12),
@@ -301,12 +351,16 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
                   children: [
                     Expanded(
                       child: Text(
-                        '2/2 · ${loc.t('avatars.setup.video')}',
+                        widget.setup
+                            ? '2/2 · ${loc.t('avatars.setup.video')}'
+                            : loc.t('avatars.setup.video'),
                         style: Theme.of(context).textTheme.titleLarge,
                       ),
                     ),
                     CloseButton(
-                      onPressed: _saving ? null : () => Navigator.pop(context),
+                      onPressed: _saving && !kIsWeb
+                          ? null
+                          : () => Navigator.pop(context),
                     ),
                   ],
                 ),

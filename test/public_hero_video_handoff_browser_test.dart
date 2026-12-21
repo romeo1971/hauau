@@ -7,6 +7,7 @@ import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:ui_web' as ui_web;
 
+import 'package:flutter/material.dart' show MaterialApp;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +15,7 @@ import 'package:sunriza26/screens/private_avatar_screen.dart';
 import 'package:sunriza26/web/guest_reload_video_web.dart';
 import 'package:sunriza26/web/avatar_start_slot_web.dart';
 import 'package:sunriza26/widgets/community_surface_web.dart';
+import 'package:sunriza26/widgets/vertical_media_feed.dart';
 import 'package:sunriza26/web/private_gallery_surface_web.dart';
 import 'package:sunriza26/web/web_helpers.dart' as platform;
 import 'package:web/web.dart' as web;
@@ -60,6 +62,105 @@ void expectOriginal(web.HTMLVideoElement video, web.HTMLElement slot) {
 }
 
 void main() {
+  for (final safari in [true, false]) {
+    testWidgets('native Home release after a late frame (Safari $safari)', (
+      tester,
+    ) async {
+      // Plain cards isolate the pager from video, posters and decoding.
+      ui_web.debugOverridePlatformViewRegistry(_VideoSlotRegistry());
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        (_) async => null,
+      );
+      const bind = 'hauauBindHomeScroll';
+      final saved = globalContext[bind];
+      late JSFunction move, release;
+      globalContext[bind] = ((JSObject slot, JSFunction drag, JSFunction end) {
+        move = drag;
+        release = end;
+        return (() {}).toJS;
+      }).toJS;
+      final pages = PageController(initialPage: 1);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+        ui_web.debugOverridePlatformViewRegistry(null);
+        if (saved == null) {
+          globalContext.delete(bind.toJS);
+        } else {
+          globalContext[bind] = saved;
+        }
+        pages.dispose();
+      });
+      var index = 1;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (_, update) => AvatarMediaPages(
+              controller: pages,
+              index: index,
+              itemCount: 4,
+              nativeHomeScroll: true,
+              homeWheelInput: true,
+              paintWheelNeighbors: safari,
+              pageKey: (i) => ValueKey(i),
+              onSettled: (next) => update(() => index = next),
+              itemBuilder: (_, i) =>
+                  ColoredBox(color: Color(0xff000000 + i * 0x404040)),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      void drag(double pixels) => move.callAsFunction(null, pixels.toJS);
+      Future<void> lift(bool quick) async {
+        release.callAsFunction(null, quick.toJS);
+        await tester.pump();
+      }
+
+      final height = pages.position.viewportDimension;
+      drag(6);
+      expect(pages.position.pixels, closeTo(height + 6, .01));
+      await lift(true);
+      await tester.pump(const Duration(milliseconds: 90));
+      if (!safari) {
+        expect(pages.page, 2);
+        return;
+      }
+      expect(pages.page, inExclusiveRange(1 + 6 / height, 1.3));
+      final partial = pages.position.pixels;
+      drag(5);
+      expect(pages.position.pixels, closeTo(partial + 5, .01));
+      await lift(true);
+      await tester.pumpAndSettle(const Duration(milliseconds: 16));
+      expect(pages.page, 3);
+      expect(index, 3);
+
+      drag(-height * .49);
+      await tester.pump(const Duration(seconds: 2));
+      expect(pages.page, closeTo(2.51, .001));
+      await lift(false);
+      await tester.pumpAndSettle(const Duration(milliseconds: 16));
+      expect(pages.page, 3);
+      drag(-height * .5);
+      await lift(false);
+      await tester.pump(const Duration(milliseconds: 90));
+      expect(pages.page, inExclusiveRange(2, 2.5));
+      await tester.pumpAndSettle(const Duration(milliseconds: 16));
+      expect(pages.page, 2);
+
+      drag(-6);
+      await lift(true);
+      await tester.pump(const Duration(milliseconds: 16));
+      final reversing = pages.position.pixels;
+      drag(4);
+      expect(pages.position.pixels, closeTo(reversing + 4, .01));
+      await lift(true);
+      await tester.pumpAndSettle(const Duration(milliseconds: 16));
+      expect(pages.page, 2);
+    });
+  }
+
   test(
     'a list hands off the decoded selected photo while the grant is current',
     () async {

@@ -1,4 +1,5 @@
 import * as admin from 'firebase-admin';
+import {FieldValue as fields, Timestamp} from 'firebase-admin/firestore';
 import {HttpsError,onCall} from 'firebase-functions/v2/https';
 import {onObjectDeleted,onObjectFinalized} from 'firebase-functions/v2/storage';
 import {createHash} from 'node:crypto';
@@ -19,7 +20,6 @@ const store=(uid:string)=>admin.firestore().collection('ownerStorage').doc(uid);
 const hash=(path:string)=>createHash('sha256').update(path).digest('hex');
 const fileRef=(key:string)=>admin.firestore().collection('ownerStorageObjects').doc(key);
 const validId=(id:unknown):id is string=>typeof id==='string'&&id.length>0&&id.length<=512&&!id.includes('/')&&id!=='.'&&id!=='..';
-const fields=admin.firestore.FieldValue;
 
 // Storage rules must spend their two document reads on ownership and the
 // permit (or on canonical and legacy ownership). Revoke all copies in the
@@ -49,9 +49,9 @@ export async function revokeOwnerStorageWrites(tx:FirebaseFirestore.Transaction,
     collect(db.doc('users/'+uid).collection('avatars').where('userId','==',uid).select('id','deleting'),row=>{
       if(row.id===row.get('id') && row.get('deleting')!==true)changes.push([row.ref,{deleting:true}]);
     }),
-    collect(root.collection('reservations').where('writeUntil','>',admin.firestore.Timestamp.now()).select('writeUntil'),row=>{
+    collect(root.collection('reservations').where('writeUntil','>',Timestamp.now()).select('writeUntil'),row=>{
       // Keep quota and token for late finalization and inventory accounting.
-      changes.push([row.ref,{writeUntil:admin.firestore.Timestamp.fromMillis(0)}]);
+      changes.push([row.ref,{writeUntil:Timestamp.fromMillis(0)}]);
     }),
     pending('galleryUploads','storagePermit'),
     pending('mediaRevisionJobs','storagePermits'),
@@ -192,7 +192,7 @@ export async function reserveHeroReplacement(tx:FirebaseFirestore.Transaction,ui
   if(!hold && !additional)return;
   tx.set(holds.doc(key),{path,size,additional,token,uid,ownerUid:uid,issuedAt:fields.serverTimestamp(),
     heroReplacement:true,renewedToken:hold?.get('heroReplacement')===true,
-    writeUntil:admin.firestore.Timestamp.now(),
+    writeUntil:Timestamp.now(),
     until:Date.now()+8*86400000});
   tx.set(root,{reservationRevision:fields.increment(1)},{merge:true});
 }
@@ -255,7 +255,7 @@ export const reserveOwnerStorage=onCall({region:'us-central1',timeoutSeconds:300
     if(additional>0 && Number(usage.get('bytes')??0)+reserved+additional>galleryCapacity(usage.data()))
       throw new HttpsError('resource-exhausted','Storage quota reached.');
     const token:string=(hero ? intent?.get('storagePermit.token') : null)??prior.get('token')??root.collection('tokens').doc().id;
-    const now=Date.now(),writeUntil=admin.firestore.Timestamp.fromMillis(now+60*60*1000);
+    const now=Date.now(),writeUntil=Timestamp.fromMillis(now+60*60*1000);
     const renewedToken=token===prior.get('token') || (hero && token===intent?.get('storagePermit.token'));
     tx.set(ref,{path,size,additional,token,uid,ownerUid:uid,renewedToken,
       issuedAt:fields.serverTimestamp(),writeUntil,until:now+8*86400000});

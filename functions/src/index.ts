@@ -27,6 +27,7 @@ import * as os from 'os';
 import { randomUUID } from 'crypto';
 import * as path from 'path';
 import sharp from 'sharp';
+import {uploadVideoPoster} from './videoPoster';
 import { applyAudioThumbnail, createAudioWaveform } from './audioWaveform';
 import { cleanupDeletedMedia, cleanupDeletedAsset, cleanupDeletedObject, cleanupRevisionJob, cleanupCancelledGalleryUpload, resolveAbandonedGalleryUpload, reconcileGalleryUploads } from './mediaDeletion';
 import { attachVideoPoster, mediaDocuments, needsVideoPoster, publishImageThumbnail, repairDocumentThumbs, repairOriginalName,
@@ -541,7 +542,7 @@ async function createVideoThumbFromFirstFrame(snapshot: FirebaseFirestore.Docume
   const selectedFrame = path.join(tmpDir, `${mediaId}_${random}_thumb.jpg`);
   
   const dest = `avatars/${avatarId}/videos/thumbs/${mediaId}_${random}.jpg`;
-  let signed: string;
+  let thumbUrl: string;
   let aspectRatio: number;
   try {
     const res = await fetch(videoUrl);
@@ -549,19 +550,13 @@ async function createVideoThumbFromFirstFrame(snapshot: FirebaseFirestore.Docume
     await pipeline(res.body,fs.createWriteStream(src));
     const frame = await decodePoster(src,selectedFrame);
     aspectRatio = frame.width/frame.height;
-    await bucket.upload(selectedFrame, {
-      destination: dest,
-      preconditionOpts: {ifGenerationMatch: 0},
-      contentType: 'image/jpeg',
-      metadata: { cacheControl: 'public,max-age=31536000,immutable' },
-    });
-    [signed] = await bucket.file(dest).getSignedUrl({ action: 'read', expires: Date.now() + 365 * 24 * 3600 * 1000 });
+    ({thumbUrl} = await uploadVideoPoster(bucket, selectedFrame, dest));
   } finally {
     try { fs.unlinkSync(src); } catch {}
     try { fs.unlinkSync(selectedFrame); } catch {}
   }
   
-  const attached = await attachVideoPoster(snapshot, signed, aspectRatio, bucket.name);
+  const attached = await attachVideoPoster(snapshot, thumbUrl, aspectRatio, bucket.name);
   if (!attached) await bucket.file(dest).delete({ignoreNotFound:true});
   return attached;
 }
@@ -678,7 +673,7 @@ export const onMediaCreateSetVideoThumb = functions
     try {
       if (ctx.params.collectionId === 'videos') await createVideoThumbFromFirstFrame(snap);
     } catch (e) {
-      console.warn('onMediaCreateSetVideoThumb error');
+      console.warn('onMediaCreateSetVideoThumb error', {code: (e as NodeJS.ErrnoException)?.code ?? 'internal'});
     }
   });
 

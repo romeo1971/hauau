@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Matagumpay na nabura ang video",
+  "avatars.details.videosDeleted": "Matagumpay na nabura ang mga video",
+  "avatars.details.imageDeleted": "Matagumpay na nabura ang larawan",
+  "avatars.details.imagesDeleted": "Matagumpay na nabura ang mga larawan",
+  "avatars.details.keepPhoto": "Kailangan ng avatar ng kahit isang larawan sa profile.",
   "payment.cards": "Mga naka-save na card",
   "payment.hint": "Opsyonal para makabayad nang hindi inuulit ang detalye ng card",
   "payment.add": "Magdagdag ng card",

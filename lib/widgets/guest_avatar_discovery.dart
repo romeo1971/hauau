@@ -135,8 +135,8 @@ class GuestAvatarDiscovery {
     return url == null || url.isEmpty ? null : NetworkImage(url);
   }
 
-  // The Home rail has a separate portrait. Its hidden gallery should only
-  // request a full original on a photo selection or playback fallback.
+  // The Home rail has a separate portrait. Video neighbors do not need
+  // a full gallery original.
   bool needsGalleryPhoto(AvatarData row, {required bool photos}) =>
       !memberHome ||
       row.isPublic != true ||
@@ -153,6 +153,14 @@ class GuestAvatarDiscovery {
     }
     return NetworkImage(_poster(url, scope: browserScope));
   }
+
+  // A pending download is not a frame. Only drop the outgoing video early
+  // when the same provider as the Image can paint synchronously.
+  bool hasDecodedPhoto(String? url) =>
+      url != null &&
+      PaintingBinding.instance.imageCache
+          .statusForKey(fullPhoto(url))
+          .keepAlive;
 
   String portrait(AvatarData avatar, String url) {
     final previous = _portraitSources[avatar];

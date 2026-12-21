@@ -13,11 +13,16 @@ class PrivateHomeNeighbor {
   String? _visible;
   final _galleries = <String, ({Object grant, Map<String, dynamic> data})>{};
 
-  void select(Iterable<String> ids, {String? visible}) {
+  void select(
+    Iterable<String> ids, {
+    String? visible,
+    Iterable<String> retain = const [],
+  }) {
     _neighbors = ids.take(feedHeroLookahead).toSet();
     _visible = visible;
     _galleries.removeWhere(
-      (id, _) => id != visible && !_neighbors.contains(id),
+      (id, _) =>
+          id != visible && !_neighbors.contains(id) && !retain.contains(id),
     );
   }
 
@@ -148,12 +153,14 @@ class PrivateFavoriteAccess {
   // Tab-local, unique across subscriptions as well as revisions.
   static int _nextMediaProof = 0;
   int _mediaProof = 0;
+  Future<Map<String, dynamic>>? _openingGallery;
   PrivateGalleryFileCheck? _checkedFile;
   Timer? _retry;
   int _retrySeconds = 1;
 
   void _changed() {
     _revision++;
+    _openingGallery = null;
     _mediaProof = ++_nextMediaProof;
     _checkedFile = null;
     for (final window in _neighbors) {
@@ -289,6 +296,40 @@ class PrivateFavoriteAccess {
       if (gallery != null) return gallery;
     }
     return null;
+  }
+
+  /// A preview and its foreground card can request the same JPEG-bearing
+  /// gallery in one frame. Only share a read within one live grant.
+  static Future<Map<String, dynamic>> openGallery(
+    OwnerLogin owner,
+    String id,
+    Object? grant,
+    Future<Map<String, dynamic>> Function() open,
+  ) async {
+    final entry = _active[(owner, id)];
+    if (entry == null ||
+        grant == null ||
+        grant != confirmedGrant(owner, id) ||
+        currentOwnerLogin() != owner ||
+        web.browserIsOffline) {
+      return open();
+    }
+    final cached = confirmedGallery(owner, id);
+    if (cached != null) return cached;
+    final pending = entry._openingGallery ??= open();
+    try {
+      final gallery = await pending;
+      if (currentOwnerLogin() != owner ||
+          confirmedGrant(owner, id) != grant ||
+          web.browserIsOffline) {
+        throw StateError('Gallery grant changed');
+      }
+      rememberGallery(owner, id, grant, gallery);
+      return gallery;
+    } finally {
+      if (identical(entry._openingGallery, pending))
+        entry._openingGallery = null;
+    }
   }
 
   static void rememberGallery(

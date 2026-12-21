@@ -265,9 +265,27 @@ test('social account documents stay private even if connected while canonical li
   }
 });
 
+test('profile allows zero videos, permits any one remaining photo and protects the last one', async () => {
+  const id='profile-selection', path='avatars/'+id;
+  const photos=['one','two','three'].map(name=>'https://example.test/'+name+'.jpg');
+  const videos=['one','two'].map(name=>'https://example.test/'+name+'.mp4');
+  const list=urls=>({arrayValue:{values:urls.map(stringValue=>({stringValue}))}});
+  const write=(images,clips)=>writeAsOwner({update:{name:restName(path),fields:{
+    ...restFields({id,userId:owner.uid,firstName:'Profile',createdAt:1,updatedAt:2,isPublic:true}),
+    imageUrls:list(images),videoUrls:list(clips),
+  }}});
+  assert.equal((await write([],videos)).status,403);
+  assert.equal((await write(photos,videos)).status,200);
+  assert.equal((await write(photos,[])).status,200);
+  assert.deepEqual((await db.doc(path).get()).get('videoUrls'),[]);
+  assert.equal((await write([photos[2]],[])).status,200);
+  assert.equal((await write([],[])).status,403);
+  assert.deepEqual((await db.doc(path).get()).get('imageUrls'),[photos[2]]);
+});
+
 test('owners publish without Premium; visitors read server chat messages only with a completed Circle and active owner term', async () => {
   const id='premium-draft', path='avatars/'+id;
-  const data={id,userId:reader.uid,firstName:'Draft',createdAt:1,updatedAt:1};
+  const draft={id,userId:reader.uid,firstName:'Draft',createdAt:1,updatedAt:1};
   const {avatarAccess}=local('./lib/avatarAccess');
   const visibility=async visible=>{
     const result=await avatarAccess.run({auth:{uid:reader.uid,token:{firebase:{sign_in_provider:'anonymous'}}},
@@ -277,7 +295,12 @@ test('owners publish without Premium; visitors read server chat messages only wi
     assert.equal(avatar.get('isPublic'),visible);
     return avatar.get('publicationEpoch');
   };
+  assert.equal(await status(reader,'PATCH',path,{...draft,isPublic:true}),403);
+  assert.equal(await status(reader,'PATCH',path,draft),200);
+  await assert.rejects(visibility(true),{code:'failed-precondition'});
+  const data={...draft,avatarImageUrl:'https://example.test/hero.jpg'};
   assert.equal(await status(reader,'PATCH',path,data),200);
+  assert.equal(await status(reader,'PATCH',path,draft),403);
   assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true}),403);
   assert.equal(await status(reader,'PATCH',path,{...data,publicationEpoch:1}),403);
   const first=await visibility(true);
@@ -294,6 +317,7 @@ test('owners publish without Premium; visitors read server chat messages only wi
   const term=db.doc('ownerStorage/'+reader.uid);
   await term.set({plan:'month',paidUntil:Date.now()+60000});
   const profile={...data,isPublic:true,publicationEpoch,firstName:'Edited',updatedAt:Date.now()};
+  assert.equal(await status(reader,'PATCH',path,{...profile,avatarImageUrl:'  '}),403);
   assert.equal(await status(reader,'PATCH',path,profile),200);
   assert.equal((await db.doc(path).get()).get('firstName'),'Edited');
   await db.doc(path+'/social_updates/current').set({revision:new Date()});

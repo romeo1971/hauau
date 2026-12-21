@@ -59,7 +59,7 @@ html = html.replace("<!-- hauau-first-feed-controls -->",
     f'<script>(() => {{{paint}\nwindow.hauauFirstPanel = {{paintFeedRail, fitFeedCaption}};}})();</script>')
 # Register the returning video's first-paint guard in the head. Inline its two
 # small helpers so a new guest can still paint without an extra blocking request.
-for script in ("avatar-playback-v1.js", "hero-sound.js", "private-gallery-cache.js",
+for script in ("avatar-playback-v1.js", "hero-sound.js", "home-video.js", "private-gallery-cache.js",
                "private-gallery-start.js", "hero-media-start.js"):
     source = (output / script).read_text()
     tag = rf'<script src="{re.escape(script)}(?:\?[^"]*)?"></script>'

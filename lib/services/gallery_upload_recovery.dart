@@ -11,6 +11,7 @@ import 'media_service.dart';
 import 'media_rights.dart';
 import 'owner_start_session.dart';
 import 'profile_media_update.dart';
+import 'profile_video_export.dart';
 
 /// Only explicitly reserved uploads can be recovered. An empty media slot alone
 /// is never evidence that the owner wants to recreate a deleted document.
@@ -88,12 +89,14 @@ class GalleryUploadRecovery {
     String checksum, {
     String? guidePhotoBefore,
     bool convertHero = false,
+    bool fullProfileVideo = false,
   }) async {
     _checkOwner();
     for (final doc in (await _pending()).docs) {
       final row = doc.data();
       if (row['profile'] == true &&
           (row['convertHero'] == true) == convertHero &&
+          (row['fullProfileVideo'] == true) == fullProfileVideo &&
           row['guidePhotoBefore'] == guidePhotoBefore &&
           row['rightsReceipt'] == doc.id &&
           row['type'] == type.name &&
@@ -132,11 +135,17 @@ class GalleryUploadRecovery {
     required MediaRights rights,
     bool profile = false,
     bool convertHero = false,
+    bool fullProfileVideo = false,
     String? guidePhotoBefore,
   }) async {
     _checkOwner();
     if (convertHero && (!profile || upload.type != AvatarMediaType.video)) {
       throw StateError('Expected a new profile video');
+    }
+    if (profile &&
+        upload.type == AvatarMediaType.video &&
+        !ProfileVideoExport.acceptsDuration(draft.durationMs)) {
+      throw const FormatException('Hero video');
     }
     final job = _jobs.doc(upload.id);
     final target = MediaService()
@@ -151,6 +160,7 @@ class GalleryUploadRecovery {
             current['rightsReceipt'] == upload.id &&
             (current['profile'] == true) == profile &&
             (current['convertHero'] == true) == convertHero &&
+            (current['fullProfileVideo'] == true) == fullProfileVideo &&
             current['guidePhotoBefore'] == guidePhotoBefore &&
             current['storagePath'] == upload.storagePath &&
             current['byteLength'] == size &&
@@ -185,6 +195,7 @@ class GalleryUploadRecovery {
         'state': 'pending',
         if (profile) 'profile': true,
         if (convertHero) 'convertHero': true,
+        if (fullProfileVideo) 'fullProfileVideo': true,
         'guidePhotoBefore': ?guidePhotoBefore,
         'ownerUid': ownerUid,
         'bucket': _storage.bucket,
@@ -375,6 +386,10 @@ class GalleryUploadRecovery {
         return null;
       }
       if (pending['profile'] == true) {
+        if (upload.type == AvatarMediaType.video &&
+            !ProfileVideoExport.acceptsDuration(media.durationMs)) {
+          throw const FormatException('Hero video');
+        }
         final avatar = target.parent.parent!;
         final fields = (await tx.get(avatar)).data();
         if (fields == null ||
@@ -590,6 +605,15 @@ class GalleryUploadRecovery {
           continue;
         }
         final hero = convertHero ? await finishHeroMp4(upload) : null;
+        // A pre-limit reservation without a verified length must not publish
+        // a long original on reload. Leave it available for explicit re-selection.
+        if (profileOnly &&
+            type == AvatarMediaType.video &&
+            !ProfileVideoExport.acceptsDuration(
+              hero?.durationMs ?? row['durationMs'],
+            )) {
+          continue;
+        }
         final url = hero?.url ?? await ref.getDownloadURL();
         if (currentOwnerLogin() != login) break;
         final media = AvatarMedia.fromMap({

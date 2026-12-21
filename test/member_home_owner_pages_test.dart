@@ -48,7 +48,7 @@ void main() {
           'd',
           preferPrevious: true,
         ),
-        ['f', 'c', 'z', 'favorite-outside-window'],
+        ['f', 'c', 'z'],
       );
       window.select(next, visible: 'a');
       final calls = <String, bool>{};

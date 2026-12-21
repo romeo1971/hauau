@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "A videó sikeresen törölve",
+  "avatars.details.videosDeleted": "A videók sikeresen törölve",
+  "avatars.details.imageDeleted": "A kép sikeresen törölve",
+  "avatars.details.imagesDeleted": "A képek sikeresen törölve",
+  "avatars.details.keepPhoto": "Az avatárhoz legalább egy profilkép szükséges.",
   "payment.cards": "Mentett kártyák",
   "payment.hint": "Opcionális gyorsabb fizetés a kártyaadatok újbóli megadása nélkül",
   "payment.add": "Kártya hozzáadása",

@@ -11,6 +11,7 @@ import 'gallery_session_cache.dart';
 import 'avatar_info_draft.dart';
 import 'playlist_cover_draft.dart';
 import 'owner_start_session.dart';
+import 'profile_media_update.dart';
 import '../web/web_helpers.dart' as web;
 import '../web/gallery_preview_store_stub.dart'
     if (dart.library.html) '../web/gallery_preview_store_web.dart'
@@ -128,6 +129,7 @@ class AvatarSectionSession {
   _Doc? _avatar;
   Completer<_Doc>? _confirmingOwner;
   final GallerySessionCache galleryCache;
+  final profileDeletions = ProfileMediaDeletions();
   late final avatarInfo = AvatarInfoDraft(
     _ref,
     () => identical(lookup(avatarId), this) && hasLiveOwner,
@@ -203,6 +205,16 @@ class AvatarSectionSession {
   }
 
   String get _galleryViewKey => 'gallery.view.${jsonEncode(_previewScope)}';
+  String get _profileTabKey => 'profile.tab.${jsonEncode(_previewScope)}';
+
+  String get profileMediaTab =>
+      _login != null && web.getSessionStorage(_profileTabKey) == 'videos'
+      ? 'videos'
+      : 'images';
+
+  set profileMediaTab(String tab) {
+    if (_login != null) web.setSessionStorage(_profileTabKey, tab);
+  }
 
   Map<String, dynamic>? get avatarFields => _avatar?.data();
   bool get hasLiveOwner =>
@@ -255,6 +267,7 @@ class AvatarSectionSession {
     if (!keepStoredPreviews) galleryCache.clear();
     _closed.add(null);
     avatarInfo.dispose();
+    profileDeletions.close();
     for (final cover in _playlistCovers.values) {
       cover.dispose();
     }
@@ -262,7 +275,10 @@ class AvatarSectionSession {
     unawaited(_closed.close());
     unawaited(_galleryChanges.close());
     unawaited(_gallerySettingsChanges.close());
-    if (!keepStoredPreviews) unawaited(preview_store.clearScope(_previewScope));
+    if (!keepStoredPreviews) {
+      web.removeSessionStorage(_profileTabKey);
+      unawaited(preview_store.clearScope(_previewScope));
+    }
     if (identical(_sessions[avatarId], this)) _sessions.remove(avatarId);
     _owner?.cancel();
     _avatar = null;

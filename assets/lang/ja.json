@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "動画を削除しました",
+  "avatars.details.videosDeleted": "動画を削除しました",
+  "avatars.details.imageDeleted": "画像を削除しました",
+  "avatars.details.imagesDeleted": "画像を削除しました",
+  "avatars.details.keepPhoto": "アバターにはプロフィール写真が1枚以上必要です。",
   "payment.cards": "保存済みカード",
   "payment.hint": "カード情報の再入力を省いて支払えます（任意）",
   "payment.add": "カードを追加",

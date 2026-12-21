@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "تم حذف الفيديو بنجاح",
+  "avatars.details.videosDeleted": "تم حذف مقاطع الفيديو بنجاح",
+  "avatars.details.imageDeleted": "تم حذف الصورة بنجاح",
+  "avatars.details.imagesDeleted": "تم حذف الصور بنجاح",
+  "avatars.details.keepPhoto": "يحتاج الأفاتار إلى صورة ملف شخصي واحدة على الأقل.",
   "payment.cards": "البطاقات المحفوظة",
   "payment.hint": "خيار لتسريع الدفع دون إدخال البطاقة مجددًا",
   "payment.add": "إضافة بطاقة",

@@ -119,9 +119,16 @@ extension _ExploreAvatarCard on ExploreScreenState {
         !widget.inHomeNavigation &&
         !widget.publicEntry &&
         web.checksGuestWheelFrame;
+    final desktopHome =
+        discovery?.memberHome == true &&
+        avatar.isPublic == true &&
+        (web.checksHomeWheelFrame || web.supportsHomeScrollEnd);
     final waitingForPhoto =
         grant?.hasVideoCover ??
-        (photos && _videoAwaitingPhoto == (avatar.id, _heroUrl(avatar)));
+        (photos &&
+            _videoAwaitingPhoto == (avatar.id, _heroUrl(avatar)) &&
+            !(desktopHome &&
+                discovery!.hasDecodedPhoto(_feedImageUrl(avatar))));
     final showVideo = !photos || waitingForPhoto;
     final direct =
         grant != null ||
@@ -514,8 +521,25 @@ extension _ExploreAvatarCard on ExploreScreenState {
                         avatarPhotoShade,
                     ],
                   );
+                  // Keep just the selected original decoded in this card's
+                  // existing Image. A video neighbor still needs no gallery.
+                  final prepareSwitch =
+                      desktopHome &&
+                      current &&
+                      visible &&
+                      mediaReady &&
+                      canSwitchMedia &&
+                      playable == true &&
+                      !photos &&
+                      !private &&
+                      !panelOpen &&
+                      !_searchOpen;
+                  // A previous photo may bridge an explicit switch, but must
+                  // not reappear when a playing card changes slots on swipe.
                   final showPhoto =
-                      photos || identical(_photoBeforeVideo, avatar);
+                      photos ||
+                      (identical(_photoBeforeVideo, avatar) &&
+                          (!desktopHome || (current && playable != true)));
                   final preparePhoto =
                       ((swipeFeed && avatar.isPublic == true) ||
                           (visible && (current || homeSwipe))) &&
@@ -531,7 +555,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
                           !private
                       ? Offstage(
                           offstage: !showPhoto,
-                          child: showPhoto || preparePhoto
+                          child: showPhoto || preparePhoto || prepareSwitch
                               ? photo
                               : const SizedBox.expand(),
                         )

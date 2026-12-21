@@ -14,7 +14,8 @@ import {validMediaId} from './mediaPricing';
 import {reserveHeroReplacement} from './ownerStorage';
 
 const run = promisify(execFile);
-const maxBytes = 50_000_000;
+// The profile flag only selects the byte budget. Both paths accept 10s clips.
+const byteLimit = (full: boolean) => full ? 50 * 1024 * 1024 - 1 : 50_000_000;
 const maxMs = 10_000;
 const changed = () => new HttpsError('aborted', 'Hero upload changed.');
 const invalid = () => new HttpsError('failed-precondition', 'Invalid Hero clip.', {reason:'hero-format'});
@@ -55,8 +56,9 @@ function movieDuration(mp4: Buffer) {
   return ms;
 }
 
-export async function convertHeroFile(source: string, output: string) {
+export async function convertHeroFile(source: string, output: string, full = false) {
   if (!ffmpeg) throw new Error('Missing media encoder');
+  const maxBytes = byteLimit(full);
   const input = ['-nostdin','-v','error','-xerror','-max_alloc','67108864',
     '-protocol_whitelist','file','-format_whitelist',
     'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegvideo,mpegts,asf,flv,ogg,h264,hevc',
@@ -105,7 +107,8 @@ export async function finishPendingHero(db: Firestore, bucket: Bucket, uid: stri
     if (data.ownerUid!==uid || data.rightsUid!==uid || data.rightsReceipt!==id || data.rightsMode!=='free' ||
         !data.rightsAt || data.profile!==true || data.type!=='video' || data.convertHero!==true ||
         !['pending','ready'].includes(data.state) || !name.endsWith('.mp4') ||
-        !Number.isSafeInteger(data.byteLength) || data.byteLength<1 || data.byteLength>maxBytes ||
+        !Number.isSafeInteger(data.byteLength) || data.byteLength<1 ||
+        data.byteLength>byteLimit(data.fullProfileVideo===true) ||
         data.storagePermit?.path!==name || data.storagePermit.size!==data.byteLength || !data.storagePermit.token) throw changed();
     return source;
   }
@@ -135,7 +138,7 @@ export async function finishPendingHero(db: Firestore, bucket: Bucket, uid: stri
       phase = 'download';
       await bucket.file(name,{generation}).download({destination:input});
       phase = 'convert';
-      const {bytes,durationMs} = await convertHeroFile(input,join(dir,'video.mp4'));
+      const {bytes,durationMs} = await convertHeroFile(input,join(dir,'video.mp4'),data.fullProfileVideo===true);
       result = {sourceGeneration:generation,durationMs,byteLength:bytes.length,
         contentMd5:createHash('md5').update(bytes).digest('base64')};
       // Checkpoint before replacing the pending object. A lost response after
@@ -162,6 +165,8 @@ export async function finishPendingHero(db: Firestore, bucket: Bucket, uid: stri
     const host = process.env.STORAGE_EMULATOR_HOST || 'https://firebasestorage.googleapis.com';
     const url = host+'/v0/b/'+bucket.name+'/o/'+encodeURIComponent(name)+'?alt=media&token='+encodeURIComponent(token);
     const durationMs = result.durationMs;
+    // Older checkpoints can predate the limit in the profile editor.
+    if (!Number.isSafeInteger(durationMs) || durationMs < 1 || durationMs > maxMs) throw invalid();
     await db.runTransaction(async tx => {
       const current = await check(tx);
       if (current.data.heroLease?.claim!==claim) throw changed();

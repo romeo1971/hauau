@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Видео удалено",
+  "avatars.details.videosDeleted": "Видео удалены",
+  "avatars.details.imageDeleted": "Изображение удалено",
+  "avatars.details.imagesDeleted": "Изображения удалены",
+  "avatars.details.keepPhoto": "У аватара должна быть хотя бы одна фотография профиля.",
   "payment.cards": "Сохранённые карты",
   "payment.hint": "Можно сохранить карту для оплаты без повторного ввода данных",
   "payment.add": "Добавить карту",

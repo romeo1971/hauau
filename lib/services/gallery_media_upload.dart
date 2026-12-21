@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../models/media_models.dart';
@@ -5,6 +7,24 @@ import '../models/media_models.dart';
 /// The document and object identifiers are allocated once per picked file.
 /// The video repair tool derives the full document ID before the first "_".
 class GalleryMediaUpload {
+  // On web a synchronous checksum of the entire recording starves the dialog
+  // animation and pointer events. Yield between slices without copying them.
+  static Future<Digest> checksum(Uint8List bytes) {
+    Stream<List<int>> chunks() async* {
+      const step = 512 * 1024;
+      for (int i = 0; i < bytes.length; i += step) {
+        await Future<void>.delayed(Duration.zero);
+        yield Uint8List.sublistView(
+          bytes,
+          i,
+          (i + step).clamp(0, bytes.length),
+        );
+      }
+    }
+
+    return md5.bind(chunks()).first;
+  }
+
   static const maxTrackDuration = Duration(minutes: 10);
   GalleryMediaUpload({
     required this.avatarId,

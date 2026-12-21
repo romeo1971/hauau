@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Video başarıyla silindi",
+  "avatars.details.videosDeleted": "Videolar başarıyla silindi",
+  "avatars.details.imageDeleted": "Görsel başarıyla silindi",
+  "avatars.details.imagesDeleted": "Görseller başarıyla silindi",
+  "avatars.details.keepPhoto": "Avatarın en az bir profil fotoğrafı olmalıdır.",
   "payment.cards": "Kayıtlı kartlar",
   "payment.hint": "Kartı tekrar girmeden daha hızlı ödeme için isteğe bağlıdır",
   "payment.add": "Kart ekle",

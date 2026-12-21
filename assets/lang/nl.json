@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Video verwijderd",
+  "avatars.details.videosDeleted": "Video’s verwijderd",
+  "avatars.details.imageDeleted": "Afbeelding verwijderd",
+  "avatars.details.imagesDeleted": "Afbeeldingen verwijderd",
+  "avatars.details.keepPhoto": "Een avatar heeft minstens één profielfoto nodig.",
   "payment.cards": "Opgeslagen kaarten",
   "payment.hint": "Optioneel voor sneller betalen zonder opnieuw kaartgegevens in te voeren",
   "payment.add": "Kaart toevoegen",

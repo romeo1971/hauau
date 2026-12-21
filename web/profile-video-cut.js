@@ -2,7 +2,7 @@ let library;
 
 // Use the encoder shipped with video_trimmer. A cut may only copy packets
 // when their start matches the selection, otherwise it must decode the GOP.
-export async function cutProfileVideo(source, url, startMs, endMs, progress) {
+export async function cutProfileVideo(source, url, startMs, endMs, progress, signal) {
   if (!library) {
     const moduleUrl = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
     library = import(moduleUrl).catch(error => {
@@ -11,7 +11,7 @@ export async function cutProfileVideo(source, url, startMs, endMs, progress) {
     }).finally(() => URL.revokeObjectURL(moduleUrl));
   }
   const mb = await library;
-  const file = await (await fetch(url)).blob();
+  const file = await (await fetch(url, {signal})).blob();
   const input = new mb.Input({formats: mb.ALL_FORMATS, source: new mb.BlobSource(file)});
   try {
     const track = await input.getPrimaryVideoTrack();
@@ -30,8 +30,16 @@ export async function cutProfileVideo(source, url, startMs, endMs, progress) {
         conversion.discardedTracks.some(({track}) => track.type === 'audio' || track.type === 'video')) {
       throw new Error('Unsupported clip tracks');
     }
-    conversion.onProgress = progress;
-    await conversion.execute();
+    signal?.throwIfAborted();
+    const stop = () => conversion.cancel().catch(() => {});
+    signal?.addEventListener('abort', stop, {once:true});
+    try {
+      conversion.onProgress = progress;
+      await conversion.execute();
+      signal?.throwIfAborted();
+    } finally {
+      signal?.removeEventListener('abort', stop);
+    }
     return new Uint8Array(output.target.buffer);
   } finally {
     input.dispose();

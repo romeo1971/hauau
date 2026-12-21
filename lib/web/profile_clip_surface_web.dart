@@ -60,6 +60,9 @@ class _ClipFramesState extends State<_ClipFrames> {
       }
       _observer?.disconnect();
       _video = video;
+      // The first upload has no inline profile player to stack WebKit's
+      // Flutter layers. Mark only the video owned by this open editor.
+      video.setAttribute('data-hauau-clip', '');
       _seeked = video.onSeeked.listen((_) => _paintFrame());
       _playing = video.onPlaying.listen((_) => _scheduleFrame());
       _scheduleFrame();
@@ -142,6 +145,7 @@ class _ClipFramesState extends State<_ClipFrames> {
     _seeked?.cancel();
     _playing?.cancel();
     final video = _video;
+    video?.removeAttribute('data-hauau-clip');
     final callback = _callback;
     if (callback != null && video != null) {
       if (video.has('requestVideoFrameCallback')) {

@@ -3,6 +3,16 @@ let project, pivot, revision, selected, stopWatch, closeTimer, version = 0;
 const sdk = new URL(location.href).searchParams.get('sdk');
 const target = new URL(location.href).searchParams.get('avatar');
 const memberHome = new URL(location.href).searchParams.has('home');
+const homeProtocol = new URL(location.href).searchParams.get('home');
+const safariWindow = ['home-safari-v13','home-safari-v14','home-safari-v15'].includes(homeProtocol);
+const restorePrefix = row => homeProtocol === 'home-safari-v15' &&
+  typeof row?.mediaVersion === 'string' && !!row.mediaVersion.trim();
+if (safariWindow) {
+  try { importScripts('home-video.js?v=1'); } catch (_) { /* Optional cache policy. */ }
+}
+function rememberHome(store,id) {
+  if (safariWindow && account) globalThis.hauauHomeVideo?.remember(store,account,{id});
+}
 const discovery = target === null && !memberHome;
 const firefoxGuest = discovery && new URL(location.href).searchParams.get('protocol') === 'guest-public-v23';
 const safariVisibleGuest = discovery && new URL(location.href).searchParams.get('protocol') === 'guest-public-v26';
@@ -60,10 +70,11 @@ function homePrefix(part) {
   if (!memberHome || !account || !part) return;
   const {bytes,offset,end,total,etag} = part;
   if (!(bytes instanceof Blob) || !/^video\/[a-z0-9.+-]+(?:;|$)/i.test(bytes.type) ||
-      !bytes.size || bytes.size > 1024 * 1024 || offset !== 0 || end !== bytes.size-1 ||
+      !bytes.size || (bytes.size > 1024 * 1024 && !(safariWindow && part.seconds === 5)) ||
+      offset !== 0 || end !== bytes.size-1 ||
       !Number.isSafeInteger(total) || total < bytes.size || total > 50 * 1024 * 1024 ||
       (etag !== null && typeof etag !== 'string')) return;
-  return {bytes,offset,end,total,etag};
+  return {bytes,offset,end,total,etag,...(safariWindow && part.seconds === 5 && {seconds:5})};
 }
 async function readMediaBlob(key, lookup) {
   // A suspended IndexedDB request may never complete or signal an error.
@@ -89,9 +100,12 @@ async function readMediaBlob(key, lookup) {
     if (row.prefix) {
       const part = row.prefix;
       if (!lookup?.allowPrefix || !(part.bytes instanceof ArrayBuffer) ||
-          part.bytes.byteLength > 1024 * 1024 || typeof part.type !== 'string') return null;
+          part.bytes.byteLength > 50 * 1024 * 1024 || typeof part.type !== 'string') return null;
       const prefix = homePrefix({...part,bytes:new Blob([part.bytes],{type:part.type})});
-      if (prefix && Array.isArray(row.until) && row.until[1] === prefix.bytes.size) lookup.prefix = prefix;
+      if (prefix && Array.isArray(row.until) && row.until[1] === prefix.bytes.size) {
+        lookup.prefix = prefix;
+        if (safariWindow) rememberHome(db.transaction('clips','readwrite').objectStore('clips'),key);
+      }
       return null;
     }
     const blob = row.blob instanceof Blob ? row.blob :
@@ -103,6 +117,7 @@ async function readMediaBlob(key, lookup) {
       // consume this lookup. The old numeric expiry was not a grant.
       if (blob.size > 50 * 1024 * 1024 || (Array.isArray(row.until) && row.until[1] !== blob.size)) return null;
       lookup.until = Number.MAX_SAFE_INTEGER;
+      if (safariWindow) rememberHome(db.transaction('clips','readwrite').objectStore('clips'),key);
       return blob;
     }
     return row.until > Date.now() ? blob : null;
@@ -180,6 +195,7 @@ async function writeMediaBlob(db, {key,blob,until,generation}) {
       const store = tx.objectStore('clips');
       store.put({key,until,...media});
       const video = Array.isArray(until);
+      if (video) rememberHome(store,key);
       const prefix = JSON.stringify(JSON.parse(key).slice(0,3)).slice(0,-1)+',';
       // Remove only superseded versions of this viewer's card. Numeric
       // records may still contain valid legacy videos, so expire photos only.
@@ -283,7 +299,12 @@ async function guestReturnClip(port, data) {
     const items = activePage()?.page.items;
     const index = items?.findIndex(row => row.id === selected);
     if (!(index >= 0)) return;
-    const current = items[index], row = items[index-1]?.id === data.id ? items[index-1] : items[index+1];
+    const merged = safariWindow && Array.isArray(data.windowIds) && data.windowIds.length <= 3;
+    const current = items[index], row = merged ? data.windowIds.includes(data.id) &&
+      (items.find(item => item.id === data.id) ||
+        pages.get(activePage().page.next)?.items.find(item => item.id === data.id)) :
+      items[index-1]?.id === data.id ? items[index-1] :
+        safariWindow && items[index+2]?.id === data.id ? items[index+2] : items[index+1];
     if (current.isPublic === true && current.feedVideoUrl === data.source &&
         (current.publicationEpoch ?? 0) === data.sourceEpoch && row?.isPublic === true && row.hasFeedVideo &&
         row.id === data.id && row.id !== selected && row.feedVideoUrl && row.feedVideoUrl === data.url &&
@@ -306,32 +327,46 @@ async function guestReturnClip(port, data) {
     if (!db || bytes.byteLength !== prefix.bytes.size || previous() !== row ||
         clipKey(row) !== key || port.prefixMisses?.get(row) !== miss) return;
     port.prefixMisses.delete(row);
-    // Insert only. An original committed by a different tab always wins.
-    // Failure, including quota exhaustion, must not evict other videos.
+    // An original committed by a different tab always wins. Only an old
+    // prefix with the identical version and range may be extended in place.
     const store = db.transaction('clips','readwrite').objectStore('clips');
     const stored = {...prefix,bytes,type:prefix.bytes.type};
-    store.add({key,until:[Date.now(),bytes.byteLength],prefix:stored}).onerror = event => event.preventDefault();
+    const entry = {key,until:[Date.now(),bytes.byteLength],prefix:stored};
+    if (miss.extend) {
+      const get = store.get(key);
+      get.onsuccess = () => {
+        const old = get.result?.prefix;
+        if (old && old.end === miss.extend.end && old.etag === stored.etag && old.total === stored.total &&
+            old.type === stored.type && old.end <= stored.end && stored.seconds === 5) store.put(entry);
+      };
+      return;
+    }
+    const add = store.add(entry);
+    add.onerror = event => event.preventDefault();
+    add.onsuccess = () => rememberHome(store,key);
     return;
   }
   if ('prefix' in data || 'blob' in data || 'miss' in data) return;
-  const reads = port.neighborReads ??= new Set();
-  if (reads.has(key) || reads.size >= 2) return;
-  reads.add(key);
-  const lookup = lookupClip(key,allowPrefix);
+  const reads = port.neighborReads ??= new Map();
+  const pending = reads.get(key);
+  if (pending ? !safariWindow : reads.size >= (safariWindow ? 3 : 2)) return;
+  const lookup = pending || lookupClip(key,allowPrefix);
+  reads.set(key,lookup);
   const blob = await lookup.result;
-  reads.delete(key);
+  if (reads.get(key) === lookup) reads.delete(key);
   if (previous() !== row || lookup.key !== clipKey(row)) return;
   if (!blob) {
-    if (allowPrefix && !lookup.prefix) {
-      // Only the two neighbors of this selection can complete a prefix.
+    if (allowPrefix && (!lookup.prefix || (safariWindow && !lookup.prefix.seconds))) {
+      // Only confirmed neighbors of this selection can complete a prefix.
       port.prefixMisses ??= new WeakMap();
-      port.prefixMisses.set(row,{key,selected,request:data.request});
+      port.prefixMisses.set(row,{key,selected,request:data.request,
+        extend:lookup.prefix && {end:lookup.prefix.end}});
     }
     port.postMessage({...data,miss:true,...(lookup.prefix && {prefix:lookup.prefix})});
     return;
   }
   if (blob.size > 0 && blob.type.startsWith('video/') && lookup.until > Date.now() &&
-      // Home retains at most two adjacent Blob handles. The per-file limit
+      // Home retains at most three adjacent Blob handles. The per-file limit
       // was already checked by readMediaBlob; the playing file is separate.
       (memberHome || blob.size + (hotClip?.blob.size ?? 0) <= 50 * 1024 * 1024)) {
     port.postMessage({...data,blob,until:lookup.until});
@@ -340,10 +375,22 @@ async function guestReturnClip(port, data) {
 function sendMedia(port, message) {
   try { port.postMessage(message); }
   catch (error) {
-    if (error.name !== 'DataCloneError' || !(message.clipBytes || message.blob)) throw error;
+    if (error.name !== 'DataCloneError' || !(message.clipBytes || message.blob || message.clipPrefix)) throw error;
     // The verified row is independent of the optional local binary copies.
-    port.postMessage({...message,clipBytes:null,blob:null});
+    port.postMessage({...message,clipBytes:null,blob:null,clipPrefix:null});
   }
+}
+// A public checkpoint can confirm the selected card before the new page
+// order or the local MP4 is available. Never publish a playback hint here.
+function announcePoster(port,row,active) {
+  if (!port.homePoster || port.sentFrame || !canAnnounce(port) || !revision ||
+      row?.isPublic !== true || !row.hasFeedVideo || !row.feedVideoUrl ||
+      row.feedVideoPoster?.source !== row.feedVideoUrl || !/^https?:\/\//.test(row.feedVideoPoster.url) ||
+      port.photoAvatar === row.id || (port.reloadClip && port.reloadClip.id !== row.id)) return;
+  port.sentFrame = true;
+  port.postMessage({type:'state',version,revision,pivot,selected:row.id,localCounts,
+    active:active || {cursor:'',page:{items:[row]}},pendingVideoClip:true});
+  return true;
 }
 async function announce(port, selectedPortrait) {
   if (!canAnnounce(port)) return;
@@ -421,6 +468,8 @@ async function announce(port, selectedPortrait) {
   // Confirm the tab's own frame before transferring even a resident clip.
   // This port only needs the public row to draw while its player reconnects.
   const reload = port.reloadClip;
+  if (homeVideo && row.id === id && port.homePoster) announcePoster(port,row,active);
+  if (active) port.homePoster = false;
   if (!target && revision && row?.isPublic === true && row.feedVideoUrl &&
       reload?.frameRevision === revision && reload.id === row.id &&
       reload.url === row.feedVideoUrl && !port.sentFrame) {
@@ -429,7 +478,7 @@ async function announce(port, selectedPortrait) {
   }
   if (!hotClip && revision && row?.isPublic === true && row.feedVideoUrl) {
     const key = clipKey(row);
-    if (durableRead?.key !== key) durableRead = lookupClip(key);
+    if (durableRead?.key !== key) durableRead = lookupClip(key,restorePrefix(row));
     const lookup = durableRead;
     const blob = await lookup.result;
     if (lookup.unavailable && durableRead === lookup) durableRead = null;
@@ -438,6 +487,10 @@ async function announce(port, selectedPortrait) {
   }
   const clipBytes = hotClip && hotClip.id === row?.id && hotClip.url === row.feedVideoUrl ? hotClip.blob : null;
   const clipObjectUrl = clipBytes && hotClip.objectUrl;
+  // Neighbours may only have their opening range on disk. A new tab can
+  // reuse it for the first selected clip after verifying the same edition.
+  const clipPrefix = !clipBytes && restorePrefix(row) && durableRead?.key === clipKey(row)
+    ? durableRead.prefix : undefined;
   // Start the decoder immediately. A guest without the matching thumbnail
   // also needs the portrait from this worker in the same visit.
   const url = row?.avatarImageUrl || row?.imageUrls?.find(Boolean);
@@ -452,14 +505,14 @@ async function announce(port, selectedPortrait) {
       cachedPortrait?.url === url && cachedPortrait?.revision === revision));
   if (row?.feedVideoUrl && (prepared(selectedPortrait) || restored)) {
     sendMedia(port,{type:'state', version, revision, pivot, selected, active, localCounts,
-      clipBytes, clipObjectUrl});
+      clipBytes, clipObjectUrl, clipPrefix});
     return;
   }
   if (pendingPhotoClip || ((homeVideo || port.explore || discovery) && row?.feedVideoUrl &&
       (port.earlyId !== row.id || port.earlyVersion !== version))) {
     port.earlyId = row.id;
     port.earlyVersion = version;
-    sendMedia(port,{type:'state', version, revision, pivot, selected, active, localCounts, clipBytes, clipObjectUrl});
+    sendMedia(port,{type:'state', version, revision, pivot, selected, active, localCounts, clipBytes, clipObjectUrl, clipPrefix});
   }
   const photo = posterFor(row);
   const bytes = photo && await photo.bytes;
@@ -591,9 +644,15 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
   // discovery pivot. Start the server check while the modules are in flight.
   const firstHome = coldHome && memberHome && !target && account && !saved?.active;
   const firstGuest = coldExplore && discovery && !account && !saved?.active;
-  const parallel = firstGuest || firstHome || earlyKey && !target && saved.pivot &&
+  // A private neighbour must not block a public Home checkpoint on synchronous
+  // SDK imports. Only the server-confirmed public projection can start playback.
+  const macHome = safariWindow || homeProtocol === 'home-safari-v12' || homeProtocol === 'home-reload-v11';
+  let firstPage;
+  const safariHomeCheck = macHome && !target && account && saved?.account === account &&
+    saved.pivot && candidate?.isPublic === true && checkpointPage();
+  const parallel = firstGuest || firstHome || safariHomeCheck || earlyKey && !target && saved.pivot &&
     saved.active.page.items.every(row => row.isPublic === true);
-  if (firstHome || firstGuest) scheduleCheck(0);
+  if (firstHome || firstGuest || safariHomeCheck) scheduleCheck(0);
   function classicDatabase() {
     importScripts(base + 'app-compat.js', base + 'firestore-compat.js');
     return firebase.initializeApp(binding.options).firestore();
@@ -623,9 +682,9 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
   }
   // Open IndexedDB in parallel, but start its read deadline only once this
   // worker can process the open/get callbacks again after importScripts.
-  if (earlyKey) earlyClip = lookupClip(earlyKey);
+  if (earlyKey) earlyClip = lookupClip(earlyKey,restorePrefix(candidate));
   restore = saved;
-  function confirmed(next, changedRows) {
+  function confirmed(next, changedRows, verifiedRows) {
     retryDelay = 300;
     finishRevisionCheck(true);
     if (!changedRows && version && next === revision) {
@@ -663,8 +722,16 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
       selected = undefined;
     }
     earlyClip = null;
-    for (const port of ports) { port.awaitingRevision = false; announce(port); }
-    if (!activePage()) prepare(preferred, previous, cursor);
+    for (const port of ports) {
+      port.awaitingRevision = false;
+      if (port.homePoster && preferred && !activePage() && port.homeReload?.id === preferred &&
+          announcePoster(port,verifiedRows?.find(row => row.id === preferred && row.isPublic === true))) continue;
+      announce(port);
+    }
+    if (!activePage()) {
+      const preparing = prepare(preferred, previous, cursor);
+      if (macHome && version === 1) firstPage = preparing;
+    }
   }
   // A reconnecting listener can report its cache before the server replies.
   // Check the same public revision independently; never authorize a new page
@@ -729,7 +796,7 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
             return;
           }
         }
-        confirmed(result.revision,valid ? undefined : result.items);
+        confirmed(result.revision,valid ? undefined : result.items,result.items);
         return;
       }
       const response = await fetch(base + path, {cache:'no-store', credentials:'omit', signal:request.signal});
@@ -832,6 +899,15 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
       // Wait for this attempt only, including a failed response, never a retry.
       clearTimeout(moduleTimer);
       await firstCheck;
+      // A cold or invalidated Home still needs the server page after the
+      // revision. Synchronous imports block delivery of that fetch in WebKit.
+      if (firstPage && !stopped && !terminal) {
+        let deadline;
+        await Promise.race([firstPage,new Promise(resolve => {
+          deadline = setTimeout(resolve,Math.max(0,2500-(Date.now()-started)));
+        })]);
+        clearTimeout(deadline);
+      }
       if (!stopped && !terminal) listen();
     });
   }
@@ -881,7 +957,9 @@ function connect(port) {
       if (data.type === 'guestReload') {
         const {ticket,id,reply} = data;
         try {
-          if (!discovery || account !== null || !port.opened || !verifyRows || !ticket ||
+          const eligible = discovery && account === null ||
+            (homeProtocol === 'home-reload-v11' && !target && account && account === data.account);
+          if (!eligible || !port.opened || !verifyRows || !ticket ||
               !revision || version !== data.version || selected !== id ||
               !activePage()?.page.items.some(row=>row.id === id && row.isPublic === true && row.feedVideoUrl)) return;
           const started = Date.now();
@@ -920,6 +998,8 @@ function connect(port) {
           return closePort(port,{abandon:true});
         }
         port.opened = true;
+        port.homePoster = ['home-safari-v14','home-safari-v15','home-reload-v11'].includes(homeProtocol) &&
+          data.homeReload && !!account && !data.photoAvatar;
         if (memberHome && data.homeReload && account && data.saved?.account === account &&
             data.saved.revision && data.saved.selected) {
           port.homeReload = {revision:data.saved.revision,id:data.saved.selected};

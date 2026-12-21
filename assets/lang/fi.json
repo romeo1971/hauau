@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Video poistettu",
+  "avatars.details.videosDeleted": "Videot poistettu",
+  "avatars.details.imageDeleted": "Kuva poistettu",
+  "avatars.details.imagesDeleted": "Kuvat poistettu",
+  "avatars.details.keepPhoto": "Avatarilla on oltava vähintään yksi profiilikuva.",
   "payment.cards": "Tallennetut kortit",
   "payment.hint": "Valinnainen nopeampi maksu ilman korttitietojen syöttämistä uudelleen",
   "payment.add": "Lisää kortti",

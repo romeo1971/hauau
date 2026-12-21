@@ -103,6 +103,8 @@ external JSPromise<JSAny?> _writeVideo(
   JSString mime,
   JSString secret,
   JSUint8Array bytes,
+  JSAny? retained,
+  JSBoolean partial,
 );
 
 @JS('hauauVideoRetain')
@@ -114,6 +116,37 @@ external JSPromise<JSAny?> _retainVideo(
   JSString secret,
   JSNumber length,
 );
+
+@JS('hauauTakeHomeDiskHint')
+external JSString _takeHomeDiskHint(JSString viewer, JSString id);
+bool get hasHomeDiskHint => globalContext.has('hauauTakeHomeDiskHint');
+(String, String, String)? takeHomeDiskHint(String viewer, String id) {
+  if (!globalContext.has('hauauTakeHomeDiskHint')) return null;
+  final raw = _takeHomeDiskHint(viewer.toJS, id.toJS).toDart;
+  if (raw.isEmpty) return null;
+  final values = (jsonDecode(raw) as List).cast<String>();
+  return (values[0], values[1], values[2]);
+}
+
+@JS('hauauTakeHomeMedia')
+external JSPromise<JSAny?>? _takeHomeMedia(
+  JSString scope,
+  JSString key,
+  JSString generation,
+);
+
+Future<Map<String, dynamic>?>? takeHomeMedia(
+  String scope,
+  String key,
+  String generation,
+) {
+  if (!globalContext.has('hauauTakeHomeMedia')) return null;
+  final request = _takeHomeMedia(scope.toJS, key.toJS, generation.toJS);
+  return request?.toDart.then((value) {
+    final data = value.dartify();
+    return data is Map ? Map<String, dynamic>.from(data) : null;
+  });
+}
 
 bool get hasVideoDisk => globalContext.has('hauauVideoGeneration');
 Future<void> retainVideo(
@@ -156,8 +189,9 @@ Future<void> writeVideo(
   String generation,
   String mime,
   String secret,
-  Uint8List bytes,
-) async {
+  Uint8List bytes, {
+  bool partial = false,
+}) async {
   await _writeVideo(
     scope.toJS,
     key.toJS,
@@ -165,8 +199,22 @@ Future<void> writeVideo(
     mime.toJS,
     secret.toJS,
     bytes.toJS,
+    null,
+    partial.toJS,
   ).toDart;
 }
+
+@JS('hauauHomeVideo.prefixLength')
+external JSNumber _homeVideoPrefix(
+  JSUint8Array bytes,
+  JSNumber total,
+  JSNumber startMs,
+);
+
+int homeVideoPrefix(Uint8List bytes, int total, int startMs) =>
+    globalContext.has('hauauHomeVideo')
+    ? _homeVideoPrefix(bytes.toJS, total.toJS, startMs.toJS).toDartInt
+    : 0;
 
 Future<Map<String, dynamic>?> privateGalleryFile(
   String scope,
@@ -476,20 +524,27 @@ external JSPromise<JSUint8Array> _cutProfileVideo(
   int startMs,
   int endMs,
   JSFunction progress,
+  web.AbortSignal? signal,
 );
 
 Future<Uint8List> cutProfileVideo(
   String url,
   int startMs,
   int endMs,
-  ValueChanged<double> progress,
-) async => (await _cutProfileVideo(
-  mediabunnySource,
-  url,
-  startMs,
-  endMs,
-  ((num fraction) => progress(fraction.toDouble())).toJS,
-).toDart).toDart;
+  ValueChanged<double> progress, {
+  Future<void>? abort,
+}) async {
+  final controller = abort == null ? null : web.AbortController();
+  if (abort != null) unawaited(abort.then((_) => controller!.abort()));
+  return (await _cutProfileVideo(
+    mediabunnySource,
+    url,
+    startMs,
+    endMs,
+    ((num fraction) => progress(fraction.toDouble())).toJS,
+    controller?.signal,
+  ).toDart).toDart;
+}
 
 /// The editor and thumbnail extractor seek independently within the same file.
 class ProfileClipPreview {
@@ -518,6 +573,10 @@ class ProfileClipPreview {
     if (_url case final ready?) return Future.value(ready);
     _source = url;
     return _pending ??= _download(url, progress);
+  }
+
+  void cancelPending(Future<String> request) {
+    if (identical(request, _pending)) dispose();
   }
 
   Future<String> _download(String url, ValueChanged<int>? progress) async {
@@ -1187,6 +1246,22 @@ external void _pendingHomeMedia(
   JSBoolean settled,
 );
 
+@JS('hauauHomeVideoWindow')
+external void _setHomeVideoWindow(
+  JSString viewer,
+  JSString current,
+  JSArray<JSString> neighbors,
+);
+void setHomeVideoWindow(String viewer, String current, List<String> neighbors) {
+  if (globalContext.has('hauauHomeVideoWindow')) {
+    _setHomeVideoWindow(
+      viewer.toJS,
+      current.toJS,
+      neighbors.map((id) => id.toJS).toList().toJS,
+    );
+  }
+}
+
 @JS('hauauMarkVisibleHomePage')
 external void _markVisibleHomePage(JSString sessionKey, JSString publicId);
 void markVisibleHomePage(String sessionKey, String publicId) {
@@ -1496,8 +1571,70 @@ bool get hasHomeStart =>
     null;
 String? get homeStartLogin =>
     html.document.getElementById('home-start')?.dataset['homeLogin'];
+
+@JS('hauauBindHomeScroll')
+external JSFunction _bindHomeScroll(
+  web.HTMLElement host,
+  JSFunction move,
+  JSFunction release,
+);
+
+bool get supportsHomeScrollEnd => globalContext.has('hauauBindHomeScroll');
+
+Widget homeScrollInput(
+  ValueChanged<double> move,
+  ValueChanged<bool?> release,
+) => _HomeScrollInput(move, release);
+
+class _HomeScrollInput extends StatefulWidget {
+  const _HomeScrollInput(this.move, this.release);
+
+  final ValueChanged<double> move;
+  final ValueChanged<bool?> release;
+
+  @override
+  State<_HomeScrollInput> createState() => _HomeScrollInputState();
+}
+
+class _HomeScrollInputState extends State<_HomeScrollInput> {
+  JSFunction? _detach;
+
+  @override
+  Widget build(BuildContext context) => HtmlElementView.fromTagName(
+    tagName: 'div',
+    isVisible: false,
+    hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+    onElementCreated: (node) {
+      if (!mounted) return;
+      _detach?.callAsFunction();
+      _detach = _bindHomeScroll(
+        node as web.HTMLElement,
+        ((JSNumber delta) {
+          if (mounted) widget.move(delta.toDartDouble);
+        }).toJS,
+        ((JSBoolean? quick) {
+          if (mounted) widget.release(quick?.toDart);
+        }).toJS,
+      );
+    },
+  );
+
+  @override
+  void dispose() {
+    _detach?.callAsFunction();
+    super.dispose();
+  }
+}
+
 @JS('hauauAvatarWheelPhase')
-external JSString _avatarWheelPhase(JSNumber time);
+external JSString _avatarWheelPhase(JSNumber time, [JSBoolean home]);
+String homeInputPhase(Duration timeStamp) =>
+    globalContext.has('hauauAvatarWheelPhase')
+    ? _avatarWheelPhase(
+        (timeStamp.inMicroseconds / 1000).toJS,
+        true.toJS,
+      ).toDart
+    : '';
 String avatarWheelPhase(Duration timeStamp) =>
     globalContext.has('hauauAvatarWheelPhase')
     ? _avatarWheelPhase((timeStamp.inMicroseconds / 1000).toJS).toDart
@@ -1510,13 +1647,19 @@ String? readyHomeClip(String id, int epoch) =>
     ? _readyHomeClip(id.toJS, epoch.toJS)?.toDart
     : null;
 
-void releaseStartupHomeSwipeCapture() =>
-    html.document.documentElement?.dataset.remove('homeSwipeStart');
+bool releaseStartupHomeSwipeCapture({bool wheelOnly = false}) {
+  final data = html.document.documentElement?.dataset;
+  // An older drag or an event between build and layout still belongs to HTML.
+  if (wheelOnly && data?['homeSwipe'] != null) return false;
+  data?.remove('homeSwipeStart');
+  return true;
+}
 
 Stream<void> get startupHomeSwipes =>
     html.window.on['hauau-home-swipe'].map((_) {});
 ({String? avatar, List<int> steps})? takeStartupHomeSwipe({
   String? favoriteId,
+  bool wheelOnly = false,
 }) {
   final data = html.document.documentElement?.dataset;
   if (favoriteId != null && data?['favoriteSwipeStart'] == favoriteId) {
@@ -1527,6 +1670,7 @@ Stream<void> get startupHomeSwipes =>
   if (raw == null) return null;
   final value = jsonDecode(raw) as Map;
   if (value['favoriteId'] != favoriteId) return null;
+  if (wheelOnly && value['hasDrag'] == true) return null;
   data?.remove('homeSwipe');
   final user = FirebaseAuth.instance.currentUser;
   if (user == null ||

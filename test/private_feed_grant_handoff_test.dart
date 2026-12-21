@@ -10,6 +10,7 @@ import 'package:firebase_auth_platform_interface/firebase_auth_platform_interfac
     as auth_platform;
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_core_platform_interface/test.dart';
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
@@ -19,6 +20,7 @@ import 'package:video_player_platform_interface/video_player_platform_interface.
 import 'package:sunriza26/models/avatar_data.dart';
 import 'package:sunriza26/widgets/avatar_bookmark.dart';
 import 'package:sunriza26/widgets/hero_sound_button.dart';
+import 'package:sunriza26/widgets/vertical_media_feed.dart';
 import 'package:sunriza26/screens/private_avatar_screen.dart';
 import 'package:sunriza26/screens/explore_screen.dart' show ExploreScreen;
 import 'package:sunriza26/widgets/timeline_items_sheet.dart';
@@ -902,6 +904,144 @@ void main() {
         homeBackend.accessDocuments.clear();
         homeBackend.accessReads.clear();
         homeBackend.delayFirst.clear();
+      },
+    );
+  }
+
+  for (final type in ['image', 'video']) {
+    testWidgets(
+      'Home keeps a granted $type mounted when scrolling away and back',
+      (tester) async {
+        setupFirebaseCoreMocks();
+        await Firebase.initializeApp();
+        auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+        store.FirebaseFirestorePlatform.instance = homeBackend;
+        FirebaseFunctionsPlatform.instance = server;
+        final previous = VideoPlayerPlatform.instance;
+        final video = VideoPlayerPlatform.instance = _GalleryVideo();
+        addTearDown(() => VideoPlayerPlatform.instance = previous);
+        final owner = currentOwnerLogin()!;
+        final id = 'home-return-$type';
+        final member = 'avatars/$id/avatarMembers/${owner.uid}';
+        homeBackend.accessDocuments['avatars/$id/accessState/current'] = {
+          'revision': 'v1',
+        };
+        homeBackend.accessDocuments[member] = {'joined': true, 'version': 'v1'};
+        server.data['media'] = [
+          {'key': 'hero', 'type': type},
+        ];
+        final photos = type == 'image';
+        final bytes = photos
+            ? 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNw6TgDAAKsAZkaoN/PAAAAAElFTkSuQmCC'
+            : 'AA==';
+        var reads = 0;
+        server.media = (key) async {
+          reads++;
+          return {
+            'generation': 'g1',
+            'bytes': bytes,
+            'length': base64Decode(bytes).length,
+            'mime': photos ? 'image/png' : 'video/webm',
+          };
+        };
+        final tap = FavoriteGrantHandoff.forTap(owner, id);
+        await tester.pump();
+        expect(await tap.tapStatus, 'granted');
+        final media = PrivateHomeMedia();
+        final active = ValueNotifier(true);
+        final controller = PageController();
+        final pagerKey = GlobalKey<AvatarMediaPagesState>();
+        addTearDown(controller.dispose);
+        Widget pages(Widget? selected) => Scaffold(
+          body: AvatarMediaPages(
+            key: pagerKey,
+            controller: controller,
+            itemCount: 2,
+            index: active.value ? 0 : 1,
+            pageKey: (index) => ValueKey(index),
+            paintWheelNeighbors: true,
+            onSettled: (index) => active.value = index == 0,
+            itemBuilder: (_, index) => index == 1
+                ? const Center(child: Text('public'))
+                : selected ??
+                      media.neighbor(owner, id, photos) ??
+                      const Text('lost'),
+          ),
+        );
+        await tester.pumpWidget(
+          ChangeNotifierProvider<LocalizationService>(
+            create: (_) => LocalizationService(),
+            child: MaterialApp(
+              home: ValueListenableBuilder<bool>(
+                valueListenable: active,
+                builder: (_, current, _) => current
+                    ? PrivateAvatarScreen(
+                        id: id,
+                        homeMedia: media,
+                        inHomeNavigation: true,
+                        homePhotos: photos,
+                        feedBuilder: (grant) => pages(
+                          HeroSoundScope(
+                            avatarId: id,
+                            child: grant.hero((_) {}),
+                          ),
+                        ),
+                      )
+                    : pages(null),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final photo = photos ? tester.element(find.byType(Image)) : null;
+        if (photo != null) {
+          await tester.runAsync(
+            () => precacheImage(
+              tester.widget<Image>(find.byType(Image)).image,
+              photo,
+            ),
+          );
+          await tester.pumpAndSettle();
+        } else {
+          video.position = const Duration(seconds: 3);
+        }
+        final other = tester.element(find.text('public', skipOffstage: false));
+        for (final current in [false, true, false, true]) {
+          media.prune();
+          await tester.sendEventToBinding(
+            PointerScrollEvent(
+              position: const Offset(300, 250),
+              scrollDelta: Offset(0, current ? -350 : 350),
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 16));
+          await tester.pumpAndSettle();
+          expect(active.value, current);
+          expect(
+            tester.element(find.text('public', skipOffstage: false)),
+            same(other),
+          );
+          expect(find.text('lost', skipOffstage: false), findsNothing);
+          expect(reads, 1);
+          if (photo != null) {
+            expect(
+              tester.element(find.byType(Image, skipOffstage: false)),
+              same(photo),
+            );
+          } else {
+            expect(video.players, 1);
+            expect(video.playing, current);
+            expect(video.position, const Duration(seconds: 3));
+          }
+        }
+        server.data['state'] = 'blocked';
+        homeBackend.accessDocuments[member]!['blocked'] = true;
+        homeBackend.accessChanges.add(member);
+        await tester.pumpAndSettle();
+        expect(media.neighbor(owner, id, photos), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        tap.release();
+        await tester.pump(const Duration(seconds: 2));
       },
     );
   }

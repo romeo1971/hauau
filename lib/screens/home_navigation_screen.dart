@@ -28,6 +28,7 @@ import '../widgets/first_avatar_intro.dart';
 import '../widgets/prepared_answers.dart' deferred as file_faq;
 import '../widgets/app_drawer.dart';
 import '../widgets/home_tab_bar.dart';
+import '../widgets/vertical_media_feed.dart' show HomePreviewInput;
 import '../widgets/chat_hero_video.dart';
 import 'user_profile_screen.dart';
 
@@ -227,19 +228,25 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   LocalHistoryEntry? _profileHistory;
   LocalHistoryEntry? _avatarListReturn;
 
+  ExploreScreen _homeFeed({bool deferSwipes = false}) => ExploreScreen(
+    key: _exploreKey,
+    inHomeNavigation: true,
+    deferHomeSwipeHandoff: deferSwipes,
+    initialAvatarId: widget.initialHomeAvatarId,
+    videos: _videos,
+    circleAvatar: _circleAvatar,
+  );
+
+  // Keep the same pager and video leases when the role check releases taps.
+  late final _homePreview = _homeFeed(deferSwipes: true);
+
   @override
   void initState() {
     super.initState();
     _currentIndex = widget.initialIndex;
 
     _screens = [
-      ExploreScreen(
-        key: _exploreKey,
-        inHomeNavigation: true,
-        initialAvatarId: widget.initialHomeAvatarId,
-        videos: _videos,
-        circleAvatar: _circleAvatar,
-      ),
+      _homeFeed(),
       ScaffoldMessenger(
         child: AvatarListScreen(
           showOnHome: _showAvatarOnHome,
@@ -909,6 +916,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     if (index != 2) _favoriteReturn?.release();
     if (index != 0 && web.homeStartLogin != null) web.finishHomeStart();
     _exploreKey.currentState?.closePrivate();
+    if (index == 0 && _currentIndex == 0 && !selectingAvatar) {
+      _exploreKey.currentState?.restartHomeAtCurrentCard();
+    }
     _selectedTabInAddress = true;
     setState(() {
       _activeChatAvatarId = null;
@@ -1122,6 +1132,18 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         (!isPrincipalAdminEmail(_auth.currentUser?.email) ||
             (_auth.currentUser?.emailVerified == true &&
                 adminUserView(owner) == '1'));
+    final previewHomeWheel =
+        previewMemberTab && currentRoute && _currentIndex == 0
+        ? () {
+            if (!_checkingRole ||
+                _roleCheckFailed ||
+                _currentIndex != 0 ||
+                owner != _currentOwner) {
+              return null;
+            }
+            return _exploreKey.currentState?.previewWheelPager;
+          }
+        : null;
     if (_routeWasCurrent && !currentRoute && web.homeStartLogin != null) {
       web.finishHomeStart();
     }
@@ -1245,7 +1267,13 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                         enabled:
                             (showTabs || previewMemberTab) &&
                             i == _currentIndex,
-                        child: i <= 2
+                        child: i == 0 && web.checksHomeWheelFrame
+                            ? HomePreviewInput(
+                                locked: !showTabs,
+                                previewPager: previewHomeWheel,
+                                child: showTabs ? _screens[i] : _homePreview,
+                              )
+                            : i <= 2
                             ? AbsorbPointer(
                                 absorbing:
                                     !showTabs && !(i == 2 && previewMemberTab),

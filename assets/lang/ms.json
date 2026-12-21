@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Video berjaya dipadamkan",
+  "avatars.details.videosDeleted": "Video berjaya dipadamkan",
+  "avatars.details.imageDeleted": "Imej berjaya dipadamkan",
+  "avatars.details.imagesDeleted": "Imej berjaya dipadamkan",
+  "avatars.details.keepPhoto": "Avatar memerlukan sekurang-kurangnya satu foto profil.",
   "payment.cards": "Kad disimpan",
   "payment.hint": "Pilihan untuk membayar tanpa memasukkan semula butiran kad",
   "payment.add": "Tambah kad",

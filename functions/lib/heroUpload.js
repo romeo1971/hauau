@@ -54,7 +54,8 @@ const mediaDeletion_1 = require("./mediaDeletion");
 const mediaPricing_1 = require("./mediaPricing");
 const ownerStorage_1 = require("./ownerStorage");
 const run = (0, node_util_1.promisify)(node_child_process_1.execFile);
-const maxBytes = 50000000;
+// The profile flag only selects the byte budget. Both paths accept 10s clips.
+const byteLimit = (full) => full ? 50 * 1024 * 1024 - 1 : 50000000;
 const maxMs = 10000;
 const changed = () => new https_1.HttpsError('aborted', 'Hero upload changed.');
 const invalid = () => new https_1.HttpsError('failed-precondition', 'Invalid Hero clip.', { reason: 'hero-format' });
@@ -96,10 +97,11 @@ function movieDuration(mp4) {
         throw invalid();
     return ms;
 }
-async function convertHeroFile(source, output) {
+async function convertHeroFile(source, output, full = false) {
     var _a;
     if (!ffmpeg_static_1.default)
         throw new Error('Missing media encoder');
+    const maxBytes = byteLimit(full);
     const input = ['-nostdin', '-v', 'error', '-xerror', '-max_alloc', '67108864',
         '-protocol_whitelist', 'file', '-format_whitelist',
         'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegvideo,mpegts,asf,flv,ogg,h264,hevc',
@@ -152,7 +154,8 @@ async function finishPendingHero(db, bucket, uid, avatarId, id) {
         if (data.ownerUid !== uid || data.rightsUid !== uid || data.rightsReceipt !== id || data.rightsMode !== 'free' ||
             !data.rightsAt || data.profile !== true || data.type !== 'video' || data.convertHero !== true ||
             !['pending', 'ready'].includes(data.state) || !name.endsWith('.mp4') ||
-            !Number.isSafeInteger(data.byteLength) || data.byteLength < 1 || data.byteLength > maxBytes ||
+            !Number.isSafeInteger(data.byteLength) || data.byteLength < 1 ||
+            data.byteLength > byteLimit(data.fullProfileVideo === true) ||
             ((_b = data.storagePermit) === null || _b === void 0 ? void 0 : _b.path) !== name || data.storagePermit.size !== data.byteLength || !data.storagePermit.token)
             throw changed();
         return source;
@@ -186,7 +189,7 @@ async function finishPendingHero(db, bucket, uid, avatarId, id) {
             phase = 'download';
             await bucket.file(name, { generation }).download({ destination: input });
             phase = 'convert';
-            const { bytes, durationMs } = await convertHeroFile(input, (0, node_path_1.join)(dir, 'video.mp4'));
+            const { bytes, durationMs } = await convertHeroFile(input, (0, node_path_1.join)(dir, 'video.mp4'), data.fullProfileVideo === true);
             result = { sourceGeneration: generation, durationMs, byteLength: bytes.length,
                 contentMd5: (0, node_crypto_1.createHash)('md5').update(bytes).digest('base64') };
             // Checkpoint before replacing the pending object. A lost response after
@@ -217,6 +220,9 @@ async function finishPendingHero(db, bucket, uid, avatarId, id) {
         const host = process.env.STORAGE_EMULATOR_HOST || 'https://firebasestorage.googleapis.com';
         const url = host + '/v0/b/' + bucket.name + '/o/' + encodeURIComponent(name) + '?alt=media&token=' + encodeURIComponent(token);
         const durationMs = result.durationMs;
+        // Older checkpoints can predate the limit in the profile editor.
+        if (!Number.isSafeInteger(durationMs) || durationMs < 1 || durationMs > maxMs)
+            throw invalid();
         await db.runTransaction(async (tx) => {
             var _a;
             const current = await check(tx);

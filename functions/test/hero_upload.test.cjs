@@ -38,6 +38,11 @@ test('camera MOV becomes fast-start MP4 with identical H.264 and AAC packets and
     assert.equal(await hash(out,stream,copy),await hash(src,stream,copy));
   }
 });
+test('both Hero upload paths reject an uncut 12.4 second MOV',async t=>{
+  const {src,out}=await clip(t,'libx264','aac','12.4');
+  await assert.rejects(convertHeroFile(src,out),{code:'failed-precondition'});
+  await assert.rejects(convertHeroFile(src,out,true),{code:'failed-precondition'});
+});
 test('PCM audio conversion leaves picture packets intact',async t=>{
   const {src,out}=await clip(t,'libx264','pcm_s16le');
   await convertHeroFile(src,out);
@@ -55,6 +60,7 @@ test('HEVC and VP9 keep their decoded image data in MP4',async t=>{
 test('ten-second silent clip, unsupported MP4 codec, corrupt data and duration limit',async t=>{
   const {src,out}=await clip(t,'libx264',null,'10');
   assert.equal((await convertHeroFile(src,out)).durationMs,10000);
+  assert.equal((await convertHeroFile(src,out,true)).durationMs,10000);
   const other=await clip(t,'libvpx',null,'1','webm');
   assert.equal((await convertHeroFile(other.src,out)).durationMs,1000);
   const over=await clip(t,'libx264',null,'10.1');
@@ -118,7 +124,7 @@ test('a failed Hero reservation survives reload and only one waiter claims its q
   assert.equal(downloads,1);
 });
 
-test('only the owner can finish a new guided upload, retry keeps one generation and one file',
+for(const full of [false,true]) test('only the owner can finish a '+(full?'full profile':'guided')+' upload, retry keeps one generation and one file',
   {skip:!process.env.FIRESTORE_EMULATOR_HOST},async t=>{
     for(const key of ['FIRESTORE_EMULATOR_HOST','FIREBASE_STORAGE_EMULATOR_HOST']) {
       assert.match(process.env[key]||'',/^127\.0\.0\.1:\d+$/);
@@ -136,7 +142,8 @@ test('only the owner can finish a new guided upload, retry keeps one generation 
     const avatar=db.collection('avatars').doc(),id='1-'+avatar.id;
     const job=avatar.collection('galleryUploads').doc(id);
     const name=avatar.path+'/videos/'+id+'_test.mp4',file=bucket.file(name);
-    const bytes=await readFile((await clip(t)).src);
+    const expectedMs=full?10000:2100;
+    const bytes=await readFile((await clip(t,'libx264','aac',String(expectedMs/1000))).src);
     const contentMd5=createHash('md5').update(bytes).digest('base64');
     const call=(owner=uid)=>finishHeroMp4.run({auth:{uid:owner},data:{avatarId:avatar.id,documentId:id}});
     await avatar.set({id:avatar.id,userId:uid,updatedAt:1});
@@ -155,6 +162,7 @@ test('only the owner can finish a new guided upload, retry keeps one generation 
       statement:str(statement),text:str(statement)});
     const intent=owned(job.path,{id:str(id),avatarId:str(avatar.id),createdAt:{integerValue:'1'},ownerUid:str(uid),
       profile:{booleanValue:true},convertHero:{booleanValue:true},type:str('video'),isFree:{booleanValue:true},
+      ...(full?{fullProfileVideo:{booleanValue:true}}:{}),
       originalFileName:str('test.mp4'),storagePath:str(name),byteLength:{integerValue:String(bytes.length)},
       contentMd5:str(contentMd5),bucket:str(bucket.name),state:str('pending')});
     const forged=owned(job.path,{...intent.update.fields,heroOutput:{mapValue:{fields:{}}}});
@@ -200,7 +208,7 @@ test('only the owner can finish a new guided upload, retry keeps one generation 
     const attempts=await Promise.allSettled([call(),call()]);
     const done=attempts.find(r=>r.status==='fulfilled');
     if (!done) throw (attempts.find(r=>r.reason?.details?.reason!=='hero-busy')||attempts[0]).reason;
-    assert.equal(done.value.durationMs,2100);
+    assert.equal(done.value.durationMs,expectedMs);
     const meta=(await file.getMetadata())[0];
     assert.notEqual(meta.generation,initial.generation);
     assert.equal(meta.contentType,'video/mp4');
@@ -209,14 +217,14 @@ test('only the owner can finish a new guided upload, retry keeps one generation 
     // Simulate process loss after replacing the object and before the
     // acknowledgment transaction. Checkpoint recovery must not re-encode.
     await job.update({heroOutput:admin.firestore.FieldValue.delete()});
-    assert.equal((await call()).durationMs,2100);
+    assert.equal((await call()).durationMs,expectedMs);
     assert.equal((await file.getMetadata())[0].generation,meta.generation);
     const url=(await job.get()).get('heroOutput.url');
     assert.ok(url.startsWith('http://'+process.env.FIREBASE_STORAGE_EMULATOR_HOST+'/'));
     const response=await fetch(url);
     assert.equal(response.status,200);
     assert.equal((await response.arrayBuffer()).byteLength,Number(meta.size));
-    assert.equal((await call()).durationMs,2100);
+    assert.equal((await call()).durationMs,expectedMs);
     assert.equal((await file.getMetadata())[0].generation,meta.generation);
     assert.equal((await bucket.getFiles({prefix:avatar.path+'/'}))[0].length,1);
     await assert.rejects(reserveOwnerStorage.run({auth:{uid},data:{path:name,size:bytes.length,mediaId:id}}),
@@ -239,10 +247,10 @@ test('only the owner can finish a new guided upload, retry keeps one generation 
       ];
       return commit(writes);
     }
-    assert.equal((await publish(url+'x',2100)).status,403);
-    assert.equal((await publish(url,2101)).status,403);
-    assert.equal((await publish(url,2100)).status,200);
+    assert.equal((await publish(url+'x',expectedMs)).status,403);
+    assert.equal((await publish(url,expectedMs+1)).status,403);
+    assert.equal((await publish(url,expectedMs)).status,200);
     assert.equal((await job.get()).exists,false);
-    assert.equal((await target.get()).get('durationMs'),2100);
+    assert.equal((await target.get()).get('durationMs'),expectedMs);
     await assert.rejects(call(),{code:'aborted'});
   });

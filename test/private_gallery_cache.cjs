@@ -391,8 +391,14 @@ test('Safari private Home transfer waits for moving frames and cancels the activ
       querySelector:selector=>selector==='main'?main:selector==='[data-guest-preview]'?panel:{},
       setAttribute(){},dispatchEvent(){}};
     const document={body:{},readyState:'complete',
+      addEventListener(name,fn){if(name==='visibilitychange')events.visibility=fn;},
       getElementById:id=>id==='home-start'?shell:id==='home-intro'?{}:{textContent:'{"options":{"projectId":"demo"}}'},
-      createElement(tag){assert.equal(tag,'video');return video;}};
+      createElement(tag){
+        if (tag==='canvas' && action==='render blocked') return {getContext:()=>({
+          drawImage(){},getImageData(){return {data:[video.currentTime<2.6 ? 0 : 90,0,0,255]};}
+        })};
+        assert.equal(tag,'video');return video;
+      }};
     const window={addEventListener(){},privateHomeAvatar:()=>'avatar',
       hauauAvatarViewer:()=>JSON.stringify({project:'demo',uid:'owner',login:7}),
       hauauPrivateGalleryConnection:{transferring:true,end(){},owns:()=>true,
@@ -434,6 +440,7 @@ test('Safari private Home transfer waits for moving frames and cancels the activ
       return;
     }
     assert.equal(panel.hidden,false,'the decoder must be able to receive compositor frames');
+    assert.equal(shell.dataset.privateDecoding,'1','an unhidden decoder is not yet a visible Home card');
     assert.equal(start.transferDecodeRemaining,1200);
     function frame(mediaTime) {
       assert.equal(frames.size,1);
@@ -473,6 +480,9 @@ test('Safari private Home transfer waits for moving frames and cancels the activ
       const sample=timers.keys().next().value;
       timers.delete(sample);
       sample();
+      await stillWaiting();
+      video.currentTime=2.61;
+      events.timeupdate();
       await Promise.resolve();
       assert.equal(timers.size,0);
       assert.equal(revealed,1);
@@ -489,6 +499,19 @@ test('Safari private Home transfer waits for moving frames and cancels the activ
     video.currentTime=2.46;
     frame(2.4);
     await stillWaiting();
+    if (action==='present') {
+      const before=serial;
+      document.hidden=true;
+      events.visibility();
+      assert.equal(serial,before);
+      document.hidden=false;
+      events.visibility();
+      assert.ok(cancelled.includes(before));
+      assert.equal(frames.size,1);
+      frame(2.46);
+      await stillWaiting();
+      assert.equal(video.currentTime,2.46);
+    }
     if (action!=='present') {
       const id=serial, late=frames.get(id);
       if (action==='revoke') receive({stop:true});
@@ -548,6 +571,7 @@ test('Safari private Home transfer waits for moving frames and cancels the activ
     if (adopted) assert.ok(video.parentNode && !video.paused);
     if (action==='present') {
       assert.equal(main.style.opacity,'');
+      assert.equal(shell.dataset.privateDecoding,undefined);
       assert.deepEqual(marks,['hauau-private-gallery-ready']);
     } else assert.equal(video.style.opacity,'','only forward motion reveals the adopted player');
   });

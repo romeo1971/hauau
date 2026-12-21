@@ -29,6 +29,8 @@ external JSFunction _mount(
   JSBoolean active,
   JSNumber? proof,
   JSFunction? claimPreview,
+  JSBoolean homeSlot,
+  JSString? poster,
 );
 @JS('hauauPrivateGalleryStart.takeNeighbor')
 external JSPromise<JSString> _takeNeighbor(
@@ -158,7 +160,10 @@ String finishPrivateGalleryStart(String scope) =>
 
 bool hasVisiblePrivateHomeStart(String id) =>
     dom.document
-        .querySelector('#home-start:has([data-guest-preview]:not([hidden]))')
+        // The Mac Safari decoder can be mounted at opacity zero while seeking.
+        .querySelector(
+          '#home-start:not([data-private-decoding]):has([data-guest-preview]:not([hidden]))',
+        )
         ?.getAttribute('data-private-home-start') ==
     id;
 
@@ -187,6 +192,10 @@ external JSObject? _takeSwipe(JSString scope, JSString key, JSNumber proof);
 external void _releaseSwipe(JSObject element);
 @JS('hauauPrivateGalleryStart.ownsSwipe')
 external JSBoolean _ownsSwipe(JSObject element);
+@JS('hauauPlayedHomeFrame')
+external JSBoolean _playedHomeFrame(dom.HTMLVideoElement video);
+@JS('hauauGalleryVideoSource')
+external JSString _galleryVideoSource(dom.HTMLVideoElement video, JSString url);
 
 @JS('hauauHeroSound.prepare')
 external void _prepareHeroSound(dom.HTMLVideoElement video);
@@ -215,6 +224,7 @@ class PrivateSwipeMedium {
     Uint8List? bytes,
     String mime,
     bool video, {
+    String? poster,
     int initialMilliseconds = 0,
     bool completeFile = true,
   }) {
@@ -230,6 +240,7 @@ class PrivateSwipeMedium {
         ..loop = completeFile
         ..playsInline = true
         ..preload = 'auto';
+      if (poster != null) clip.poster = poster;
       if (initialMilliseconds > 0) {
         _seek = initialMilliseconds / 1000;
         clip.addEventListener(
@@ -256,7 +267,12 @@ class PrivateSwipeMedium {
       // Prepare before decoding. Changing the selected audio track while
       // handing the visible swipe video to the gallery can interrupt Safari.
       if (globalContext.has('hauauHeroSound')) _prepareHeroSound(clip);
-      clip.src = url;
+      clip.src =
+          completeFile &&
+              cached != null &&
+              globalContext.has('hauauGalleryVideoSource')
+          ? _galleryVideoSource(clip, url.toJS).toDart
+          : url;
     } else {
       final image = dom.HTMLImageElement()..src = url;
       element = image;
@@ -267,7 +283,7 @@ class PrivateSwipeMedium {
     }
     element.style.cssText =
         'display:block;width:100%;height:100%;object-fit:cover;pointer-events:none';
-    if (video) element.style.opacity = '0';
+    if (video && poster == null) element.style.opacity = '0';
   }
   PrivateSwipeMedium._presented(this.element) : _borrowed = true {
     _finish(true);
@@ -295,6 +311,8 @@ class PrivateSwipeMedium {
   double? _wheelStart;
   bool _retriedWheelPlay = false;
   int? _wheelFrame;
+  dom.HTMLElement? _checkedReturnSlot;
+  bool _returnFrame = false;
   dom.HTMLElement? _surfaceSlot;
   PrivateSwipeFrames? _frames;
 
@@ -324,9 +342,19 @@ class PrivateSwipeMedium {
       if (_retriedWheelPlay || video.ended) return false;
       _retriedWheelPlay = true;
       _frames = null;
+      _returnFrame = false;
       setForeground(true);
       if (video.paused) return false;
     }
+    // Only the already presented element borrowed under the same grant
+    // can return without a fresh callback. Never sample a new preload.
+    if (_borrowed && !identical(_checkedReturnSlot, slot)) {
+      _checkedReturnSlot = slot;
+      _returnFrame =
+          globalContext.has('hauauPlayedHomeFrame') &&
+          _playedHomeFrame(video).toDart;
+    }
+    if (_returnFrame) return true;
     if (!video.has('requestVideoFrameCallback')) {
       return !video.paused && (video.currentTime - _wheelStart!).abs() > .035;
     }
@@ -363,6 +391,8 @@ class PrivateSwipeMedium {
     if (_wheelFrame case final frame?) video.cancelVideoFrameCallback(frame);
     _wheelFrame = null;
     _frames = null;
+    _checkedReturnSlot = null;
+    _returnFrame = false;
     _wheelStart = null;
     _retriedWheelPlay = false;
     if (cancel &&
@@ -516,8 +546,8 @@ class PrivateSwipeMedium {
 Widget privateGallerySurface(
   String scope,
   String key,
-  String version,
-  String url,
+  String? version,
+  String? url,
   bool video,
   ValueChanged<String> onStartAction,
   ValueChanged<bool> onFrame,
@@ -525,7 +555,11 @@ Widget privateGallerySurface(
   bool active,
   bool covered,
   int? proof,
+  bool homeSlot,
+  String? poster,
 ) => _GalleryFile(
+  poster: poster,
+  homeSlot: homeSlot,
   scope: scope,
   fileKey: key,
   version: version,
@@ -541,6 +575,8 @@ Widget privateGallerySurface(
 
 class _GalleryFile extends StatefulWidget {
   const _GalleryFile({
+    required this.poster,
+    required this.homeSlot,
     required this.scope,
     required this.fileKey,
     required this.version,
@@ -553,7 +589,9 @@ class _GalleryFile extends StatefulWidget {
     required this.covered,
     required this.proof,
   });
-  final String scope, fileKey, version, url;
+  final String scope, fileKey;
+  final String? version, url, poster;
+  final bool homeSlot;
   final int? proof;
   final bool video;
   final ValueChanged<String> onStartAction;
@@ -566,25 +604,33 @@ class _GalleryFile extends StatefulWidget {
 
 class _GalleryFileState extends State<_GalleryFile> {
   JSFunction? release;
+  JSObject? slot;
   bool failed = false;
 
   @override
   void didUpdateWidget(_GalleryFile oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.active != widget.active) {
-      release?.callAsFunction(null, widget.active.toJS);
+    if (oldWidget.version == null && widget.version != null && slot != null) {
+      attach(slot!);
+    } else if (oldWidget.active != widget.active ||
+        oldWidget.poster != widget.poster) {
+      release?.callAsFunction(null, widget.active.toJS, widget.poster?.toJS);
     }
   }
 
   void attach(Object element) {
-    if (!mounted) return;
+    if (!mounted || release != null) return;
+    slot = element as JSObject;
+    final version = widget.version;
+    final url = widget.url;
+    if (version == null || url == null) return;
     final labels = _galleryLabels(context);
     release = _mount(
-      element as JSObject,
+      slot!,
       widget.scope.toJS,
       widget.fileKey.toJS,
-      widget.version.toJS,
-      widget.url.toJS,
+      version.toJS,
+      url.toJS,
       widget.video.toJS,
       labels.jsify()!,
       ((String action) {
@@ -611,11 +657,14 @@ class _GalleryFileState extends State<_GalleryFile> {
           (() => mounted && preview._claim()).toJS,
         _ => null,
       },
+      widget.homeSlot.toJS,
+      widget.poster?.toJS,
     );
   }
 
   @override
   void dispose() {
+    slot = null;
     release?.callAsFunction();
     super.dispose();
   }

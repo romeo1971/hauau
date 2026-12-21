@@ -29,6 +29,7 @@ class PrivateSwipeMedium {
     Uint8List? bytes,
     String mime,
     bool video, {
+    String? poster,
     int initialMilliseconds = 0,
     bool completeFile = true,
   });
@@ -53,8 +54,8 @@ class PrivateSwipeMedium {
 Widget privateGallerySurface(
   String scope,
   String key,
-  String generation,
-  String url,
+  String? generation,
+  String? url,
   bool video,
   ValueChanged<String> onStartAction,
   ValueChanged<bool> onFrame,
@@ -62,6 +63,8 @@ Widget privateGallerySurface(
   bool active,
   bool covered,
   int? proof,
+  bool homeSlot,
+  String? poster,
 ) => const SizedBox.shrink();
 void bindPrivateFeedMarks(
   String Function(String account, String id, String version) read,
@@ -87,7 +90,15 @@ void restorePrivateHomePortrait(
   String? revision, {
   required bool pending,
 }) {}
+bool get hasHomeDiskHint => false;
+(String, String, String)? takeHomeDiskHint(String viewer, String id) => null;
+Future<Map<String, dynamic>?>? takeHomeMedia(
+  String scope,
+  String key,
+  String generation,
+) => null;
 bool get hasVideoDisk => false;
+int homeVideoPrefix(Uint8List bytes, int total, int startMs) => 0;
 Future<String> videoGeneration(String scope, String key) async => '';
 Future<void> retainVideo(
   String scope,
@@ -110,8 +121,9 @@ Future<void> writeVideo(
   String generation,
   String mime,
   String secret,
-  Uint8List bytes,
-) async {}
+  Uint8List bytes, {
+  bool partial = false,
+}) async {}
 
 Future<Map<String, dynamic>?> privateGalleryFile(
   String scope,
@@ -205,8 +217,9 @@ Future<Uint8List> cutProfileVideo(
   String url,
   int startMs,
   int endMs,
-  ValueChanged<double> progress,
-) => throw UnsupportedError('Browser encoder');
+  ValueChanged<double> progress, {
+  Future<void>? abort,
+}) => throw UnsupportedError('Browser encoder');
 
 Widget profileClipSurface(String source, Widget player) => player;
 
@@ -216,6 +229,7 @@ class ProfileClipPreview {
   String remember(String source, Uint8List bytes, String mime) => source;
   Future<String> prepare(String url, [ValueChanged<int>? progress]) async =>
       url;
+  void cancelPending(Future<String> request) {}
   void dispose() {}
 }
 
@@ -440,6 +454,11 @@ void rememberGuestMedia(
 }) {}
 Map<String, dynamic>? guestFeedResume(String id, {String? scope}) => null;
 void markVisibleHomePage(String sessionKey, String publicId) {}
+void setHomeVideoWindow(
+  String viewer,
+  String current,
+  List<String> neighbors,
+) {}
 double takeGuestWheel(String id, int epoch) => 0;
 bool get checksGuestWheelFrame => false;
 bool get primesGuestWheelVideo => false;
@@ -506,12 +525,19 @@ bool get guestOpening => false;
 bool get hasHomeStart => false;
 String? get homeStartLogin => null;
 String avatarWheelPhase(Duration timeStamp) => '';
+String homeInputPhase(Duration timeStamp) => '';
+bool get supportsHomeScrollEnd => false;
+Widget homeScrollInput(
+  ValueChanged<double> move,
+  ValueChanged<bool?> release,
+) => const SizedBox.shrink();
 
 String? readyHomeClip(String id, int epoch) => null;
-void releaseStartupHomeSwipeCapture() {}
+bool releaseStartupHomeSwipeCapture({bool wheelOnly = false}) => true;
 Stream<void> get startupHomeSwipes => const Stream.empty();
 ({String? avatar, List<int> steps})? takeStartupHomeSwipe({
   String? favoriteId,
+  bool wheelOnly = false,
 }) => null;
 String takeAvatarToolbarAction(String id, bool mediaReady) => '';
 bool finishHomeStart() => false;

@@ -3,6 +3,7 @@ import {isLiveAvatar, privateChatDeadlines} from './avatarPublication';
 import {guestGalleryCandidate, guestGalleryName, memberRef, allowsPasswordlessAvatarAccess, privateNames} from './avatarAccess';
 import { liveVoiceChat } from './chatCapabilities';
 import {activeAccountOwners} from './stripeAccountOwner';
+import {heroPosters} from './heroPoster';
 import * as admin from 'firebase-admin';
 import {FieldPath, FieldValue} from 'firebase-admin/firestore';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
@@ -92,6 +93,17 @@ type Profile = NonNullable<ReturnType<typeof projectPublicAvatar>>;
 function mediaVersion(doc: FirebaseFirestore.DocumentSnapshot) {
   const stamp = doc.updateTime;
   return stamp ? {mediaVersion:`${stamp.seconds}:${stamp.nanoseconds}`} : {};
+}
+
+async function withVideoPosters<T extends {id:string; feedVideoUrl?:string}>(
+  rows:T[], tx?:FirebaseFirestore.Transaction,
+) {
+  const posters = await heroPosters(rows,tx).catch(() => null);
+  return rows.map(row => {
+    const poster = posters?.get(row.id);
+    return poster && /^https?:\/\//.test(poster.url)
+      ? {...row,feedVideoPoster:{source:row.feedVideoUrl,url:poster.url}} : row;
+  });
 }
 
 async function visibleProfiles(docs:FirebaseFirestore.DocumentSnapshot[], includeHeroDurations = false, includeFeedVideo = false) {
@@ -253,7 +265,7 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
         const row = {...projectPublicAvatar(doc.id,doc.data(),true)!, ...mediaVersion(doc)};
         return row.hasFeedVideo ? {...row,feedVideoUrl:doc.get('training.heroVideoUrl')} : row;
       });
-      return {revision:stamp ? stamp.seconds+':'+stamp.nanoseconds : null,items};
+      return {revision:stamp ? stamp.seconds+':'+stamp.nanoseconds : null,items:await withVideoPosters(items,tx)};
     },{readOnly:true});
   }
   if (data?.favorite === true && Array.isArray(id)) {
@@ -293,7 +305,7 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
           ? {...profile, feedVideoUrl: doc.get('training.heroVideoUrl')}
           : profile;
       }).filter(row => row !== null);
-      return {items, next: docs.length === size ? docs[size - 1].id : null,
+      return {items:await withVideoPosters(items), next: docs.length === size ? docs[size - 1].id : null,
         ...(data.checkpointVersion===1 && {checkpointVersion:1})};
     });
   }
@@ -341,12 +353,13 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
     }
     if (feedVideo) {
       const url = source.training?.heroVideoUrl;
-      return {items: isLiveAvatar(doc) && typeof url === 'string' && url.trim() ? [{id, feedVideoUrl: url}] : [], next: null};
+      return {items: isLiveAvatar(doc) && typeof url === 'string' && url.trim()
+        ? await withVideoPosters([{id, feedVideoUrl: url}]) : [], next: null};
     }
     if (open?.has(id)) {
       return {items:[galleryReference(doc)],next:null};
     }
-    return {items: profile && (!playback || profile.privateChatForMs > 0) ? [playback ? {...profile, playback: projectChatPlayback(source)} : profile] : [], next: null,
+    return {items: profile && (!playback || profile.privateChatForMs > 0) ? [playback ? {...profile, playback: projectChatPlayback(source)} : (await withVideoPosters([profile]))[0]] : [], next: null,
       ...checkpoint};
   }
   if (slug) query = query.where('slug', '==', slug);
@@ -359,8 +372,9 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
       memberHome || slug ? openGalleryIds(page.docs,uid) : Promise.resolve(new Set<string>()),
       activeAccountOwners(avatars.firestore,page.docs.map(doc=>doc.get('userId')))]);
     const profiles = new Map(published.map(row=>[row.id,row]));
-    return {items:page.docs.filter(doc=>owners.has(doc.get('userId')))
-      .map(doc=>open.has(doc.id) ? galleryReference(doc) : profiles.get(doc.id)).filter(Boolean),
+    const items = page.docs.filter(doc=>owners.has(doc.get('userId')))
+      .map(doc=>open.has(doc.id) ? galleryReference(doc) : profiles.get(doc.id)).filter(row=>row !== undefined);
+    return {items:memberHome ? await withVideoPosters(items) : items,
       ...(memberHome && data.checkpointVersion===1 && {checkpointVersion:1}),
       next: !slug && page.size === limit ? page.docs[limit - 1].id : null};
   }

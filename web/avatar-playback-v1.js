@@ -53,6 +53,9 @@ const avatarPlayback = (() => {
     !/Android|Mobile|Tablet/.test(navigator.userAgent);
   const desktopSafari = typeof navigator !== 'undefined' && navigator.vendor === 'Apple Computer, Inc.' &&
     /Macintosh/.test(navigator.userAgent) && !/Mobile/.test(navigator.userAgent) && !(navigator.maxTouchPoints > 1);
+  const macChromium = typeof navigator !== 'undefined' && navigator.userAgentData?.mobile === false &&
+    navigator.userAgentData.platform === 'macOS' && navigator.userAgentData.brands.some(b => b.brand === 'Chromium') &&
+    typeof Request !== 'undefined' && 'isReloadNavigation' in Request.prototype;
   const guestProtocol = firefoxDesktop ? 'guest-public-v23' : desktopSafari ? 'guest-public-v26' : 'guest-public-v21';
   function takeReloadTicket(project,opening) {
     try {
@@ -341,6 +344,21 @@ const avatarPlayback = (() => {
       active?.page?.items?.some(row => row.id === selected && row.isPublic === true &&
         row.hasFeedVideo && row.feedVideoUrl === media.video);
     const data = {...checkpoint, account, until:video ? Number.MAX_SAFE_INTEGER : Date.now()+lifetime};
+    // A public startup picture can cross tabs for the same member login.
+    // Never propagate an administrator's tab-local choice of user view.
+    if (scope === '/home' && typeof navigator !== 'undefined' &&
+        /Macintosh/.test(navigator.userAgent) && !/Mobile/.test(navigator.userAgent) && !(navigator.maxTouchPoints > 1)) {
+      delete data.publicPreview;
+      if (video && account) {
+        try {
+          const login = JSON.parse(account);
+          if (login.project === project &&
+              sessionStorage.getItem('hauau.memberStart.' + project) === login.uid + '.' + login.login) {
+            data.publicPreview = true;
+          }
+        } catch (_) { /* Keep the normal role gate. */ }
+      }
+    }
     try {
       sessionStorage.setItem(name,JSON.stringify({...data,neighborPortraits,guestClocks}));
     } catch (error) {
@@ -356,5 +374,5 @@ const avatarPlayback = (() => {
       // discard the only tab-local image when just the durable store is full.
     }
   }
-  return {login,key,read,write,removeLegacyGuest,lifetime,guestProtocol,firefoxDesktop,desktopSafari,takeReloadTicket,primeGuest,takeGuest,workerCheckpoint,startGuestClip};
+  return {login,key,read,write,removeLegacyGuest,lifetime,guestProtocol,firefoxDesktop,desktopSafari,macChromium,takeReloadTicket,primeGuest,takeGuest,workerCheckpoint,startGuestClip};
 })();

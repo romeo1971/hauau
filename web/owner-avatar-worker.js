@@ -427,6 +427,18 @@ function attachOwnerFeed(port, {ownerFeedId: id, options, uid, login}) {
   emit();
   port.onmessage = ({data}) => {
     if (feed !== visit || visit.port !== port) return port.close();
+    if (data?.posterFor && visit.clip === data.posterFor && matches(auth.currentUser)) {
+      const current = visit.row;
+      (async () => {
+        if (!self.hauauOwnerVideoPoster) importScripts('owner-video-poster.js?v=1');
+        const poster = await self.hauauOwnerVideoPoster(app,id,data.posterFor);
+        if (poster && feed === visit && visit.port === port && current === visit.row &&
+            visit.clip === data.posterFor && matches(auth.currentUser)) {
+          port.postMessage({posterFor:data.posterFor,poster});
+        }
+      })().catch(() => {});
+      return;
+    }
     if (data?.clip && matches(auth.currentUser) && visit.clip === data.clip && visit.photos === false &&
         data.blob instanceof Blob && data.blob.size > 0 && data.blob.size <= 50 * 1024 * 1024) {
       if (!visit.clipSource) visit.clipSource = URL.createObjectURL(data.blob);

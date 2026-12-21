@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Đã xóa video",
+  "avatars.details.videosDeleted": "Đã xóa các video",
+  "avatars.details.imageDeleted": "Đã xóa hình ảnh",
+  "avatars.details.imagesDeleted": "Đã xóa các hình ảnh",
+  "avatars.details.keepPhoto": "Avatar cần có ít nhất một ảnh đại diện.",
   "payment.cards": "Thẻ đã lưu",
   "payment.hint": "Tùy chọn để thanh toán nhanh mà không nhập lại thẻ",
   "payment.add": "Thêm thẻ",

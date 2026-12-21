@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "影片已成功刪除",
+  "avatars.details.videosDeleted": "所選影片已成功刪除",
+  "avatars.details.imageDeleted": "圖片已成功刪除",
+  "avatars.details.imagesDeleted": "所選圖片已成功刪除",
+  "avatars.details.keepPhoto": "虛擬角色至少需要一張個人檔案照片。",
   "payment.cards": "已儲存的銀行卡",
   "payment.hint": "可選擇儲存卡片，日後付款時無需重新輸入卡號",
   "payment.add": "新增銀行卡",

@@ -16,6 +16,8 @@ void main() {
     bool Function(int, int)? canReplayStartupStep,
     VoidCallback? cancelWheelPreview,
     bool paintWheelNeighbors = false,
+    bool atHomeEntry = false,
+    String Function(Duration)? wheelPhase,
     bool? Function(int)? waitingForWheelFile,
   }) async {
     pages = PageController(initialPage: 2);
@@ -30,7 +32,10 @@ void main() {
             index: index,
             itemCount: 6,
             wheelTarget: wheelTarget,
+            wheelPhase: wheelPhase ?? (_) => '',
             paintWheelNeighbors: paintWheelNeighbors,
+            homeWheelInput: atHomeEntry,
+            atHomeEntry: atHomeEntry && index == 2,
             waitingForWheelFile: waitingForWheelFile,
             pageKey: paintWheelNeighbors ? (index) => ValueKey(index) : null,
             canReplayStartupStep: canReplayStartupStep,
@@ -107,6 +112,95 @@ void main() {
     await tester.pump(const Duration(milliseconds: 16));
   }
 
+  for (final width in [390.0, 1200.0]) {
+    testWidgets(
+      'Safari Home trackpad moves during read-only preview at $width',
+      (tester) async {
+        await tester.binding.setSurfaceSize(Size(width, 720));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final key = GlobalKey<AvatarMediaPagesState>();
+        pages = PageController();
+        addTearDown(pages.dispose);
+        var index = 0, taps = 0;
+        final settled = <int>[];
+        Future<void> show({bool preview = true, bool locked = true}) =>
+            tester.pumpWidget(
+              MaterialApp(
+                home: StatefulBuilder(
+                  builder: (_, update) => HomePreviewInput(
+                    locked: locked,
+                    previewPager: preview ? () => key.currentState : null,
+                    child: Center(
+                      child: SizedBox(
+                        width: 390,
+                        child: AvatarMediaPages(
+                          key: key,
+                          controller: pages,
+                          index: index,
+                          itemCount: 3,
+                          pageKey: (i) => ValueKey(i),
+                          wheelTarget: (from, to) =>
+                              (identity: (from, to), ready: true),
+                          paintWheelNeighbors: true,
+                          onSettled: (next) => update(() {
+                            index = next;
+                            settled.add(next);
+                          }),
+                          itemBuilder: (_, i) => GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => taps++,
+                            child: Center(child: Text('Avatar $i')),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+        final center = Offset(width / 2, 300);
+        Future<void> packet(double dy, {double dx = 0, Offset? at}) async {
+          await tester.sendEventToBinding(
+            PointerScrollEvent(
+              position: at ?? center,
+              scrollDelta: Offset(dx, dy),
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+
+        await show(preview: false);
+        await packet(45);
+        expect(pages.page, 0);
+        await show();
+        final pager = key.currentState;
+        await tester.tapAt(center);
+        await tester.dragFrom(center, const Offset(0, -180));
+        await packet(30, dx: 50);
+        if (width > 390) await packet(40, at: const Offset(40, 300));
+        expect(pages.page, 0);
+        expect(taps, 0);
+        await packet(8);
+        expect(pages.position.pixels, 8);
+        await packet(12);
+        await packet(9);
+        expect(pages.position.pixels, 29);
+        await packet(340);
+        await tester.pumpAndSettle();
+        expect(settled, [1]);
+        await packet(-10);
+        await show(locked: false);
+        expect(key.currentState, same(pager));
+        await packet(-20);
+        await packet(-340);
+        await tester.pumpAndSettle();
+        expect(settled, [1, 0]);
+        await tester.tapAt(center);
+        expect(taps, 1);
+      },
+    );
+  }
+
   testWidgets(
     'a captured Home wheel waits for motion before selecting and returning',
     (tester) async {
@@ -136,7 +230,59 @@ void main() {
     },
   );
 
+  for (final safari in [false, true]) {
+    for (final input in ['touch', 'wheel', 'startup']) {
+      testWidgets(
+        'Home opens upward only even at a restored index ($input, Safari $safari)',
+        (tester) async {
+          await openFeed(
+            tester,
+            atHomeEntry: true,
+            paintWheelNeighbors: safari,
+            startupSteps: input == 'startup' ? [-1] : null,
+          );
+          final origin = pages.position.pixels;
+          if (input == 'touch') {
+            final finger = await tester.startGesture(const Offset(300, 80));
+            await finger.moveBy(const Offset(0, 60));
+            await finger.moveBy(const Offset(0, 360));
+            expect(pages.position.pixels, origin);
+            await finger.up();
+          } else if (input == 'wheel') {
+            await scroll(tester, -700, ms: 100);
+            expect(pages.position.pixels, origin);
+          }
+          await tester.pumpAndSettle();
+          expect(pages.page, 2);
+          expect(selected, isEmpty);
+          await scroll(tester, 710, ms: 116);
+          await tester.pumpAndSettle();
+          await scroll(tester, -710, ms: 148);
+          await tester.pumpAndSettle();
+          expect(selected, [3, 2]);
+        },
+      );
+    }
+  }
+
   Finder card(int index) => find.text('Avatar $index', skipOffstage: false);
+
+  for (final width in [390.0, 1200.0]) {
+    testWidgets('Home reuses a visited card two steps back at $width', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(Size(width, 600));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await openFeed(tester, paintWheelNeighbors: true);
+      final first = tester.element(card(2));
+      for (final delta in [600.0, 600.0, -600.0, -600.0]) {
+        await scroll(tester, delta);
+        await tester.pumpAndSettle();
+      }
+      expect(selected, [3, 4, 3, 2]);
+      expect(tester.element(card(2)), same(first));
+    });
+  }
 
   testWidgets(
     'a mounted Home gallery keeps its player through a late grant and tab return',
@@ -175,26 +321,31 @@ void main() {
   );
 
   testWidgets(
-    'a slow granted predecessor retains a single step until playback',
+    'live Home trackpad moves while a granted file is still loading',
     (tester) async {
       var loading = true;
       await openFeed(
         tester,
         paintWheelNeighbors: true,
-        waitingForWheelFile: (index) => index == 1 && loading,
+        waitingForWheelFile: (i) => loading,
         wheelTarget: (from, to) => (identity: (from, to), ready: !loading),
       );
       final previous = tester.element(card(1));
-      await scroll(tester, -710);
-      await tester.pump(const Duration(seconds: 4));
-      expect(pages.page, 2);
-      expect(selected, isEmpty);
-      loading = false;
+      final start = pages.position.pixels;
+      await scroll(tester, -7);
+      expect(pages.position.pixels, start - 7);
+      await scroll(tester, -149);
+      expect(pages.position.pixels, start - 156);
+      await scroll(tester, -160);
       await tester.pumpAndSettle();
       expect(selected, [1]);
       expect(tester.element(card(1)), same(previous));
-      await scroll(tester, 710);
+      await scroll(tester, 44);
+      await scroll(tester, 270);
       await tester.pumpAndSettle();
+      expect(selected, [1, 2]);
+      loading = false;
+      await tester.pump(const Duration(seconds: 9));
       expect(selected, [1, 2]);
     },
   );
@@ -253,35 +404,114 @@ void main() {
     },
   );
 
-  testWidgets(
-    'Home paints the requested neighbor before moving the same card into view',
-    (tester) async {
-      var ready = false;
-      await openFeed(
-        tester,
-        paintWheelNeighbors: true,
-        wheelTarget: (from, to) => (identity: (from, to), ready: ready),
-      );
-      final target = tester.element(card(3));
-      await scroll(tester, 710);
-      expect(pages.page, 2);
-      expect(tester.element(card(3)), same(target));
-      expect(tester.getRect(card(3)), tester.getRect(card(2)));
-      ready = true;
-      await tester.pumpAndSettle();
-      expect(selected, [3]);
-      expect(tester.element(card(3)), same(target));
-      final previous = tester.element(card(2));
-      ready = false;
-      await scroll(tester, -710);
-      expect(tester.getRect(card(2)), tester.getRect(card(3)));
-      await tester.pump(const Duration(seconds: 3));
-      await tester.pumpAndSettle();
-      expect(pages.page, 3);
-      expect(tester.element(card(2)), same(previous));
-      expect(selected, [3]);
-    },
-  );
+  for (final ready in [true, false]) {
+    testWidgets(
+      'live Home trackpad applies every packet in the same frame (ready: $ready)',
+      (tester) async {
+        await openFeed(
+          tester,
+          paintWheelNeighbors: true,
+          wheelTarget: (from, to) => (identity: (from, to), ready: ready),
+        );
+        final start = pages.position.pixels;
+        var distance = 0.0;
+        for (final dy in [3.0, 9.0, 147.0, -21.0, -160.0, -10.0]) {
+          await tester.sendEventToBinding(
+            PointerScrollEvent(
+              position: const Offset(300, 250),
+              scrollDelta: Offset(0, dy),
+            ),
+          );
+          distance += dy;
+          expect(pages.position.pixels, start + distance);
+        }
+        await tester.pumpAndSettle();
+        expect(selected, isEmpty);
+        expect(pages.page, 2);
+      },
+    );
+  }
+
+  for (final delayed in [false, true]) {
+    testWidgets(
+      'captured Home scroll keeps intermediate positions after a stalled frame (delayed: $delayed)',
+      (tester) async {
+        var ready = !delayed;
+        await openFeed(
+          tester,
+          paintWheelNeighbors: true,
+          startupSteps: [1],
+          canReplayStartupStep: (_, _) => true,
+          wheelTarget: (from, to) => (identity: (from, to), ready: ready),
+        );
+        if (delayed) {
+          await tester.pump(const Duration(milliseconds: 310));
+          expect(pages.page, 2);
+          ready = true;
+          await tester.pump();
+        }
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 260));
+        expect(pages.page!, inExclusiveRange(2, 2.5));
+        final first = pages.page!;
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(pages.page!, inExclusiveRange(first, 3));
+        await tester.pumpAndSettle();
+        expect(selected, [3]);
+        await scroll(tester, -710, ms: 1500);
+        await tester.pumpAndSettle();
+        expect(selected, [3, 2]);
+      },
+    );
+  }
+
+  testWidgets('captured Home steps still check the next card in order', (
+    tester,
+  ) async {
+    var ready = false;
+    final checked = <(int, int)>[];
+    await openFeed(
+      tester,
+      paintWheelNeighbors: true,
+      startupSteps: [1, 1],
+      canReplayStartupStep: (_, _) => true,
+      wheelTarget: (from, to) {
+        checked.add((from, to));
+        return (identity: (from, to), ready: to != 4 || ready);
+      },
+    );
+    for (var i = 0; i < 32; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(pages.page!, lessThanOrEqualTo(3.0));
+    }
+    expect(checked, contains((3, 4)));
+    expect(selected, [3]);
+    ready = true;
+    await tester.pumpAndSettle();
+    expect(selected, [3, 4]);
+  });
+
+  testWidgets('live Home trackpad takes over from a pending startup step', (
+    tester,
+  ) async {
+    var ready = false;
+    await openFeed(
+      tester,
+      paintWheelNeighbors: true,
+      startupSteps: [1],
+      canReplayStartupStep: (_, _) => true,
+      wheelTarget: (from, to) => (identity: (from, to), ready: ready),
+    );
+    await tester.pump();
+    expect(tester.getRect(card(3)), tester.getRect(card(2)));
+    final start = pages.position.pixels;
+    await scroll(tester, -36);
+    expect(pages.position.pixels, start - 36);
+    await scroll(tester, -300);
+    ready = true;
+    await tester.pumpAndSettle();
+    expect(selected, [1]);
+  });
 
   testWidgets(
     'a Home wheel still waits after 1800 ms and accepts a confirmed photo',
@@ -436,51 +666,24 @@ void main() {
     },
   );
 
-  for (final startup in [true, false]) {
-    testWidgets(
-      'a trailing Home wheel keeps the pending video (startup: $startup)',
-      (tester) async {
-        var ready = false;
-        var resets = 0;
-        await openFeed(
-          tester,
-          paintWheelNeighbors: true,
-          startupSteps: startup ? [1] : null,
-          canReplayStartupStep: (_, _) => true,
-          wheelTarget: (from, to) => (identity: (from, to), ready: ready),
-          cancelWheelPreview: () => resets++,
-        );
-        if (!startup) await scroll(tester, 610, ms: 100);
-        await tester.pump(const Duration(milliseconds: 220));
-        await scroll(tester, 6, ms: 340);
-        expect(resets, 0);
-        expect(pages.page, 2);
-        ready = true;
-        await tester.pumpAndSettle();
-        expect(selected, [3]);
-      },
-    );
-  }
-
-  testWidgets('repeating a Home wheel preserves the video until reversal', (
+  testWidgets('live Home trackpad interrupts a glide while video is pending', (
     tester,
   ) async {
-    var resets = 0;
     await openFeed(
       tester,
       paintWheelNeighbors: true,
-      wheelTarget: (from, to) => (identity: (from, to), ready: to == 1),
-      cancelWheelPreview: () => resets++,
+      wheelTarget: (from, to) => (identity: (from, to), ready: false),
     );
-    await scroll(tester, 610, ms: 100);
-    await tester.pump(const Duration(milliseconds: 2900));
-    await scroll(tester, 610, ms: 3016);
-    await tester.pump(const Duration(milliseconds: 120));
-    expect(resets, 0);
-    await scroll(tester, -610, ms: 3152);
-    expect(resets, 1);
+    await scroll(tester, 80, ms: 100);
+    await tester.pump(const Duration(milliseconds: 110));
+    await tester.pump(const Duration(milliseconds: 16));
+    final mid = pages.position.pixels;
+    expect(pages.page, inExclusiveRange(2, 3));
+    await scroll(tester, -40, ms: 242);
+    expect(pages.position.pixels, closeTo(mid - 40, .01));
     await tester.pumpAndSettle();
-    expect(selected, [1]);
+    expect(pages.page, 2);
+    expect(selected, isEmpty);
   });
 
   testWidgets('a fresh wheel has its own deadline even in the same direction', (
@@ -499,6 +702,333 @@ void main() {
     decoded = true;
     await tester.pumpAndSettle();
     expect(selected, [3]);
+  });
+
+  testWidgets(
+    'Home uses the distance at release even if momentum would pass halfway',
+    (tester) async {
+      var phase = 'start';
+      await openFeed(
+        tester,
+        paintWheelNeighbors: true,
+        wheelPhase: (_) => phase,
+      );
+      final start = pages.position.pixels;
+      for (final ms in [100, 145, 190, 235, 280, 325]) {
+        await scroll(tester, 26, ms: ms);
+      }
+      expect(pages.position.pixels, start + 156);
+      phase = 'momentum';
+      await scroll(tester, 87, ms: 341);
+      expect(pages.position.pixels, lessThanOrEqualTo(start + 156));
+      await scroll(tester, 60, ms: 357);
+      expect(pages.position.pixels, lessThan(start + 156));
+      await tester.pumpAndSettle();
+      expect(selected, isEmpty);
+      expect(pages.page, 2);
+      phase = 'start';
+      await scroll(tester, 11, ms: 373);
+      phase = 'momentum';
+      await scroll(tester, 800, ms: 389);
+      await tester.pumpAndSettle();
+      expect(selected, [3]);
+      await scroll(tester, 11, ms: 405);
+      expect(pages.page, 3);
+    },
+  );
+
+  for (final sign in [-1.0, 1.0]) {
+    for (final first in [25.0, 180.0, 610.0]) {
+      testWidgets(
+        'Safari accepts a renewed push in an unmarked tail ($sign, $first)',
+        (tester) async {
+          await openFeed(tester, paintWheelNeighbors: true);
+          await scroll(tester, sign * first, ms: 100);
+          var ms = 116;
+          for (final dy in [8, 6, 4, 3, 2, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1]) {
+            await scroll(tester, sign * dy, ms: ms);
+            ms += 16;
+          }
+          expect(pages.page, 2 + sign);
+          for (final dy in [9, 17, 7, 5, 3, 2, 2, 1]) {
+            await scroll(tester, sign * dy, ms: ms);
+            ms += 16;
+          }
+          await tester.pumpAndSettle();
+          expect(pages.page, 2 + sign * 2);
+          expect(selected, [2 + sign, 2 + sign * 2]);
+        },
+      );
+    }
+
+    testWidgets(
+      'Home reaches the next card within 190 ms of a quick 25 px push ($sign)',
+      (tester) async {
+        await openFeed(tester, paintWheelNeighbors: true);
+        await scroll(tester, sign * 25, ms: 100);
+        for (var i = 0; i < 10; ++i) {
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        expect(pages.page, 2 + sign);
+      },
+    );
+
+    testWidgets('Home distinguishes fast and slow 25 px strokes ($sign)', (
+      tester,
+    ) async {
+      await openFeed(tester, paintWheelNeighbors: true);
+      final start = pages.position.pixels;
+      for (final (ms, interval) in [(100, 55), (400, 16)]) {
+        await scroll(tester, sign * 8, ms: ms);
+        await scroll(tester, sign * 9, ms: ms + interval);
+        await scroll(tester, sign * 8, ms: ms + 2 * interval);
+        expect(pages.position.pixels, start + sign * 25);
+        await tester.pumpAndSettle();
+        expect(pages.page, interval == 55 ? 2 : 2 + sign);
+      }
+      expect(selected, [2 + sign]);
+    });
+
+    for (final tail in ['momentum', '']) {
+      testWidgets(
+        'Home releases a short flick once despite a long tail ($sign, "$tail")',
+        (tester) async {
+          var phase = 'start';
+          await openFeed(
+            tester,
+            paintWheelNeighbors: true,
+            wheelPhase: (_) => phase,
+          );
+          await scroll(tester, sign * 25, ms: 100);
+          phase = tail;
+          for (var i = 0; i < 20; i++) {
+            await scroll(tester, sign * 4, ms: 116 + 16 * i);
+          }
+          expect(pages.page, 2 + sign);
+          expect(selected, [2 + sign]);
+          phase = 'start';
+          await scroll(tester, -sign * 25, ms: 436);
+          await tester.pumpAndSettle();
+          expect(selected, [2 + sign, 2]);
+        },
+      );
+    }
+
+    for (final second in [sign, -sign]) {
+      testWidgets(
+        'Home accepts a new 25 px stroke during snap ($sign, $second)',
+        (tester) async {
+          await openFeed(tester, paintWheelNeighbors: true);
+          await scroll(tester, sign * 25, ms: 100);
+          await tester.pump(const Duration(milliseconds: 80));
+          await tester.pump(const Duration(milliseconds: 16));
+          final moving = pages.position.pixels;
+          expect((pages.page! - 2).abs(), inExclusiveRange(25 / 600, .5));
+          await scroll(tester, second * 25, ms: 212);
+          expect(pages.position.pixels, closeTo(moving + second * 25, .01));
+          await tester.pumpAndSettle();
+          expect(pages.page, 2 + sign + second);
+        },
+      );
+    }
+
+    testWidgets('Home retains slow precise start packets ($sign)', (
+      tester,
+    ) async {
+      await openFeed(
+        tester,
+        paintWheelNeighbors: true,
+        wheelPhase: (_) => 'start',
+      );
+      final start = pages.position.pixels;
+      for (var i = 0; i < 8; i++) {
+        await scroll(tester, sign * 8, ms: 100 + i * 55);
+        await tester.pump(const Duration(milliseconds: 39));
+        expect(pages.position.pixels, start + sign * 8 * (i + 1));
+      }
+      await tester.pumpAndSettle();
+      expect(selected, isEmpty);
+    });
+
+    testWidgets('Home separates strokes delivered in one frame ($sign)', (
+      tester,
+    ) async {
+      final received = <int>[];
+      await openFeed(
+        tester,
+        paintWheelNeighbors: true,
+        wheelPhase: (stamp) {
+          received.add(stamp.inMilliseconds);
+          return '';
+        },
+      );
+      final start = pages.position.pixels;
+      for (final (ms, dy) in [(100, 600), (116, 30), (220, 30)]) {
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            timeStamp: Duration(milliseconds: ms),
+            position: const Offset(300, 250),
+            scrollDelta: Offset(0, sign * dy),
+          ),
+        );
+        expect(received.last, ms);
+        expect(pages.position.pixels, start + sign * (ms == 220 ? 630 : 600));
+      }
+      await tester.pumpAndSettle();
+      expect(pages.page, 2 + 2 * sign);
+    });
+
+    testWidgets('Home cancels a quick stroke on reversal ($sign)', (
+      tester,
+    ) async {
+      await openFeed(tester, paintWheelNeighbors: true);
+      final start = pages.position.pixels;
+      await scroll(tester, sign * 12, ms: 100);
+      await scroll(tester, sign * 14, ms: 116);
+      await scroll(tester, -sign * 4, ms: 132);
+      expect(pages.position.pixels, start + sign * 22);
+      await tester.pumpAndSettle();
+      expect(selected, isEmpty);
+    });
+
+    testWidgets(
+      'a small Home movement follows the fingers then stays on the nearest card ($sign)',
+      (tester) async {
+        await openFeed(tester, paintWheelNeighbors: true);
+        final start = pages.position.pixels;
+        for (final distance in [24.0, 65.0, 299.0]) {
+          await scroll(tester, sign * distance);
+          expect(pages.position.pixels, start + sign * distance);
+          await tester.pumpAndSettle();
+          expect(pages.page, 2);
+        }
+        expect(selected, isEmpty);
+        await scroll(tester, sign * 301);
+        await tester.pumpAndSettle();
+        expect(selected, [2 + sign]);
+      },
+    );
+
+    for (final first in [530.0, 600.0]) {
+      testWidgets('one Home stroke cannot skip its neighbor ($sign, $first)', (
+        tester,
+      ) async {
+        await openFeed(tester, paintWheelNeighbors: true);
+        for (final dy in [
+          first,
+          110.0,
+          90.0,
+          60.0,
+          30.0,
+          15.0,
+          8.0,
+          4.0,
+          2.0,
+        ]) {
+          await scroll(tester, sign * dy);
+        }
+        await tester.pumpAndSettle();
+        expect(pages.page, 2 + sign);
+        expect(visible, [2, 2 + sign]);
+        expect(selected, [2 + sign]);
+      });
+    }
+  }
+
+  testWidgets(
+    'Home stops at the neighbor and reverses from the first return pixel',
+    (tester) async {
+      await openFeed(tester, paintWheelNeighbors: true);
+      final start = pages.position.pixels;
+      var distance = 0.0;
+      for (final dy in [180.0, 170.0, 180.0, 87.0, -7.0, -15.0]) {
+        await scroll(tester, dy);
+        distance = (distance + dy).clamp(0, 600);
+        expect(pages.position.pixels, closeTo(start + distance, .01));
+      }
+      await tester.pumpAndSettle();
+      expect(pages.page, 3);
+    },
+  );
+
+  testWidgets('Home accepts a fresh stroke while the previous one coasts', (
+    tester,
+  ) async {
+    var phase = 'start';
+    await openFeed(tester, paintWheelNeighbors: true, wheelPhase: (_) => phase);
+    await scroll(tester, 350);
+    phase = 'momentum';
+    await scroll(tester, 160);
+    final previous = pages.position.pixels;
+    phase = 'start';
+    await scroll(tester, 30);
+    expect(pages.position.pixels, closeTo(previous + 30, .01));
+    await scroll(tester, 500);
+    await tester.pumpAndSettle();
+    expect(pages.page, 4);
+    expect(visible, [2, 3, 4]);
+  });
+
+  testWidgets(
+    'live Home trackpad follows eight distinct strokes with no pause after momentum',
+    (tester) async {
+      var phase = 'start';
+      await openFeed(
+        tester,
+        paintWheelNeighbors: true,
+        wheelPhase: (_) => phase,
+        wheelTarget: (from, to) => (identity: (from, to), ready: true),
+      );
+      var ms = 100;
+      for (final step in [1, 1, -1, -1, 1, -1, 1, -1]) {
+        final start = pages.page!;
+        for (var i = 0; i < 10; i++) {
+          phase = i == 0
+              ? 'start'
+              : i < 8
+              ? ''
+              : 'momentum';
+          await scroll(tester, step * 60.0, ms: ms);
+          ms += 16;
+        }
+        expect(pages.page, start + step);
+        expect(selected.last, start + step);
+        await scroll(tester, step * 45.0, ms: ms);
+        ms += 16;
+        expect(pages.page, start + step);
+      }
+      phase = 'start';
+      await scroll(tester, -12, ms: ms);
+      expect(pages.page!, lessThan(2));
+      await scroll(tester, -318, ms: ms + 16);
+      await tester.pumpAndSettle();
+      expect(selected, [3, 4, 3, 2, 3, 2, 3, 2, 1]);
+    },
+  );
+
+  testWidgets('live Home trackpad turns around at the end of the feed', (
+    tester,
+  ) async {
+    await openFeed(
+      tester,
+      paintWheelNeighbors: true,
+      wheelTarget: (from, to) => (identity: (from, to), ready: true),
+    );
+    for (var i = 0; i < 2; ++i) {
+      await scroll(tester, -330);
+      await tester.pumpAndSettle();
+    }
+    expect(selected, [1, 0]);
+    for (var i = 0; i < 12; ++i) {
+      await scroll(tester, -40);
+    }
+    await scroll(tester, 12);
+    expect(pages.position.pixels, 12);
+    await scroll(tester, 16);
+    expect(pages.position.pixels, 28);
+    await scroll(tester, 300);
+    await tester.pumpAndSettle();
+    expect(selected, [1, 0, 1]);
   });
 
   testWidgets('small wheel steps move immediately and settle one neighbor', (

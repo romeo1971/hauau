@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Videoen er slettet",
+  "avatars.details.videosDeleted": "Videoerne er slettet",
+  "avatars.details.imageDeleted": "Billedet er slettet",
+  "avatars.details.imagesDeleted": "Billederne er slettet",
+  "avatars.details.keepPhoto": "En avatar skal have mindst ét profilbillede.",
   "payment.cards": "Gemte kort",
   "payment.hint": "Valgfrit for hurtigere betaling uden at indtaste kortet igen",
   "payment.add": "Tilføj kort",

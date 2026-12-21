@@ -121,12 +121,18 @@ async function ownerGallery(app,watches,uid,id,version,key,generation,ownerReads
   if (!selected) return null;
   const prior = await warm;
   if (!current()) return null;
-  const [metadata, ownerPortraitRevision] = await Promise.all([
+  const clip = media.find(item => item.type === 'video' && item.key === key);
+  const [metadata, ownerPortraitRevision, poster] = await Promise.all([
     prior && prior.ref.bucket === selected.bucket && prior.ref.fullPath === selected.fullPath
       ? prior.metadata : selected.getMetadata(),
-    portrait ? digest([id,portrait]) : null
+    portrait ? digest([id,portrait]) : null,
+    clip && selected.fullPath.startsWith('avatars/'+id+'/videos/') ? (async () => {
+      if (!self.hauauOwnerVideoPoster) importScripts('owner-video-poster.js?v=1');
+      return self.hauauOwnerVideoPoster(app,id,video);
+    })().catch(() => undefined) : null
   ]);
   if (!metadata || String(metadata.generation) !== generation || user.metadata.fromCache || user.metadata.hasPendingWrites) return null;
+  if (poster) clip.poster = poster;
   const favorites = user.data()?.favoriteAvatarIds;
   const profile = {state:'granted',isOwner:true,version,media,confirmedKey:key,generation,ownerPortraitRevision,
     name:row.nickname || row.firstName || 'Avatar',bio:row.shortBio || '',greeting:row.greetingText || '',

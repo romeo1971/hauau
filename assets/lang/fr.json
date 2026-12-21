@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Vidéo supprimée avec succès",
+  "avatars.details.videosDeleted": "Vidéos supprimées avec succès",
+  "avatars.details.imageDeleted": "Image supprimée avec succès",
+  "avatars.details.imagesDeleted": "Images supprimées avec succès",
+  "avatars.details.keepPhoto": "Un avatar doit avoir au moins une photo de profil.",
   "payment.cards": "Cartes enregistrées",
   "payment.hint": "Facultatif pour payer plus vite sans ressaisir la carte",
   "payment.add": "Ajouter une carte",

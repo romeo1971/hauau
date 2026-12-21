@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "הסרטון נמחק בהצלחה",
+  "avatars.details.videosDeleted": "הסרטונים נמחקו בהצלחה",
+  "avatars.details.imageDeleted": "התמונה נמחקה בהצלחה",
+  "avatars.details.imagesDeleted": "התמונות נמחקו בהצלחה",
+  "avatars.details.keepPhoto": "לאווטאר דרושה לפחות תמונת פרופיל אחת.",
   "payment.cards": "כרטיסים שמורים",
   "payment.hint": "אפשר לשלם מהר יותר בלי להזין שוב את פרטי הכרטיס",
   "payment.add": "הוספת כרטיס",

@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Відео успішно видалено",
+  "avatars.details.videosDeleted": "Відео успішно видалено",
+  "avatars.details.imageDeleted": "Зображення успішно видалено",
+  "avatars.details.imagesDeleted": "Зображення успішно видалено",
+  "avatars.details.keepPhoto": "Аватар повинен мати хоча б одне фото профілю.",
   "payment.cards": "Збережені картки",
   "payment.hint": "Можна зберегти картку для оплати без повторного введення даних",
   "payment.add": "Додати картку",

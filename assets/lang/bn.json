@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "ভিডিওটি মুছে ফেলা হয়েছে",
+  "avatars.details.videosDeleted": "ভিডিওগুলো মুছে ফেলা হয়েছে",
+  "avatars.details.imageDeleted": "ছবিটি মুছে ফেলা হয়েছে",
+  "avatars.details.imagesDeleted": "ছবিগুলো মুছে ফেলা হয়েছে",
+  "avatars.details.keepPhoto": "অবতারের জন্য অন্তত একটি প্রোফাইল ছবি প্রয়োজন।",
   "payment.cards": "সংরক্ষিত কার্ড",
   "payment.hint": "দ্রুত পরিশোধের জন্য চাইলে কার্ডের তথ্য সংরক্ষণ করুন",
   "payment.add": "কার্ড যোগ করুন",

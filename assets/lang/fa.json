@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "ویدیو با موفقیت حذف شد",
+  "avatars.details.videosDeleted": "ویدیوها با موفقیت حذف شدند",
+  "avatars.details.imageDeleted": "تصویر با موفقیت حذف شد",
+  "avatars.details.imagesDeleted": "تصاویر با موفقیت حذف شدند",
+  "avatars.details.keepPhoto": "آواتار باید حداقل یک عکس پروفایل داشته باشد.",
   "payment.cards": "کارت‌های ذخیره‌شده",
   "payment.hint": "اختیاری برای پرداخت سریع‌تر بدون ورود دوباره اطلاعات کارت",
   "payment.add": "افزودن کارت",

@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "ਵੀਡੀਓ ਮਿਟਾ ਦਿੱਤੀ ਗਈ",
+  "avatars.details.videosDeleted": "ਵੀਡੀਓ ਮਿਟਾ ਦਿੱਤੀਆਂ ਗਈਆਂ",
+  "avatars.details.imageDeleted": "ਤਸਵੀਰ ਮਿਟਾ ਦਿੱਤੀ ਗਈ",
+  "avatars.details.imagesDeleted": "ਤਸਵੀਰਾਂ ਮਿਟਾ ਦਿੱਤੀਆਂ ਗਈਆਂ",
+  "avatars.details.keepPhoto": "ਅਵਤਾਰ ਲਈ ਘੱਟੋ-ਘੱਟ ਇੱਕ ਪ੍ਰੋਫਾਈਲ ਫ਼ੋਟੋ ਲਾਜ਼ਮੀ ਹੈ।",
   "payment.cards": "ਸੁਰੱਖਿਅਤ ਕਾਰਡ",
   "payment.hint": "ਛੇਤੀ ਭੁਗਤਾਨ ਲਈ ਚਾਹੋ ਤਾਂ ਕਾਰਡ ਦੇ ਵੇਰਵੇ ਸੰਭਾਲੋ",
   "payment.add": "ਕਾਰਡ ਜੋੜੋ",

@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "视频已成功删除",
+  "avatars.details.videosDeleted": "所选视频已成功删除",
+  "avatars.details.imageDeleted": "图片已成功删除",
+  "avatars.details.imagesDeleted": "所选图片已成功删除",
+  "avatars.details.keepPhoto": "虚拟形象至少需要一张个人资料照片。",
   "payment.cards": "已保存的银行卡",
   "payment.hint": "可选择保存卡片，以后付款时无需重新输入卡号",
   "payment.add": "添加银行卡",

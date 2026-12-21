@@ -6,6 +6,12 @@ import '../../../theme/app_theme.dart';
 import '../gallery_video_poster.dart';
 import '../../../models/profile_media.dart';
 
+typedef UploadVideoTile = ({
+  String name,
+  Uint8List? frame,
+  ValueNotifier<int?> progress,
+});
+
 /// Video Media Section für Details Screen
 ///
 /// Vollständig extrahierte, modulare Widget-Sektion für den Video-Bereich.
@@ -69,8 +75,12 @@ class DetailsVideoMediaSection extends StatelessWidget {
   final VoidCallback onDeleteConfirm;
   final ValueChanged<String> onTrashIconTap; // (url) => { setState... }
 
-  // Trim Callbacks (optional)
-  final VoidCallback? onTrimHeroVideo;
+  final Map<String, Uint8List?> pendingPosters;
+  final Map<String, UploadVideoTile> uploads;
+  final Map<String, String> uploadedTileKeys;
+  final Map<String, Uint8List> localFrames;
+  final ScrollController? videoScroll;
+  final Set<String> savingVideos;
   final ValueChanged<String>? onTrimVideo;
 
   // Video Controller Helper
@@ -101,7 +111,12 @@ class DetailsVideoMediaSection extends StatelessWidget {
     required this.onTrashIconTap,
     required this.videoControllerForThumb,
     required this.fileNameFromUrl,
-    this.onTrimHeroVideo,
+    this.pendingPosters = const {},
+    this.uploads = const {},
+    this.uploadedTileKeys = const {},
+    this.localFrames = const {},
+    this.videoScroll,
+    this.savingVideos = const {},
     this.onTrimVideo,
     this.thumbUrlForMedia,
     this.posterMetadataReady = true,
@@ -110,7 +125,8 @@ class DetailsVideoMediaSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Duplikate vermeiden (z.B. wenn dieselbe Video-URL mehrfach in videoUrls landet)
-    final List<String> videos = videoUrls.toSet().toList();
+    final videos = {...videoUrls, ...uploads.keys}.toList();
+    final hero = getHeroVideoUrl();
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: LayoutBuilder(
@@ -180,6 +196,20 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                         ),
                                       ),
                                     ),
+                                  ),
+                                ),
+                              // Safari can initialize a paused HTML player before
+                              // it presents a frame. Keep the poster above it.
+                              if (inlineVideoController != null && hero != null)
+                                Positioned.fill(
+                                  child: ValueListenableBuilder(
+                                    valueListenable: inlineVideoController!,
+                                    child: _buildThumbnail(hero),
+                                    builder: (_, value, poster) =>
+                                        value.position == Duration.zero ||
+                                            value.hasError
+                                        ? poster!
+                                        : const SizedBox.shrink(),
                                   ),
                                 ),
                               // Controls (Overlay, NICHT gecroppt)
@@ -290,7 +320,6 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                 Positioned.fill(
                                   child: Builder(
                                     builder: (context) {
-                                      final hero = getHeroVideoUrl();
                                       return GestureDetector(
                                         behavior: HitTestBehavior.opaque,
                                         onTap: () {
@@ -335,6 +364,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
                         child: SizedBox(
                           height: totalH,
                           child: ListView.builder(
+                            controller: videoScroll,
                             scrollDirection: Axis.horizontal,
                             itemCount: videos.length,
                             itemBuilder: (context, index) {
@@ -347,12 +377,15 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                   tileImageHeight * (9 / 16);
 
                               // Original-Dateiname anzeigen (Fallback: URL‑Name)
-                              String videoName = fileNameFromUrl(url);
+                              String videoName =
+                                  uploads[url]?.name ?? fileNameFromUrl(url);
                               if (videoName.length > 28) {
                                 videoName = '${videoName.substring(0, 25)}...';
                               }
 
                               return Container(
+                                // Keep the tap recognizer across local → published.
+                                key: ValueKey(uploadedTileKeys[url] ?? url),
                                 width: tileWidth,
                                 height: leftH,
                                 margin: EdgeInsets.only(
@@ -448,12 +481,14 @@ class DetailsVideoMediaSection extends StatelessWidget {
   /// Video Tile mit Thumbnail, Audio Toggle, Star (Hero), Trash Icon
   Widget _buildVideoTile(BuildContext context, String url, double w, double h) {
     final heroUrl = getHeroVideoUrl();
-    final isHero = heroUrl != null && url == heroUrl;
+    final isHero =
+        heroUrl != null && ProfileMedia.key(url) == ProfileMedia.key(heroUrl);
     final audioOn = isHero
         ? false
         : (videoAudioEnabled[url] ?? false); // Hero = IMMER OFF
     // Prüfe, ob es ein Trim-Video ist (für Icon-Ausblendung)
     final isTrimmed = ProfileMedia.isTrimmedVideo(url);
+    final upload = uploads[url];
 
     return Stack(
       children: [
@@ -477,7 +512,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
               ),
             ),
           ),
-        if (!isHero && !isDeleteMode)
+        if (!isHero && !isDeleteMode && upload == null)
           Positioned(
             top: 2,
             left: 2,
@@ -494,8 +529,9 @@ class DetailsVideoMediaSection extends StatelessWidget {
               onPressed: () => setHeroVideo(url),
             ),
           ),
-        if (!isHero && !isDeleteMode && !isTrimmed && onTrimVideo != null)
+        if (!isHero && !isDeleteMode && onTrimVideo != null)
           Positioned(
+            key: const ValueKey('cut'),
             left: 6,
             bottom: 6,
             child: IconButton(
@@ -508,8 +544,10 @@ class DetailsVideoMediaSection extends StatelessWidget {
                   borderRadius: BorderRadius.circular(8),
                 ),
               ),
-              icon: const Icon(
+              icon: Icon(
                 Icons.content_cut,
+                semanticLabel:
+                    '${MaterialLocalizations.of(context).cutButtonLabel} ${upload?.name ?? fileNameFromUrl(url)}',
                 size: 16,
                 color: Colors.white,
               ),
@@ -518,7 +556,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
           ),
         // Audio ON/OFF Toggle (oben rechts) - nur auf Mobile/Desktop, nicht im Web
         // und nur wenn kein Trim-Video
-        if (!kIsWeb && !isTrimmed)
+        if (!kIsWeb && !isTrimmed && upload == null)
           Positioned(
             top: 4,
             right: 6,
@@ -567,6 +605,32 @@ class DetailsVideoMediaSection extends StatelessWidget {
               ),
             ),
           ),
+        if (upload != null)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: IgnorePointer(
+              child: ValueListenableBuilder<int?>(
+                valueListenable: upload.progress,
+                builder: (_, percent, _) => LinearProgressIndicator(
+                  minHeight: 3,
+                  value: percent != null && percent > 0 && percent < 100
+                      ? percent / 100
+                      : null,
+                ),
+              ),
+            ),
+          )
+        else if (pendingPosters.containsKey(url) || savingVideos.contains(url))
+          const Positioned.fill(
+            child: AbsorbPointer(
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                child: LinearProgressIndicator(minHeight: 3),
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -611,11 +675,12 @@ class DetailsVideoMediaSection extends StatelessWidget {
                 Positioned(
                   right: 6,
                   bottom: 6,
-                  child: MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: GestureDetector(
-                      onTap: () => onTrashIconTap(url),
-                      child: Container(
+                  child: SizedBox.square(
+                    dimension: 32,
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      onPressed: () => onTrashIconTap(url),
+                      icon: Container(
                         width: 32,
                         height: 32,
                         alignment: Alignment.center,
@@ -633,8 +698,10 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                 : const Color(0x66FFFFFF),
                           ),
                         ),
-                        child: const Icon(
+                        child: Icon(
                           Icons.delete_outline,
+                          semanticLabel:
+                              '${MaterialLocalizations.of(context).deleteButtonTooltip} ${fileNameFromUrl(url)}',
                           color: Colors.white,
                           size: 16,
                         ),
@@ -642,11 +709,8 @@ class DetailsVideoMediaSection extends StatelessWidget {
                     ),
                   ),
                 ),
-                // Trim Icon (unten links) - Hero: nutzt onTrimHeroVideo (setzt training.heroVideoUrl korrekt),
-                // sonst onTrimVideo. Nur solange kein frisch getrimmtes Video auf „Fertig stellen" wartet.
                 if (!isDeleteMode &&
-                    ((isHero && onTrimHeroVideo != null) ||
-                        (!isHero && onTrimVideo != null)) &&
+                    onTrimVideo != null &&
                     !ProfileMedia.isTrimmedVideo(url))
                   Positioned(
                     left: 6,
@@ -654,9 +718,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
                     child: MouseRegion(
                       cursor: SystemMouseCursors.click,
                       child: GestureDetector(
-                        onTap: isHero
-                            ? onTrimHeroVideo
-                            : () => onTrimVideo!(url),
+                        onTap: () => onTrimVideo!(url),
                         child: Container(
                           padding: const EdgeInsets.all(6),
                           decoration: BoxDecoration(
@@ -674,19 +736,16 @@ class DetailsVideoMediaSection extends StatelessWidget {
                     ),
                   ),
                 // Bereits getrimmte Videos: zeige Schere in GMBC-Gradient.
-                // Bei Tap: Hero nutzt onTrimHeroVideo (zeigt Hinweis), sonst onTrimVideo (zeigt Hinweis).
-                if (ProfileMedia.isTrimmedVideo(url))
+                if (!isDeleteMode &&
+                    onTrimVideo != null &&
+                    ProfileMedia.isTrimmedVideo(url))
                   Positioned(
                     left: 6,
                     bottom: 6,
                     child: MouseRegion(
                       cursor: SystemMouseCursors.click,
                       child: GestureDetector(
-                        onTap: isHero
-                            ? onTrimHeroVideo
-                            : (onTrimVideo == null
-                                  ? null
-                                  : () => onTrimVideo!(url)),
+                        onTap: () => onTrimVideo!(url),
                         child: Container(
                           padding: const EdgeInsets.all(6),
                           decoration: BoxDecoration(
@@ -729,55 +788,60 @@ class DetailsVideoMediaSection extends StatelessWidget {
           fit: StackFit.expand,
           children: [
             _buildThumbnail(url),
-            Positioned.fill(
-              child: Material(
-                color: Colors.transparent,
-                child: InkWell(
-                  onTap: () =>
-                      isDeleteMode ? onTrashIconTap(url) : setHeroVideo(url),
+            if (!uploads.containsKey(url))
+              Positioned.fill(
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    onTap: () =>
+                        isDeleteMode ? onTrashIconTap(url) : setHeroVideo(url),
+                  ),
                 ),
               ),
-            ),
-            Positioned(
-              right: 6,
-              bottom: 6,
-              child: MouseRegion(
-                cursor: SystemMouseCursors.click,
-                child: GestureDetector(
-                  onTap: () => onTrashIconTap(url),
-                  child: Container(
-                    width: 32,
-                    height: 32,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: selected ? null : const Color(0x30000000),
-                      gradient: selected
-                          ? Theme.of(
-                              context,
-                            ).extension<AppGradients>()!.magentaBlue
-                          : null,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: selected
-                            ? AppColors.lightBlue.withValues(alpha: 0.7)
-                            : const Color(0x66FFFFFF),
+            if (!uploads.containsKey(url))
+              Positioned(
+                right: 6,
+                bottom: 6,
+                child: SizedBox.square(
+                  dimension: 32,
+                  child: IconButton(
+                    padding: EdgeInsets.zero,
+                    onPressed: () => onTrashIconTap(url),
+                    icon: Container(
+                      width: 32,
+                      height: 32,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: selected ? null : const Color(0x30000000),
+                        gradient: selected
+                            ? Theme.of(
+                                context,
+                              ).extension<AppGradients>()!.magentaBlue
+                            : null,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: selected
+                              ? AppColors.lightBlue.withValues(alpha: 0.7)
+                              : const Color(0x66FFFFFF),
+                        ),
                       ),
-                    ),
-                    child: const Icon(
-                      Icons.delete_outline,
-                      color: Colors.white,
-                      size: 16,
+                      child: Icon(
+                        Icons.delete_outline,
+                        semanticLabel:
+                            '${MaterialLocalizations.of(context).deleteButtonTooltip} ${fileNameFromUrl(url)}',
+                        color: Colors.white,
+                        size: 16,
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
             if (!isDeleteMode &&
                 kIsWeb &&
                 recentlyTrimmedVideoUrls.contains(url))
               Positioned(
                 left: 6,
-                bottom: 6,
+                bottom: 44,
                 child: MouseRegion(
                   cursor: SystemMouseCursors.click,
                   child: GestureDetector(
@@ -820,19 +884,33 @@ class DetailsVideoMediaSection extends StatelessWidget {
     return '${twoDigits(minutes)}:${twoDigits(seconds)}';
   }
 
-  Widget _buildThumbnail(String url) => DetailsVideoThumbnail(
-    url: url,
-    avatarId: avatarId,
-    candidate: thumbUrlForMedia?.call(url),
-    posterMetadataReady: posterMetadataReady,
-    thumbnailForRemote: thumbnailForRemote,
-    videoControllerForThumb: videoControllerForThumb,
-  );
+  Widget _buildThumbnail(String url) {
+    final pending = pendingPosters[url];
+    if (pending != null) return Image.memory(pending, fit: BoxFit.cover);
+    final upload = uploads[url];
+    if (upload != null) {
+      final frame = upload.frame;
+      return frame == null
+          ? const _VideoPlaceholder()
+          : Image.memory(frame, fit: BoxFit.cover);
+    }
+    return DetailsVideoThumbnail(
+      key: ValueKey(url),
+      localFrame: localFrames[url],
+      url: url,
+      avatarId: avatarId,
+      candidate: thumbUrlForMedia?.call(url),
+      posterMetadataReady: posterMetadataReady,
+      thumbnailForRemote: thumbnailForRemote,
+      videoControllerForThumb: videoControllerForThumb,
+    );
+  }
 }
 
 class DetailsVideoThumbnail extends StatelessWidget {
   const DetailsVideoThumbnail({
     super.key,
+    this.localFrame,
     required this.url,
     required this.avatarId,
     required this.candidate,
@@ -842,6 +920,7 @@ class DetailsVideoThumbnail extends StatelessWidget {
   });
 
   final String url, avatarId;
+  final Uint8List? localFrame;
   final String? candidate;
   final bool posterMetadataReady;
   final Future<Uint8List?> Function(String) thumbnailForRemote;
@@ -852,6 +931,10 @@ class DetailsVideoThumbnail extends StatelessWidget {
     final poster = candidate?.split('?').first == url.split('?').first
         ? null
         : candidate;
+    final frame = localFrame;
+    if (frame != null && (poster == null || poster.isEmpty)) {
+      return Image.memory(frame, fit: BoxFit.cover);
+    }
     if (!kIsWeb && (poster == null || poster.isEmpty)) {
       return posterMetadataReady
           ? _nativeFrame(url)
@@ -865,8 +948,17 @@ class DetailsVideoThumbnail extends StatelessWidget {
         thumbnailUrl: poster,
       ),
       fit: BoxFit.cover,
-      errorBuilder: (context, error, stack) =>
-          kIsWeb ? _buildPlayerFallback(url) : _nativeFrame(url),
+      gaplessPlayback: true,
+      frameBuilder: (_, child, index, _) => index != null
+          ? child
+          : frame == null
+          ? const _VideoPlaceholder()
+          : Image.memory(frame, fit: BoxFit.cover),
+      errorBuilder: (context, error, stack) => frame != null
+          ? Image.memory(frame, fit: BoxFit.cover)
+          : kIsWeb
+          ? _buildPlayerFallback(url)
+          : _nativeFrame(url),
     );
   }
 
@@ -898,12 +990,18 @@ class DetailsVideoThumbnail extends StatelessWidget {
             ),
           );
         }
-        // 3) Letzter Fallback: neutrale Placeholder-Kachel
-        return Container(
-          color: Colors.black26,
-          child: const Icon(Icons.videocam, color: Colors.white70, size: 48),
-        );
+        return const _VideoPlaceholder();
       },
     );
   }
+}
+
+class _VideoPlaceholder extends StatelessWidget {
+  const _VideoPlaceholder();
+
+  @override
+  Widget build(BuildContext context) => Container(
+    color: Colors.black26,
+    child: const Icon(Icons.videocam, color: Colors.white70, size: 48),
+  );
 }

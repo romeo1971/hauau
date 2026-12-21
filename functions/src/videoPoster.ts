@@ -1,4 +1,5 @@
 import * as admin from 'firebase-admin';
+import type { Bucket } from '@google-cloud/storage';
 import * as functions from 'firebase-functions/v1';
 import cors from 'cors';
 import ffmpegPath from 'ffmpeg-static';
@@ -12,6 +13,27 @@ import { storageObjectPath } from './mediaDeletion';
 
 const run = promisify(execFile);
 const allowCors = cors({ origin: true });
+
+// Generated and selected frames both get a unique immutable object. Publish
+// its URL only after the caller has rechecked the source in a transaction.
+export async function uploadVideoPoster(bucket: Bucket, output: string, destination: string) {
+  const downloadToken = randomUUID();
+  const [file] = await bucket.upload(output, {
+    destination,
+    preconditionOpts: { ifGenerationMatch: 0 },
+    metadata: {
+      contentType: 'image/jpeg',
+      cacheControl: 'private,max-age=31536000,immutable',
+      metadata: { firebaseStorageDownloadTokens: downloadToken },
+    },
+  });
+  const storageOrigin = process.env.FIREBASE_STORAGE_EMULATOR_HOST
+    ? 'http://' + process.env.FIREBASE_STORAGE_EMULATOR_HOST : 'https://firebasestorage.googleapis.com';
+  const download = new URL('/v0/b/' + bucket.name + '/o/' + encodeURIComponent(file.name), storageOrigin);
+  download.searchParams.set('alt', 'media');
+  download.searchParams.set('token', downloadToken);
+  return { file, thumbUrl: download.toString() };
+}
 
 class PosterError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -109,22 +131,8 @@ export const extractVideoFrameAtPosition = functions
       step = 'extract-frame';
       await extractFrame(input, output, timeInSeconds);
       const destination = `avatars/${avatarId}/videos/thumbs/${mediaId}_custom_${randomUUID()}.jpg`;
-      const downloadToken = randomUUID();
       step = 'upload-frame';
-      const [file] = await bucket.upload(output, {
-        destination,
-        metadata: {
-          contentType: 'image/jpeg',
-          cacheControl: 'private,max-age=31536000,immutable',
-          metadata: { firebaseStorageDownloadTokens: downloadToken },
-        },
-      });
-      const storageOrigin = process.env.FIREBASE_STORAGE_EMULATOR_HOST
-        ? 'http://' + process.env.FIREBASE_STORAGE_EMULATOR_HOST : 'https://firebasestorage.googleapis.com';
-      const download = new URL('/v0/b/' + bucket.name + '/o/' + encodeURIComponent(file.name), storageOrigin);
-      download.searchParams.set('alt', 'media');
-      download.searchParams.set('token', downloadToken);
-      const thumbUrl = download.toString();
+      const {file, thumbUrl} = await uploadVideoPoster(bucket, output, destination);
       step = 'publish-frame';
       await db.runTransaction(async tx => {
         const latest = await currentVideo(tx, avatarId, mediaId, user.uid, fromGallery);

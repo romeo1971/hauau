@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:video_player/video_player.dart';
 import '../services/localization_service.dart';
+import '../theme/app_theme.dart' show AppColors;
 import '../services/feed_hero_lookahead.dart';
 import '../services/feed_count_window.dart';
 import '../services/private_favorite_access.dart';
@@ -302,6 +303,125 @@ Future<bool> _finishPrivateSwipeVideo(
   return true;
 }
 
+// Only the matching foreground reader can consume the early server reply.
+// It still needs its live gallery grant before decrypting or presenting bytes.
+final _reloadCheck = HomeDiskCheck();
+
+class HomeDiskCheck {
+  (String, String, String)? _identity;
+  Future<Map<String, dynamic>?>? _pending;
+  Timer? _expiry;
+
+  // Only reserve layout. A matching hint never authorizes a file.
+  bool pendingFor(String scope, String key) =>
+      _identity?.$1 == scope && _identity?.$2 == key;
+
+  void start(
+    (String, String, String) identity,
+    Future<Map<String, dynamic>?> Function() check,
+  ) {
+    clear();
+    _identity = identity;
+    _expiry = Timer(const Duration(seconds: 3), clear);
+    _pending = () async {
+      try {
+        return await check();
+      } catch (_) {
+        return null;
+      }
+    }();
+  }
+
+  Future<Map<String, dynamic>> resolve(
+    String scope,
+    String key,
+    Object? generation,
+    Future<Map<String, dynamic>> Function() fallback,
+  ) async {
+    final early = take(scope, key, generation);
+    if (early != null) {
+      final result = await early;
+      if (result != null) return result;
+    }
+    return fallback();
+  }
+
+  Future<Map<String, dynamic>?>? take(
+    String scope,
+    String key,
+    Object? generation,
+  ) {
+    if (_identity != (scope, key, generation)) return null;
+    final result = _pending;
+    clear();
+    return result;
+  }
+
+  void clear() {
+    _expiry?.cancel();
+    _identity = null;
+    _pending = null;
+  }
+}
+
+Future<Map<String, dynamic>> _videoCheck(
+  String id,
+  String key,
+  Object? version,
+) => avatarAccess(id, 'media', {
+  'key': key,
+  'offset': 0,
+  'videoCache': true,
+  'knownGeneration': ?version,
+});
+
+// On a warm reload Firebase can restore the user before the first widget
+// tree. Leave the one-shot hint intact if either auth observer is still late.
+void startPrivateHomeReload() {
+  final owner = currentOwnerLogin();
+  if (owner == null || owner.login == null || !web.hasVideoDisk) return;
+  final viewer = jsonEncode({
+    'project': owner.project,
+    'uid': owner.uid,
+    'login': owner.login,
+  });
+  final storage = 'hauau.home.private.$viewer';
+  final id = web.getSessionStorage(storage);
+  if (id == null || id.isEmpty || id.contains('/')) return;
+  final hint = web.takeHomeDiskHint(viewer, id);
+  if (hint == null) return;
+  prepareHomeDiskCheck(
+    owner,
+    id,
+    hint,
+    () =>
+        currentOwnerLogin() == owner &&
+        web.getSessionStorage(storage) == id &&
+        const {'', '/', '/home'}.contains(Uri.base.fragment),
+  );
+}
+
+void prepareHomeDiskCheck(
+  OwnerLogin owner,
+  String id,
+  (String, String, String) hint,
+  bool Function() current,
+) {
+  final (scope, key, generation) = hint;
+  if (!current() || owner.login == null) return;
+  _reloadCheck.start(hint, () async {
+    if (await web.videoGeneration(scope, key) != generation || !current()) {
+      return null;
+    }
+    final early = web.takeHomeMedia(scope, key, generation);
+    final response = early == null ? null : await early;
+    if (!current()) return null;
+    final result = response ?? await _videoCheck(id, key, generation);
+    if (!current() || currentOwnerLogin() != owner) return null;
+    return result;
+  });
+}
+
 // Only the server can release the key for the current grant and generation.
 // An IndexedDB entry is a hint, never a proof of access.
 class _PrivateVideoDisk {
@@ -315,14 +435,13 @@ class _PrivateVideoDisk {
     final candidate = known == null
         ? await web.videoGeneration(scope, key)
         : '';
-    Future<Map<String, dynamic>> request(Object? version) =>
-        avatarAccess(id, 'media', {
-          'key': key,
-          'offset': 0,
-          'videoCache': true,
-          if (version != null) 'knownGeneration': version,
-        });
-    var response = await request(candidate.isEmpty ? known : candidate);
+    final version = candidate.isEmpty ? known : candidate;
+    var response = await _reloadCheck.resolve(
+      scope,
+      key,
+      version,
+      () => _videoCheck(id, key, version),
+    );
     if (candidate.isNotEmpty && response['unchanged'] == true) {
       final secret = response.remove('videoCacheKey');
       if (secret is String && candidate == response['generation'].toString()) {
@@ -333,14 +452,23 @@ class _PrivateVideoDisk {
           response['mime'],
           secret,
         );
-        if (bytes != null &&
-            bytes.isNotEmpty &&
-            bytes.length == response['length']) {
-          return {...response, 'diskBytes': bytes};
+        if (bytes != null && bytes.isNotEmpty) {
+          final length = response['length'] as int;
+          if (bytes.length == length) return {...response, 'diskBytes': bytes};
+          if (web.checksHomeWheelFrame &&
+              bytes.length < length &&
+              bytes.length % (1024 * 1024) == 0) {
+            // Authenticated prefix from a prior swipe. Resume at the next
+            // callable offset and replace it only with a longer valid copy.
+            _secret = secret;
+            _generation = candidate;
+            _length = length;
+            return {...response, 'diskBytes': bytes};
+          }
         }
       }
       // Eviction, key rotation or a legacy server. Retry without the hint.
-      response = await request(null);
+      response = await _videoCheck(id, key, null);
     }
     final secret = response.remove('videoCacheKey');
     if (secret is String &&
@@ -353,7 +481,12 @@ class _PrivateVideoDisk {
     return response;
   }
 
-  void store(String generation, String mime, [Uint8List? bytes]) {
+  void store(
+    String generation,
+    String mime, [
+    Uint8List? bytes,
+    bool partial = false,
+  ]) {
     final secret = _secret;
     final length = _length;
     if (secret == null || generation != _generation || length == null) return;
@@ -361,8 +494,18 @@ class _PrivateVideoDisk {
       // The server just confirmed the retained file and supplied a key
       // that may have been unavailable during the original download.
       unawaited(web.retainVideo(scope, key, generation, mime, secret, length));
-    } else if (bytes.length == length) {
-      unawaited(web.writeVideo(scope, key, generation, mime, secret, bytes));
+    } else if (bytes.length == length || (partial && bytes.length < length)) {
+      unawaited(
+        web.writeVideo(
+          scope,
+          key,
+          generation,
+          mime,
+          secret,
+          bytes,
+          partial: partial,
+        ),
+      );
     }
   }
 }
@@ -421,6 +564,7 @@ _PrivateWarmFile _warmGalleryFile(
     final disk = video && web.hasVideoDisk
         ? _PrivateVideoDisk(scope, key)
         : null;
+    var target = 0;
     do {
       final result = out.isEmpty && disk != null
           ? await disk.first(id, cached?['generation'])
@@ -452,6 +596,36 @@ _PrivateWarmFile _warmGalleryFile(
       out.add(chunk);
       complete = out.length >= result['length'];
       if (complete) break;
+      if (swipeVideo &&
+          !foreground &&
+          grant != null &&
+          web.checksHomeWheelFrame) {
+        if (out.length == chunk.length) {
+          target = web.homeVideoPrefix(
+            chunk,
+            result['length'] as int,
+            _savedVideoMilliseconds('private.video.$scope.$key', generation),
+          );
+        }
+        if (target > 0) {
+          // Keep the callable's whole final chunk. The foreground resumes
+          // at its exact end after the generation check.
+          if (out.length >= target) {
+            final prefix = out.takeBytes();
+            if (result['diskBytes'] == null) {
+              disk?.store(generation, mime, prefix, true);
+            }
+            return (
+              url: null,
+              bytes: prefix,
+              generation: generation,
+              mime: mime,
+              complete: false,
+            );
+          }
+          continue;
+        }
+      }
       if (swipeVideo &&
           grant != null &&
           web.checksHomeWheelFrame &&
@@ -622,9 +796,12 @@ Future<PrivateFeedPreview?> preparePrivateFeedHero(
       (stillSelected?.call() ?? true) &&
       (grant == null ||
           PrivateFavoriteAccess.confirmedGrant(owner, id) == grant);
-  final info =
-      PrivateFavoriteAccess.confirmedGallery(owner, id) ??
-      await avatarAccess(id, 'open');
+  final info = await PrivateFavoriteAccess.openGallery(
+    owner,
+    id,
+    grant,
+    () => avatarAccess(id, 'open'),
+  );
   if (!lease.active || !currentGrant() || info['state'] != 'granted') {
     return null;
   }
@@ -654,7 +831,8 @@ Future<PrivateFeedPreview?> preparePrivateFeedHero(
         home: home,
       )];
   final key = item['key'] as String;
-  if (home || fromFavorites) {
+  if (fromFavorites ||
+      (home && (!web.checksHomeWheelFrame || stillSelected != null))) {
     // Warm the mode switch, not every slide of every neighbouring card.
     final otherMode = media.where((other) => other['type'] != item['type']);
     for (final other in otherMode.take(1)) {
@@ -726,6 +904,7 @@ Future<PrivateFeedPreview?> preparePrivateFeedHero(
         source.bytes,
         source.mime,
         item['type'] == 'video',
+        poster: item['poster'] as String?,
         completeFile: source.complete,
         initialMilliseconds: item['type'] == 'video'
             ? _savedVideoMilliseconds(
@@ -1037,6 +1216,89 @@ class PrivateAvatarFeed {
   final AvatarFavoriteButton favorite;
 }
 
+/// A Home card changes parent when it gains or loses the gallery controls.
+/// Move its presented surface with it, while this view still owns the grant.
+class PrivateHomeMedia {
+  final _keys = <(int, String, String), GlobalKey<_PrivateMediumState>>{};
+
+  GlobalKey<_PrivateMediumState>? _keyFor(
+    String id,
+    String scope,
+    String file,
+  ) {
+    final owner = currentOwnerLogin();
+    if (owner == null) return null;
+    final proof = PrivateFavoriteAccess.mediaProof(owner, id);
+    if (proof == null) return null;
+    return _keys.putIfAbsent((
+      proof,
+      scope,
+      file,
+    ), () => GlobalKey<_PrivateMediumState>());
+  }
+
+  void prune() => _keys.removeWhere((_, key) => key.currentState == null);
+
+  _PrivateMedium? _presented(OwnerLogin owner, String id, bool? photos) {
+    if (_keys.isEmpty) return null;
+    final proof = PrivateFavoriteAccess.mediaProof(owner, id);
+    if (proof == null) return null;
+    final gallery = PrivateFavoriteAccess.confirmedGallery(owner, id);
+    if (gallery == null || gallery['state'] != 'granted') return null;
+    final media = gallery['media'] as List;
+    if (media.isEmpty) return null;
+    final scope = jsonEncode([
+      owner.project,
+      owner.uid,
+      owner.login,
+      id,
+      gallery['version'],
+    ]);
+    final item =
+        media[privateFeedMediaIndex(
+          media,
+          web.getSessionStorage('private.selection.$scope'),
+          photos: PrivateAvatarScreen.pendingMode(scope) ?? photos,
+          home: true,
+        )];
+    final state = _keys[(proof, scope, item['key'])]?.currentState;
+    if (state == null ||
+        !state._presented ||
+        state.error != null ||
+        state.widget.item['type'] != item['type'] ||
+        (state.browserGeneration != null && state._fileProof != proof)) {
+      return null;
+    }
+    return state.widget;
+  }
+
+  bool hasFrame(OwnerLogin owner, String id, bool? photos) =>
+      _presented(owner, id, photos) != null;
+
+  Widget? neighbor(OwnerLogin owner, String id, bool? photos) {
+    final shown = _presented(owner, id, photos);
+    if (shown == null) return null;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        _PrivateMedium(
+          key: shown.key,
+          id: id,
+          scope: shown.scope,
+          item: shown.item,
+          reserveHomeSlot: shown.reserveHomeSlot,
+          inMemberFeed: true,
+          active: false,
+          covered: false,
+          onPresented: (_) {},
+          onStartAction: (_) {},
+        ),
+        if (shown.item['type'] == 'image') avatarPhotoShade,
+      ],
+    );
+  }
+}
+
 class PrivateAvatarScreen extends StatefulWidget {
   const PrivateAvatarScreen({
     super.key,
@@ -1050,6 +1312,7 @@ class PrivateAvatarScreen extends StatefulWidget {
     this.inHomeNavigation = false,
     this.fromFavorites = false,
     this.homePhotos,
+    this.homeMedia,
     this.onMemberMode,
     this.onHomeContentReady,
   });
@@ -1063,6 +1326,7 @@ class PrivateAvatarScreen extends StatefulWidget {
   final bool inHomeNavigation, fromFavorites;
   bool get inMemberFeed => inHomeNavigation || fromFavorites;
   final bool? homePhotos;
+  final PrivateHomeMedia? homeMedia;
   final VoidCallback? onHomeContentReady;
   final void Function(AvatarData avatar, bool photos, String scope)?
   onMemberMode;
@@ -1268,7 +1532,7 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
     final warm =
         allowWarmStart &&
         (incoming != null || PrivateAvatarScreen.hasWarmVisit(widget.id));
-    if (warm) unawaited(load());
+    if (warm) unawaited(load(shareHomeRead: owner != null));
     for (final path in ['accessState/current', 'avatarMembers/${user.uid}']) {
       subscriptions.add(
         FirebaseFirestore.instance
@@ -1331,7 +1595,12 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
                   frame.finishSwipe();
                 final sameGrant =
                     warm && !had && result != null && stillGranted(result!);
-                unawaited(load(keepGranted: sameGrant));
+                unawaited(
+                  load(
+                    keepGranted: sameGrant,
+                    shareHomeRead: owner != null && !had,
+                  ),
+                );
               },
               onError: (_) {
                 if (mounted &&
@@ -1350,6 +1619,7 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
   Future<void> load({
     bool unlock = false,
     bool keepGranted = false,
+    bool shareHomeRead = false,
     Map<String, dynamic>? initialGallery,
   }) async {
     if (unlock && busy) return;
@@ -1366,11 +1636,18 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
     try {
       final r =
           initialGallery ??
-          await avatarAccess(
-            widget.id,
-            unlock ? 'unlock' : 'open',
-            unlock ? {'password': password.text} : {},
-          );
+          (shareHomeRead && homeOwner != null && homeGrant != null && !unlock
+              ? await PrivateFavoriteAccess.openGallery(
+                  homeOwner,
+                  widget.id,
+                  homeGrant,
+                  () => avatarAccess(widget.id, 'open'),
+                )
+              : await avatarAccess(
+                  widget.id,
+                  unlock ? 'unlock' : 'open',
+                  unlock ? {'password': password.text} : {},
+                ));
       if (!mounted || current != generation) return;
       if (r['state'] == 'granted') {
         if (homeOwner != null) {
@@ -1692,13 +1969,27 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
                 images.first;
       final ownerThumbnail = _directOwnerThumbnail(profile!, scope);
       if (ownerThumbnail == null) _discardOwnerPortrait();
+      final prepareSwitchPhoto =
+          widget.homeMedia != null && foreground && !photos;
       Widget medium(Map item, ValueChanged<String> onTool) {
         final fileKey = item['key'] as String;
         final active = fileKey == key;
         final surface = _PrivateMedium(
+          key: widget.homeMedia?._keyFor(widget.id, scope, fileKey),
+          reserveHomeSlot:
+              widget.inHomeNavigation &&
+              active &&
+              foreground &&
+              frame == null &&
+              cover == null &&
+              profile['guest'] != true &&
+              item['type'] == 'video' &&
+              web.supportsPrivateGallerySurface &&
+              _reloadCheck.pendingFor(scope, fileKey),
           coverPortrait: _ownerCover?.file == fileKey ? ownerThumbnail : null,
           id: widget.id,
           inMemberFeed: widget.inMemberFeed,
+          standbyPhoto: prepareSwitchPhoto && item == otherMode,
           scope: scope,
           guestVersion: profile['guest'] == true
               ? profile['version'] as String
@@ -1771,9 +2062,19 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
               : Stack(
                   fit: StackFit.expand,
                   children: [
+                    if (widget.inHomeNavigation &&
+                        web.checksHomeWheelFrame &&
+                        profile['guest'] != true &&
+                        _presentedFile == null &&
+                        !photos)
+                      const DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: AppColors.brandAccentGradient,
+                        ),
+                      ),
                     // Keep the switch target in this gallery's live grant.
                     // A carousel transition can also need its outgoing photo.
-                    if (_presentedFile != null &&
+                    if ((_presentedFile != null || prepareSwitchPhoto) &&
                         otherMode != null &&
                         otherMode != cover)
                       medium(otherMode, onTool),
@@ -1838,15 +2139,31 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
         ],
       ),
     );
+    final waitingForPrivateHome =
+        state == null &&
+        widget.inHomeNavigation &&
+        web.checksHomeWheelFrame &&
+        FirebaseAuth.instance.currentUser?.isAnonymous == false;
+    final body = waitingForPrivateHome
+        ? DecoratedBox(
+            decoration: const BoxDecoration(
+              gradient: AppColors.brandAccentGradient,
+            ),
+            child: gate,
+          )
+        : gate;
     return Scaffold(
       appBar: widget.inHomeNavigation ? null : AppBar(),
-      body: widget.gateWrapper?.call(gate) ?? gate,
+      body: widget.gateWrapper?.call(body) ?? body,
     );
   }
 }
 
 class _PrivateMedium extends StatefulWidget {
   const _PrivateMedium({
+    super.key,
+    required this.reserveHomeSlot,
+    this.standbyPhoto = false,
     this.coverPortrait,
     required this.id,
     required this.inMemberFeed,
@@ -1860,6 +2177,8 @@ class _PrivateMedium extends StatefulWidget {
     this.frame,
   });
   final String id, scope;
+  final bool reserveHomeSlot;
+  final bool standbyPhoto;
   final ValueNotifier<String?>? coverPortrait;
   final bool inMemberFeed;
   final String? guestVersion;
@@ -1873,6 +2192,9 @@ class _PrivateMedium extends StatefulWidget {
 }
 
 class _PrivateMediumState extends State<_PrivateMedium> {
+  // Keep the slot identity for this (scope, file key) even after load()
+  // consumes its one-shot reload hint.
+  late final bool _homeSlot;
   bool _presented = false;
   void presented(bool success) {
     if (success && _presented) return;
@@ -1935,6 +2257,7 @@ class _PrivateMediumState extends State<_PrivateMedium> {
   @override
   void initState() {
     super.initState();
+    _homeSlot = widget.reserveHomeSlot;
     load();
   }
 
@@ -1955,8 +2278,8 @@ class _PrivateMediumState extends State<_PrivateMedium> {
       final held = widget.frame;
       final heldFile = held?._file;
       var pending = heldFile ?? _upcomingPrivate[slot];
-      // Share a live video transfer in either direction. A completed preload
-      // still needs the ordinary foreground file check below.
+      // Join the current Home gallery's in-flight switch photo just like a
+      // live video transfer. Completed preloads still require a file check.
       final grant = owner == null || proof == null
           ? null
           : PrivateFavoriteAccess.confirmedGrant(owner, widget.id);
@@ -1967,6 +2290,14 @@ class _PrivateMediumState extends State<_PrivateMedium> {
           held == null &&
           widget.item['type'] == 'video' &&
           pending?.loading != false;
+      final joinedPhoto =
+          widget.standbyPhoto &&
+          !guest &&
+          owner != null &&
+          grant != null &&
+          held == null &&
+          pending?.loading == true &&
+          pending?.grant == grant;
       final startedHere = share && pending?.grant != grant;
       if (share) {
         pending = _warmGalleryFile(
@@ -2009,14 +2340,14 @@ class _PrivateMediumState extends State<_PrivateMedium> {
           : cached?['generation'];
       String? url;
       final viewer = currentOwnerLogin();
-      if (share &&
+      if ((share || joinedPhoto) &&
           (viewer != owner ||
               PrivateFavoriteAccess.confirmedGrant(owner, widget.id) != grant ||
               PrivateFavoriteAccess.mediaProof(owner, widget.id) != proof)) {
         throw StateError('Private video access changed');
       }
       final sharedFile =
-          share &&
+          (share || joinedPhoto) &&
           prefix != null &&
           prefix.complete &&
           prefix.generation == known;
@@ -2089,9 +2420,8 @@ class _PrivateMediumState extends State<_PrivateMedium> {
               widget.active &&
               widget.item['type'] == 'video' &&
               web.checksHomeWheelFrame &&
-              r['unchanged'] != true &&
-              out.length == 1024 * 1024 &&
-              r['length'] > 2 * 1024 * 1024) {
+              out.length >= 1024 * 1024 &&
+              r['length'] > out.length + 1024 * 1024) {
             final id = widget.id;
             final scope = widget.scope;
             bool allowed() =>
@@ -2197,11 +2527,13 @@ class _PrivateMediumState extends State<_PrivateMedium> {
     final activePreview = preview;
     activePreview?.setForeground(widget.active);
     if (error != null) return const Icon(Icons.broken_image_outlined);
-    if (browserGeneration case final version?) {
+    final version = browserGeneration;
+    if (version != null ||
+        (_homeSlot && source == null && activePreview == null)) {
       // Only a local, already authorised cover can supply the missing
       // thumbnail. Updating the button must not rebuild or restart the gallery.
       final portrait = widget.coverPortrait;
-      if (portrait != null && portrait.value == null) {
+      if (version != null && portrait != null && portrait.value == null) {
         final url = source!.url;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && widget.coverPortrait == portrait && error == null) {
@@ -2213,7 +2545,7 @@ class _PrivateMediumState extends State<_PrivateMedium> {
         widget.scope,
         widget.item['key'] as String,
         version,
-        source!.url,
+        source?.url,
         widget.item['type'] == 'video',
         widget.onStartAction,
         (success) {
@@ -2227,13 +2559,20 @@ class _PrivateMediumState extends State<_PrivateMedium> {
         widget.active,
         widget.covered || activePreview != null,
         _fileProof,
+        _homeSlot,
+        widget.item['poster'] as String?,
       );
       return Stack(
         fit: StackFit.expand,
         children: [
           if (activePreview != null) activePreview.surface(),
-          KeyedSubtree(key: ValueKey(version), child: surface),
-          if (widget.active && widget.item['type'] == 'video')
+          KeyedSubtree(
+            key: _homeSlot ? const ValueKey('home-video') : ValueKey(version),
+            child: surface,
+          ),
+          if (version != null &&
+              widget.active &&
+              widget.item['type'] == 'video')
             const HeroSoundButton.browser(),
         ],
       );

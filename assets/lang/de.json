@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Video erfolgreich gelöscht",
+  "avatars.details.videosDeleted": "Videos erfolgreich gelöscht",
+  "avatars.details.imageDeleted": "Bild erfolgreich gelöscht",
+  "avatars.details.imagesDeleted": "Bilder erfolgreich gelöscht",
+  "avatars.details.keepPhoto": "Ein Avatar benötigt mindestens ein Profilbild.",
   "payment.cards": "Gespeicherte Karten",
   "payment.hint": "Optional für schnellere Zahlungen ohne erneute Karteneingabe",
   "payment.add": "Karte hinzufügen",

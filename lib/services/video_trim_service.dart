@@ -3,6 +3,8 @@ import 'media_rights.dart';
 import 'media_revision.dart';
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import '../web/web_helpers.dart' as web;
 import 'profile_video_export.dart';
 import 'dart:math' as math;
 import '../widgets/media/media_progress_dialog.dart';
@@ -19,6 +21,59 @@ import 'firebase_storage_service.dart';
 import 'firebase_http_headers.dart';
 import 'env_service.dart';
 
+/// Encoder retries share a deadline. An active transfer gets more time as
+/// bytes arrive. Only a completed transfer may enter the publish transaction.
+class VideoTrimPreparation {
+  final progress = ValueNotifier<int?>(null);
+  final _stop = Completer<void>();
+  Future<void> get abort => _stop.future;
+  bool get stopped => _stop.isCompleted;
+  bool _expired = false;
+  bool _finished = false;
+  Timer? _timer;
+
+  void cancel() {
+    if (!_finished && !stopped) _stop.complete();
+  }
+
+  void check() {
+    if (_expired) throw TimeoutException('Video');
+    if (stopped) throw const _TrimCancelled();
+  }
+
+  void advancing() {
+    if (_finished || stopped) return;
+    _timer?.cancel();
+    _timer = Timer(const Duration(seconds: 60), () {
+      _expired = true;
+      cancel();
+    });
+  }
+
+  Future<T> run<T>(Future<T> Function() prepare) async {
+    check();
+    advancing();
+    try {
+      final result = await Future.any([
+        prepare(),
+        abort.then<T>((_) => throw const _TrimCancelled()),
+      ]);
+      check();
+      return result;
+    } catch (_) {
+      check();
+      rethrow;
+    } finally {
+      _finished = true;
+      _timer?.cancel();
+    }
+  }
+}
+
+class _TrimCancelled implements Exception {
+  const _TrimCancelled();
+}
+
 /// Service für Video-Trimming mit Firebase Function
 class VideoTrimService {
   static String _firebaseFunctionUrl() {
@@ -34,6 +89,7 @@ class VideoTrimService {
     bool heroVideo = false,
     RangeValues? selectedSeconds,
     Uint8List? preparedClip,
+    ValueChanged<VideoTrimPreparation>? onStarted,
     Future<bool> Function()? beforeTrim,
     required String documentId,
     required Future<void> Function(
@@ -71,6 +127,7 @@ class VideoTrimService {
       documentId: documentId,
       heroVideo: heroVideo,
       preparedClip: preparedClip,
+      onStarted: onStarted,
     );
   }
 
@@ -119,6 +176,53 @@ class VideoTrimService {
         : RangeValues(result['start']!, result['end']!);
   }
 
+  static Widget progressDialog(
+    LocalizationService loc,
+    ValueNotifier<int?> progress,
+    VideoTrimPreparation preparation,
+  ) => AlertDialog(
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ValueListenableBuilder<int?>(
+          valueListenable: progress,
+          builder: (context, value, _) {
+            return Column(
+              children: [
+                Text(
+                  loc.t(
+                    value == null
+                        ? 'avatars.details.cropImage'
+                        : value == 100
+                        ? 'avatars.details.savingData'
+                        : 'avatars.details.uploadVideosTitle',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                LinearProgressIndicator(
+                  value: value == null || value == 100 ? null : value / 100,
+                  backgroundColor: Colors.grey.shade800,
+                  color: AppColors.lightBlue,
+                ),
+                const SizedBox(height: 8),
+                if (value != 100)
+                  TextButton(
+                    onPressed: preparation.cancel,
+                    child: Text(loc.t('buttons.cancel')),
+                  ),
+                if (value != null && value < 100)
+                  Text(
+                    '$value %',
+                    style: const TextStyle(fontSize: 11, color: Colors.grey),
+                  ),
+              ],
+            );
+          },
+        ),
+      ],
+    ),
+  );
+
   /// Trimmt ein Video und lädt es zu Firebase hoch
   static Future<String?> trimVideo({
     required BuildContext context,
@@ -129,6 +233,7 @@ class VideoTrimService {
     required String documentId,
     bool heroVideo = false,
     Uint8List? preparedClip,
+    ValueChanged<VideoTrimPreparation>? onStarted,
     required Future<void> Function(
       String url,
       int durationMs,
@@ -140,9 +245,21 @@ class VideoTrimService {
 
     final messenger = ScaffoldMessenger.maybeOf(context);
 
-    final progress = ValueNotifier<int?>(preparedClip == null ? null : 0);
+    final preparation = VideoTrimPreparation();
+    final progress = preparation.progress;
+    if (preparedClip != null) progress.value = 0;
+    MediaRevision? revisionJob;
+    var durationMs = ((end - start) * 1000).round();
     final loc = context.read<LocalizationService>();
     try {
+      if (heroVideo && !ProfileVideoExport.acceptsDuration(durationMs)) {
+        throw const FormatException('Hero video');
+      }
+      if (heroVideo &&
+          preparedClip != null &&
+          ProfileVideoExport.sourceDurationMs(preparedClip) != durationMs) {
+        throw const FormatException('Hero video');
+      }
       final target = FirebaseFirestore.instance
           .collection('avatars')
           .doc(avatarId)
@@ -155,79 +272,56 @@ class VideoTrimService {
         loc.t('gallery.price.videoTitle'),
       );
       if (rights == null || !context.mounted) return null;
-      return await withMediaDialog<String?>(
-        context,
-        (ctx) => AlertDialog(
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ValueListenableBuilder<int?>(
-                valueListenable: progress,
-                builder: (context, value, _) {
-                  return Column(
-                    children: [
-                      Text(
-                        loc.t(
-                          value == null
-                              ? 'avatars.details.cropImage'
-                              : value == 100
-                              ? 'avatars.details.savingData'
-                              : 'avatars.details.uploadVideosTitle',
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      LinearProgressIndicator(
-                        value: value == null || value == 100
-                            ? null
-                            : value / 100,
-                        backgroundColor: Colors.grey.shade800,
-                        color: AppColors.lightBlue,
-                      ),
-                      const SizedBox(height: 8),
-                      if (value != null && value < 100)
-                        Text(
-                          '$value %',
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: Colors.grey,
-                          ),
-                        ),
-                    ],
-                  );
-                },
-              ),
-            ],
-          ),
-        ),
-        () async {
-          // Firebase Function aufrufen
-          Future<Uint8List> encode(double cutoff) async {
-            final trimResponse = await http
-                .post(
+      Future<String> run() async {
+        Future<Uint8List> encode(double cutoff) async {
+          preparation.check();
+          final headers = await firebaseJsonHeaders();
+          preparation.check();
+          final request =
+              http.AbortableRequest(
+                  'POST',
                   Uri.parse(_firebaseFunctionUrl()),
-                  headers: await firebaseJsonHeaders(),
-                  body: jsonEncode({
-                    'video_url': videoUrl,
-                    'start_time': start,
-                    'end_time': cutoff,
-                  }),
+                  abortTrigger: preparation.abort,
                 )
-                .timeout(const Duration(seconds: 240));
-
-            if (trimResponse.statusCode != 200) {
-              String errorMessage = 'Backend-Fehler';
-              try {
-                final errorData = jsonDecode(trimResponse.body);
-                errorMessage = errorData['detail'] ?? 'Backend-Fehler';
-              } catch (e) {
-                errorMessage = 'Backend-Fehler: ${trimResponse.statusCode}';
-              }
-              throw Exception(errorMessage);
+                ..headers.addAll(headers)
+                ..body = jsonEncode({
+                  'video_url': videoUrl,
+                  'start_time': start,
+                  'end_time': cutoff,
+                });
+          final client = http.Client();
+          final http.Response trimResponse;
+          try {
+            final response = await client.send(request);
+            preparation.check();
+            final bytes = BytesBuilder(copy: false);
+            await for (final chunk in response.stream) {
+              preparation.check();
+              if (chunk.isNotEmpty) preparation.advancing();
+              bytes.add(chunk);
             }
-            return trimResponse.bodyBytes;
+            trimResponse = http.Response.bytes(
+              bytes.takeBytes(),
+              response.statusCode,
+            );
+          } finally {
+            client.close();
           }
 
-          var durationMs = ((end - start) * 1000).round();
+          if (trimResponse.statusCode != 200) {
+            String errorMessage = 'Backend-Fehler';
+            try {
+              final errorData = jsonDecode(trimResponse.body);
+              errorMessage = errorData['detail'] ?? 'Backend-Fehler';
+            } catch (e) {
+              errorMessage = 'Backend-Fehler: ${trimResponse.statusCode}';
+            }
+            throw Exception(errorMessage);
+          }
+          return trimResponse.bodyBytes;
+        }
+
+        Future<String> prepare() async {
           final Uint8List trimmedBytes;
           if (preparedClip != null) {
             trimmedBytes = preparedClip;
@@ -239,9 +333,47 @@ class VideoTrimService {
             );
             trimmedBytes = result.bytes;
             durationMs = result.durationMs;
+          } else if (kIsWeb) {
+            // The gallery keeps its full range. The browser can often cut
+            // the same source it just opened without a server round trip.
+            Uint8List? local;
+            try {
+              var previous = 0;
+              final bytes = await web.cutProfileVideo(
+                videoUrl,
+                (start * 1000).round(),
+                (end * 1000).round(),
+                (fraction) {
+                  if (preparation.stopped) return;
+                  final percent = (fraction * 100).floor();
+                  if (percent > previous) {
+                    previous = percent;
+                    preparation.advancing();
+                  }
+                },
+                abort: preparation.abort,
+              );
+              final actualMs = ProfileVideoExport.sourceDurationMs(bytes);
+              if (actualMs != null &&
+                  bytes.length < ProfileMedia.storageLimitBytes &&
+                  ProfileVideoExport.isMp4(bytes) &&
+                  actualMs <= durationMs &&
+                  durationMs - actualMs <= (durationMs ~/ 10).clamp(0, 100)) {
+                local = bytes;
+                durationMs = actualMs;
+              }
+            } catch (_) {
+              // Unsupported browser codecs still have the FFmpeg path.
+              preparation.check();
+            }
+            preparation.check();
+            trimmedBytes = local ?? await encode(end);
           } else {
             trimmedBytes = await encode(end);
           }
+          preparation.check();
+          preparation.advancing();
+          progress.value = 0;
           debugPrint(
             '💾 Getrimmtes Video-Bytes erhalten: ${trimmedBytes.lengthInBytes} bytes',
           );
@@ -262,31 +394,64 @@ class VideoTrimService {
             paths: [storagePath],
             rights: rights,
           );
-          try {
-            progress.value = 0;
-            final newVideoUrl = await FirebaseStorageService.uploadVideoBytes(
-              trimmedBytes,
-              fileName: 'trimmed_$timestamp.mp4',
-              customPath: storagePath,
-              revisionId: revision,
-              onProgress: (p) {
-                progress.value = (p * 100).clamp(0, 100).round();
-              },
-            );
-
-            if (newVideoUrl == null) {
-              throw Exception('Upload fehlgeschlagen');
-            }
-
-            progress.value = 100;
-            await persistResult(newVideoUrl, durationMs, job);
-            return newVideoUrl;
-          } catch (_) {
+          if (preparation.stopped) {
             unawaited(job.cancel());
-            rethrow;
+            preparation.check();
           }
-        },
+          revisionJob = job;
+          preparation.advancing();
+          progress.value = 0;
+          final newVideoUrl = await FirebaseStorageService.uploadVideoBytes(
+            trimmedBytes,
+            fileName: 'trimmed_$timestamp.mp4',
+            customPath: storagePath,
+            revisionId: revision,
+            abort: preparation.abort,
+            onProgress: (p) {
+              if (preparation.stopped) return;
+              final next = (p * 100).clamp(0, 99).round();
+              if (next > (progress.value ?? 0)) preparation.advancing();
+              progress.value = next;
+            },
+          );
+
+          if (newVideoUrl == null) {
+            throw Exception('Upload fehlgeschlagen');
+          }
+
+          return newVideoUrl;
+        }
+
+        return preparation.run(prepare);
+      }
+
+      final String url;
+      if (onStarted == null) {
+        if (!context.mounted) return null;
+        url = await withMediaDialog<String>(
+          context,
+          (_) => progressDialog(loc, progress, preparation),
+          run,
+        );
+      } else {
+        if (!context.mounted) return null;
+        onStarted(preparation);
+        url = await run();
+      }
+      progress.value = 100;
+      // The write may already have reached Firestore. Keep the item locked,
+      // but never block the whole page while waiting for acknowledgement.
+      if (!context.mounted) return null;
+      await persistResult(url, durationMs, revisionJob!);
+      revisionJob = null;
+      return url;
+    } on _TrimCancelled {
+      return null;
+    } on TimeoutException {
+      messenger?.showSnackBar(
+        SnackBar(content: Text(loc.t('training.failed'))),
       );
+      return null;
     } catch (e) {
       debugPrint('❌ Trim Fehler: $e');
 
@@ -300,6 +465,7 @@ class VideoTrimService {
 
       return null;
     } finally {
+      unawaited(revisionJob?.cancel());
       progress.dispose();
     }
   }

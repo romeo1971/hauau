@@ -6,18 +6,21 @@ const watched = new Map();
 const restoring = new Set();
 // Full media admitted by Hauau Storage fits in this per-visible-hero budget.
 const maxBytes = 50 * 1024 * 1024;
+if (typeof importScripts === 'function' && desktopSafari(self.navigator?.userAgent)) {
+  try { importScripts('home-video.js?v=1'); } catch (_) { /* Keep basic range delivery available. */ }
+}
 const prefixSize = 1024 * 1024;
 // Copy only the interval and validators, never a previous worker's state.
 function homePrefix(part,clip) {
   if (!part) return null;
   const {bytes,offset,end,total,etag} = part;
-  if (!(bytes instanceof Blob) || !bytes.size || bytes.size > prefixSize ||
+  if (!(bytes instanceof Blob) || !bytes.size || (bytes.size > prefixSize && part.seconds !== 5) ||
       !/^video\/[a-z0-9.+-]+(?:;|$)/i.test(bytes.type) || offset !== 0 || end !== bytes.size-1 ||
       !Number.isSafeInteger(total) || total <= end || total > maxBytes ||
       (etag !== null && typeof etag !== 'string') ||
       (clip?.active && !sameEdition(part,clip.active)) ||
       (clip?.probe && (!sameEdition(part,clip.probe) || clip.probe.bytes.type !== bytes.type))) return null;
-  return {bytes,offset,end,total,etag};
+  return {bytes,offset,end,total,etag,...(part.seconds === 5 && {seconds:5})};
 }
 
 function previewWindow(data, previous, active, edition) {
@@ -80,13 +83,14 @@ function forget(id) {
 const pendingPaint = new Map(), earlyPaint = new Set();
 const scriptScope = new URL(self.registration.scope);
 const paintPath = new URL('hero-first-paint.js', scriptScope).pathname;
+const homeClipPath = new URL('home-local-video/', scriptScope).pathname;
 
 function desktopSafari(userAgent) {
   return /Macintosh/.test(userAgent) && /AppleWebKit/.test(userAgent) &&
     /Safari\//.test(userAgent) && !/Mobile|Chrome\//.test(userAgent);
 }
 
-// The active private video and bounded neighbor window have separate,
+// The active private original and bounded video neighbor window have separate,
 // one-use handoffs. Neither belongs to the public URL or range cache.
 let galleryFile, galleryNeighbors;
 function releaseGallery(file) {
@@ -135,7 +139,11 @@ function parkGallery({source,data}) {
   const validVideo = b => b instanceof Blob && b.size > 0 && b.size <= maxBytes &&
     /^video\/[a-z0-9.+-]+(?:;|$)/i.test(b.type);
   const neighbors = data.neighbors;
-  if (neighbors) {
+  const photo = data.photo === true;
+  if (photo) {
+    if (neighbors || !(blob instanceof Blob) || !blob.size || blob.size > maxBytes ||
+        !/^image\/(?:jpeg|jpg|png|webp|avif|gif|heic|heif)(?:;|$)/i.test(blob.type)) return;
+  } else if (neighbors) {
     if (!Array.isArray(neighbors) || !neighbors.length || neighbors.length > 4 ||
         !neighbors.every(n => validVideo(n?.blob) && [n.scope,n.key,n.generation].every(v => typeof v === 'string' && v)) ||
         neighbors.reduce((n,item) => n + item.blob.size,0) > maxBytes) return;
@@ -146,7 +154,7 @@ function parkGallery({source,data}) {
   if (Number.isFinite(rail?.count)) marks.count = rail.count;
   const old = neighbors ? galleryNeighbors : galleryFile;
   if (old) releaseGallery(old);
-  const file = {owner:source.id,ticket,identity,rail:marks,until:performance.now()+2500};
+  const file = {owner:source.id,ticket,identity,photo,rail:marks,until:performance.now()+2500};
   if (neighbors) {
     file.neighbors = neighbors.map(({scope,key,generation,blob})=>({scope,key,generation,blob}));
     galleryNeighbors = file;
@@ -170,7 +178,7 @@ async function takeGallery({source,data,ports}) {
   const file = data.neighbors === true ? galleryNeighbors : galleryFile;
   let reply = null;
   if (file && galleryPage(source) && !file.taker && source.id !== file.owner &&
-      data.ticket === file.ticket && data.identity === file.identity) {
+      data.ticket === file.ticket && data.identity === file.identity && (data.photo === true) === file.photo) {
     file.taker = source.id;
     const allowed = await file.controlled && await controlledPage(source.id);
     if (galleryFile === file || galleryNeighbors === file) {
@@ -178,6 +186,7 @@ async function takeGallery({source,data,ports}) {
       else if (!allowed) file.taker = null;
       else {
         reply = file.neighbors ? {neighbors:file.neighbors} : {blob:file.blob,identity:file.identity,rail:file.rail};
+        if (file.photo) reply.photo = true;
         if (file.ownerPath) reply.ownerPath = file.ownerPath;
         releaseGallery(file);
       }
@@ -192,6 +201,10 @@ self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
 self.addEventListener('message', event => {
   const {source,data} = event;
+  if (data?.type === 'home-local-video-support') {
+    event.ports?.[0]?.postMessage(true);
+    return;
+  }
   if (data?.type === 'gallery-take') return event.waitUntil(takeGallery(event));
   if (data?.type === 'gallery-park') {
     // Older (v12) pages may still offer their navigation-check channel.
@@ -226,14 +239,16 @@ self.addEventListener('message', event => {
     }
     return;
   }
-  if (data?.type === 'hero-guest-neighbor') {
+  if (data?.type === 'hero-guest-neighbor' || data?.type === 'hero-home-neighbor') {
     // Flutter may mount the next player before a wheel gesture. Use only a
     // complete file verified for this client and its current public window.
     const hero = watched.get(source.id);
     const clip = hero?.previews.get(data.url);
     const file = data.blob;
+    const home = data.type === 'hero-home-neighbor';
+    const owner = home ? /^guest\/\/home\/\d+\// : /^guest\/\/\d+\//;
     if (!clip || !hero.localRanges || !hero.context || hero.context !== data.context ||
-        hero.url === data.url || !/^guest\/\/\d+\//.test(hero.owner) || !desktopSafari(self.navigator?.userAgent) ||
+        hero.url === data.url || !owner.test(hero.owner) || !desktopSafari(self.navigator?.userAgent) ||
         !(file instanceof Blob) || !file.size || !file.type.startsWith('video/') ||
         !Number.isFinite(data.until) || data.until <= Date.now()) return;
     let size = file.size + (hero.bytes?.size || 0);
@@ -241,6 +256,11 @@ self.addEventListener('message', event => {
     if (size <= maxBytes) {
       clip.original = file;
       clip.validUntil = data.until;
+      if (home) {
+        const port = event.ports?.[0];
+        port?.postMessage(true);
+        port?.close();
+      }
     }
     return;
   }
@@ -255,18 +275,28 @@ self.addEventListener('message', event => {
       finally { port.close(); }
     };
     if (!clip || !hero.localRanges || !hero.context || hero.context !== data.context ||
-        hero.url === data.url || clip.pending || clip.bytes) return reply();
+        hero.url === data.url) return reply();
     const home = hero.owner.startsWith('guest//home/');
-    if (data.prefix != null) {
-      const restored = home && homePrefix(data.prefix,clip);
-      if (restored) Object.assign(clip,restored);
-      return reply();
+    if (clip.bytes) return reply(home ? homePrefix(clip,clip) : null);
+    if (clip.pending) {
+      if (!home || !port) return reply();
+      event.waitUntil(clip.pending.then(()=> {
+        const current = watched.get(source.id);
+        reply(current?.context === data.context && current.previews.get(data.url) === clip
+          ? homePrefix(clip,clip) : null);
+      },()=>reply()));
+      return;
     }
-    // Keep the decoder detached until promotion. A native metadata request
-    // can otherwise continue past the prefix outside the active cache.
+    if (home && Number.isSafeInteger(data.startMs) && data.startMs > 0) clip.startMs = data.startMs;
+    const restored = data.prefix != null && home && homePrefix(data.prefix,clip);
+    if (data.prefix != null && !restored) return reply();
+    if (restored && (restored.seconds === 5 || restored.bytes.size !== prefixSize || !port)) {
+      Object.assign(clip,restored);
+      return reply(restored);
+    }
     const request = new Request(data.url);
     const reads = [];
-    const response = previewRange({request,clientId:source.id,waitUntil:p=>reads.push(p)},clip,0,true);
+    const response = previewRange({request,clientId:source.id,waitUntil:p=>reads.push(p),restored},clip,0,true);
     event.waitUntil(Promise.all([response,...reads]).then(([part]) => {
       const current = watched.get(source.id);
       if (!port || !home || !current?.localRanges || current.context !== data.context ||
@@ -323,6 +353,7 @@ self.addEventListener('message', event => {
     hero.bytes = data.cached;
   }
   Object.assign(hero,{previews,resuming:!hero.bytes && data.resuming === true,
+    homeReload:!!edition && data.homeReload === true && data.owner.startsWith('guest//home/'),
     localRanges:!!edition && data.localRanges === true,
     reuseCached:data.reuseCached === true, warmGuestResume:data.warmGuestResume === true});
   watched.set(source.id,hero);
@@ -535,8 +566,34 @@ function previewProbe(event,clip) {
   return response;
 }
 
-// Reserve before the first await. The decoder that started the request streams
-// immediately. Only overlapping background reads wait for a verified copy.
+// Continue the already checked range. Never join different versions or expose
+// the speculative tail to the decoder before its length has been verified.
+async function extendHomePrefix(url,clip,part,signal) {
+  const policy = globalThis.hauauHomeVideo;
+  if (!policy || part.offset || part.bytes.size !== prefixSize || part.total <= prefixSize) return;
+  const target = policy.prefixLength(new Uint8Array(await part.bytes.arrayBuffer()),part.total,clip.startMs);
+  if (!target || signal.aborted) return;
+  if (target > prefixSize) {
+    clip.head = part;
+    clip.pendingEnd = target-1;
+    const response = await fetch(new Request(url,{mode:'cors',credentials:'omit',signal,
+      headers:{range:'bytes='+prefixSize+'-'+(target-1)}}));
+    const headers = response.headers;
+    if (response.status !== 206 || headers.get('content-range') !== 'bytes '+prefixSize+'-'+(target-1)+'/'+part.total ||
+        Number(headers.get('content-length')) !== target-prefixSize || headers.get('etag') !== part.etag ||
+        headers.get('content-type')?.toLowerCase() !== part.bytes.type || headers.get('content-encoding') ||
+        /no-store/i.test(headers.get('cache-control') || '')) {
+      await response.body?.cancel();
+      return;
+    }
+    const tail = await response.blob();
+    if (signal.aborted || tail.size !== target-prefixSize) return;
+    part.bytes = new Blob([part.bytes,tail],{type:part.bytes.type});
+    part.end = target-1;
+  }
+  part.seconds = policy.seconds;
+}
+
 async function previewRange(event, clip, start, warmOnly = false, end = Infinity) {
   const request = event.request;
   const valid = () => !request.signal.aborted &&
@@ -577,7 +634,12 @@ async function previewRange(event, clip, start, warmOnly = false, end = Infinity
   clip.offset = start;
   const controller = clip.controller = new AbortController();
   const network = new AbortController();
-  const response = fetch(bounded(network.signal));
+  // An older Home cache already contains the first MiB. Use it as the
+  // initial response and request only the missing interval.
+  const prior = event.restored;
+  const response = prior ? Promise.resolve(new Response(prior.bytes,{status:206,headers:{
+    'content-range':'bytes 0-'+prior.end+'/'+prior.total,'content-length':String(prior.bytes.size),
+    ...(prior.etag != null && {etag:prior.etag})}})) : fetch(bounded(network.signal));
   const abort = () => controller.abort();
   const cancelFetch = () => network.abort();
   controller.signal.addEventListener('abort',cancelFetch);
@@ -599,6 +661,10 @@ async function previewRange(event, clip, start, warmOnly = false, end = Infinity
     const bytes = await new Response(body,{headers:{'content-type':headers.get('content-type')}}).blob();
     if (!controller.signal.aborted && bytes.size === length) {
       const part = {bytes,offset:start,end:Number(range[2]),total:Number(range[3]),etag:headers.get('etag')};
+      if (warmOnly && watched.get(event.clientId)?.owner.startsWith('guest//home/')) {
+        await extendHomePrefix(request.url,clip,part,network.signal).catch(()=>{});
+        if (!valid()) return;
+      }
       if (clip.active && !sameEdition(part,clip.active)) return;
       Object.assign(clip,part);
       const hero = watched.get(event.clientId);
@@ -610,6 +676,7 @@ async function previewRange(event, clip, start, warmOnly = false, end = Infinity
     request.signal.removeEventListener('abort',abort);
     clip.pending = null;
     delete clip.pendingEnd;
+    delete clip.head;
     clip.controller = null;
   });
   event.waitUntil(clip.pending);
@@ -647,6 +714,33 @@ function localVideo(file, requested) {
   headers['content-length'] = String(end-start+1);
   headers['content-range'] = 'bytes '+start+'-'+end+'/'+file.size;
   return new Response(file.slice(start,end+1,file.type),{status:206,headers});
+}
+
+// The decoder's URL has no backing object on the server. Only the requesting
+// window can supply its currently bound file. No worker cache or cross-tab
+// lookup survives a revoked grant, a detached decoder or a new document.
+async function homeClip(event, ticket) {
+  const unavailable = () => new Response(null,{status:404,headers:{'Cache-Control':'no-store'}});
+  if (!event.clientId || event.request.method !== 'GET' || event.request.destination !== 'video' ||
+      !/^[a-f0-9-]{36}$/.test(ticket)) return unavailable();
+  const client = await self.clients.get(event.clientId);
+  if (!client || client.type !== 'window') return unavailable();
+  const {port1,port2} = new MessageChannel();
+  const file = await new Promise(resolve => {
+    const finish = value => { clearTimeout(timer); port1.close(); resolve(value); };
+    const timer = setTimeout(()=>finish(null),1500);
+    port1.onmessage = ({data}) => finish(data);
+    port1.onmessageerror = () => finish(null);
+    try { client.postMessage({type:'home-local-video',ticket},[port2]); }
+    catch (_) { finish(null); }
+  });
+  if (!(file instanceof Blob) || !file.type.startsWith('video/') || !file.size || file.size > maxBytes)
+    return unavailable();
+  const reply = localVideo(file,event.request.headers.get('range'));
+  if (!reply) return unavailable();
+  reply.headers.set('Cache-Control','private, no-store');
+  reply.headers.set('Cross-Origin-Resource-Policy','same-origin');
+  return reply;
 }
 
 function conditionalVideo(request) {
@@ -745,7 +839,7 @@ async function streamHero(event, hero) {
   return response;
 }
 
-// Home shares the range handler but has no Explore reload listener.
+// Only an explicitly registered Home reader can answer a Home reload.
 function guestReloadOwner(owner) {
   return owner?.startsWith('guest//') && !owner.startsWith('guest//home/');
 }
@@ -762,7 +856,7 @@ async function prepareGuestReload(signal,requireReload,registeredClient) {
   if (registeredClient && !hero) return;
   if (!client.focused || client.visibilityState !== 'visible') return;
   if (hero) {
-    if (!guestReloadOwner(hero.owner) || !hero.context) return;
+    if ((!guestReloadOwner(hero.owner) && !(hero.homeReload && !requireReload)) || !hero.context) return;
   } else {
     // Chrome can stop an idle worker while a tab plays its local Blob.
     // Only the still-open Explore document can identify its current visit.
@@ -776,7 +870,8 @@ async function prepareGuestReload(signal,requireReload,registeredClient) {
       channel.port1.onmessage = resolve;
       signal.onabort = resolve;
     });
-    client.postMessage({type:'guest-reload', context:hero?.context, restore:!hero, requireReload}, [channel.port2]);
+    client.postMessage({type:hero?.homeReload ? 'home-reload' : 'guest-reload',
+      context:hero?.context, restore:!hero, requireReload}, [channel.port2]);
     await done;
   } finally {
     signal.onabort = null;
@@ -795,7 +890,7 @@ function desktopReload(request) {
       ua.brands.some(item => item.brand === 'Chromium')) {
     if (request.isReloadNavigation !== true || watched.size !== 1) return null;
     const [id,hero] = watched.entries().next().value;
-    return hero.url && hero.context && guestReloadOwner(hero.owner) ? {registeredClient:id} : null;
+    return hero.url && hero.context && (guestReloadOwner(hero.owner) || hero.homeReload) ? {registeredClient:id} : null;
   }
   return desktopSafari(userAgent) ? {} : null;
 }
@@ -814,6 +909,10 @@ async function reloadGuest(request,registeredClient) {
 }
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
+  if (url.origin === scriptScope.origin && url.pathname.startsWith(homeClipPath)) {
+    event.respondWith(homeClip(event,url.pathname.slice(homeClipPath.length)));
+    return;
+  }
   if (event.request.mode === 'navigate' && event.request.destination === 'document' &&
       url.origin === scriptScope.origin && url.pathname === scriptScope.pathname) {
     const reload = desktopReload(event.request);
@@ -879,7 +978,7 @@ self.addEventListener('fetch', event => {
     }
     const match = event.request.headers.get('range')?.match(/^bytes=(\d+)-(\d*)$/);
     const start = Number(match?.[1]), end = match?.[2] ? Number(match[2]) : Infinity;
-    const hit = match && (hero.url !== url.href || !hero.bytes) && previewSlice(preview,start,end);
+    const hit = match && (hero.url !== url.href || !hero.bytes) && previewSlice(preview.head || preview,start,end);
     if (hit) {
       event.respondWith(Promise.resolve(hit));
       return;

@@ -18,7 +18,11 @@ if (/^\d+$/.test(release) && _flutter.buildConfig.builds.some(build =>
 }
 const firstHomeVideo = (typeof homeVideoStarting !== 'undefined' && homeVideoStarting) ||
   globalThis.hauauHeroMedia?.homeVideoReady;
-if (firstHomeVideo) {
+// The private disk reader needs Firebase in Dart. Waiting for the worker
+// before starting Flutter serializes two independent checks on Safari.
+const startDiskReader = typeof globalThis.hauauTakeHomeDiskHint === 'function' &&
+  !globalThis.hauauPrivateGalleryConnection?.transferring;
+if (firstHomeVideo && !startDiskReader) {
   firstHomeVideo.then(() => _flutter.loader.load());
 } else {
   _flutter.loader.load();

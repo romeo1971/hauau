@@ -106,6 +106,7 @@
       const video = e.player = document.createElement('video');
       video.dataset.source = url;
       video.dataset.feedReload = 'true';
+      e.port.postMessage({posterFor:url});
       video.defaultMuted = video.muted = video.loop = video.playsInline = true;
       video.preload = 'auto';
       const position = saved.video === fingerprint(url) ? saved : saved.pausedClip;
@@ -306,6 +307,10 @@
       e.port.onmessage = ({data}) => {
         if (entry !== e) return;
         if (data === 'fallback' || route() !== id || !allowed() || !currentOwner(owner)) return close();
+        if (data?.posterFor) {
+          if (e.source === data.posterFor && e.player?.dataset.source === e.source) e.player.poster = data.poster;
+          return;
+        }
         clearTimeout(e.watchdog);
         const changed = e.rows !== data.rows;
         if (changed) {

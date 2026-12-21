@@ -25,3 +25,11 @@ Nach erfolgreicher Abnahme rekonstruiert der Lösungspartner den Weg gemeinsam m
 [Lokale Nutzerabnahme](2026-12-08_hauau_fehler_und_pruefstand.md#vom-nutzer-bestätigter-stand-am-10-dezember-2026) für drei erreichbare Avatare. Das damals gemeldete Flackern der rechten Aktionen war ausgenommen. Beide historischen Nachweise lassen die heutige Safari-Prüfung und veröffentlichte Umgebungen offen.
 
 Die frühere Safari-Einzelprüfung vom 14. Dezember ist wegen erneut beobachteter Ladelücken aus den bestätigten Wegen genommen. [Gegenproben und Grenzen](2026-12-14_hauau_safari_und_waechter.md#erneute-reklamation-am-15-dezember-2026) stehen im Arbeitsbericht.
+
+### Erneutes Laden einer ausgewählten Home-Karte · 21. Dezember 2026
+
+1. Austausch der alten Seite, Medienübergabe und erstes Bild der neuen Seite getrennt beobachten.
+2. Bei privater Safari-Home die geparkte Datei bis zum Seitenwechsel erhalten. Die Freigabe neu prüfen. Den Abbruch und sofortiges Neuladen nach dem Moduswechsel mitprüfen.
+3. Bei öffentlicher Home die Anzeige an bestätigte Auswahl und dekodiertes Medium binden. Neben dem separaten Vorschaubild auch das native Videoposter berücksichtigen.
+
+[Lokaler Nachweis und Gegenproben](2026-12-18_hauau_nachpruefung.md#lokaler-nachweis-für-den-home-reload-am-21-dezember-2026) für wiederholtes Neuladen bei warmem Bestand in Safari und Codex. Keine Aussage zu kalten Starts oder veröffentlichten Umgebungen.

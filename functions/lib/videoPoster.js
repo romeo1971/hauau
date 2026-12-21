@@ -37,6 +37,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.extractVideoFrameAtPosition = void 0;
+exports.uploadVideoPoster = uploadVideoPoster;
 exports.extractFrame = extractFrame;
 const admin = __importStar(require("firebase-admin"));
 const functions = __importStar(require("firebase-functions/v1"));
@@ -51,6 +52,26 @@ const node_util_1 = require("node:util");
 const mediaDeletion_1 = require("./mediaDeletion");
 const run = (0, node_util_1.promisify)(node_child_process_1.execFile);
 const allowCors = (0, cors_1.default)({ origin: true });
+// Generated and selected frames both get a unique immutable object. Publish
+// its URL only after the caller has rechecked the source in a transaction.
+async function uploadVideoPoster(bucket, output, destination) {
+    const downloadToken = (0, node_crypto_1.randomUUID)();
+    const [file] = await bucket.upload(output, {
+        destination,
+        preconditionOpts: { ifGenerationMatch: 0 },
+        metadata: {
+            contentType: 'image/jpeg',
+            cacheControl: 'private,max-age=31536000,immutable',
+            metadata: { firebaseStorageDownloadTokens: downloadToken },
+        },
+    });
+    const storageOrigin = process.env.FIREBASE_STORAGE_EMULATOR_HOST
+        ? 'http://' + process.env.FIREBASE_STORAGE_EMULATOR_HOST : 'https://firebasestorage.googleapis.com';
+    const download = new URL('/v0/b/' + bucket.name + '/o/' + encodeURIComponent(file.name), storageOrigin);
+    download.searchParams.set('alt', 'media');
+    download.searchParams.set('token', downloadToken);
+    return { file, thumbUrl: download.toString() };
+}
 class PosterError extends Error {
     constructor(status, message) {
         super(message);
@@ -154,22 +175,8 @@ exports.extractVideoFrameAtPosition = functions
         step = 'extract-frame';
         await extractFrame(input, output, timeInSeconds);
         const destination = `avatars/${avatarId}/videos/thumbs/${mediaId}_custom_${(0, node_crypto_1.randomUUID)()}.jpg`;
-        const downloadToken = (0, node_crypto_1.randomUUID)();
         step = 'upload-frame';
-        const [file] = await bucket.upload(output, {
-            destination,
-            metadata: {
-                contentType: 'image/jpeg',
-                cacheControl: 'private,max-age=31536000,immutable',
-                metadata: { firebaseStorageDownloadTokens: downloadToken },
-            },
-        });
-        const storageOrigin = process.env.FIREBASE_STORAGE_EMULATOR_HOST
-            ? 'http://' + process.env.FIREBASE_STORAGE_EMULATOR_HOST : 'https://firebasestorage.googleapis.com';
-        const download = new URL('/v0/b/' + bucket.name + '/o/' + encodeURIComponent(file.name), storageOrigin);
-        download.searchParams.set('alt', 'media');
-        download.searchParams.set('token', downloadToken);
-        const thumbUrl = download.toString();
+        const { file, thumbUrl } = await uploadVideoPoster(bucket, output, destination);
         step = 'publish-frame';
         await db.runTransaction(async (tx) => {
             const latest = await currentVideo(tx, avatarId, mediaId, user.uid, fromGallery);

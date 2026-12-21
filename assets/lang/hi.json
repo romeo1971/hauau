@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "वीडियो हटा दिया गया",
+  "avatars.details.videosDeleted": "वीडियो हटा दिए गए",
+  "avatars.details.imageDeleted": "तस्वीर हटा दी गई",
+  "avatars.details.imagesDeleted": "तस्वीरें हटा दी गईं",
+  "avatars.details.keepPhoto": "अवतार के लिए कम से कम एक प्रोफ़ाइल फ़ोटो ज़रूरी है।",
   "payment.cards": "सेव किए गए कार्ड",
   "payment.hint": "वैकल्पिक सुविधा से कार्ड दोबारा डाले बिना जल्दी भुगतान करें",
   "payment.add": "कार्ड जोड़ें",

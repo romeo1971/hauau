@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "ลบวิดีโอแล้ว",
+  "avatars.details.videosDeleted": "ลบวิดีโอที่เลือกแล้ว",
+  "avatars.details.imageDeleted": "ลบรูปภาพแล้ว",
+  "avatars.details.imagesDeleted": "ลบรูปภาพที่เลือกแล้ว",
+  "avatars.details.keepPhoto": "อวตารต้องมีรูปโปรไฟล์อย่างน้อยหนึ่งรูป",
   "payment.cards": "บัตรที่บันทึกไว้",
   "payment.hint": "เลือกบันทึกบัตรเพื่อชำระเงินได้เร็วขึ้นโดยไม่ต้องกรอกข้อมูลอีก",
   "payment.add": "เพิ่มบัตร",

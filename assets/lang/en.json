@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Video deleted successfully",
+  "avatars.details.videosDeleted": "Videos deleted successfully",
+  "avatars.details.imageDeleted": "Image deleted successfully",
+  "avatars.details.imagesDeleted": "Images deleted successfully",
+  "avatars.details.keepPhoto": "An avatar needs at least one profile photo.",
   "payment.cards": "Saved cards",
   "payment.hint": "Optional for faster checkout without entering your card again",
   "payment.add": "Add card",

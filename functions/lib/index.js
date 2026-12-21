@@ -71,6 +71,7 @@ const os = __importStar(require("os"));
 const crypto_1 = require("crypto");
 const path = __importStar(require("path"));
 const sharp_1 = __importDefault(require("sharp"));
+const videoPoster_1 = require("./videoPoster");
 const audioWaveform_1 = require("./audioWaveform");
 const mediaDeletion_1 = require("./mediaDeletion");
 const mediaMaintenance_1 = require("./mediaMaintenance");
@@ -649,7 +650,7 @@ async function createVideoThumbFromFirstFrame(snapshot) {
     const src = path.join(tmpDir, `${mediaId}_${random}${ext}`);
     const selectedFrame = path.join(tmpDir, `${mediaId}_${random}_thumb.jpg`);
     const dest = `avatars/${avatarId}/videos/thumbs/${mediaId}_${random}.jpg`;
-    let signed;
+    let thumbUrl;
     let aspectRatio;
     try {
         const res = await (0, node_fetch_1.default)(videoUrl);
@@ -658,13 +659,7 @@ async function createVideoThumbFromFirstFrame(snapshot) {
         await (0, promises_1.pipeline)(res.body, fs.createWriteStream(src));
         const frame = await decodePoster(src, selectedFrame);
         aspectRatio = frame.width / frame.height;
-        await bucket.upload(selectedFrame, {
-            destination: dest,
-            preconditionOpts: { ifGenerationMatch: 0 },
-            contentType: 'image/jpeg',
-            metadata: { cacheControl: 'public,max-age=31536000,immutable' },
-        });
-        [signed] = await bucket.file(dest).getSignedUrl({ action: 'read', expires: Date.now() + 365 * 24 * 3600 * 1000 });
+        ({ thumbUrl } = await (0, videoPoster_1.uploadVideoPoster)(bucket, selectedFrame, dest));
     }
     finally {
         try {
@@ -676,7 +671,7 @@ async function createVideoThumbFromFirstFrame(snapshot) {
         }
         catch (_c) { }
     }
-    const attached = await (0, mediaMaintenance_1.attachVideoPoster)(snapshot, signed, aspectRatio, bucket.name);
+    const attached = await (0, mediaMaintenance_1.attachVideoPoster)(snapshot, thumbUrl, aspectRatio, bucket.name);
     if (!attached)
         await bucket.file(dest).delete({ ignoreNotFound: true });
     return attached;
@@ -800,12 +795,13 @@ exports.onMediaCreateSetVideoThumb = functions
     .runWith({ timeoutSeconds: 180, memory: '1GB' })
     .firestore.document('avatars/{avatarId}/{collectionId}/{mediaId}')
     .onCreate(async (snap, ctx) => {
+    var _a;
     try {
         if (ctx.params.collectionId === 'videos')
             await createVideoThumbFromFirstFrame(snap);
     }
     catch (e) {
-        console.warn('onMediaCreateSetVideoThumb error');
+        console.warn('onMediaCreateSetVideoThumb error', { code: (_a = e === null || e === void 0 ? void 0 : e.code) !== null && _a !== void 0 ? _a : 'internal' });
     }
 });
 exports.onProfileVideoSourceChanged = functions.region('us-central1')
@@ -1412,8 +1408,8 @@ exports.backfillVideoDocuments = functions
         }
     });
 });
-var videoPoster_1 = require("./videoPoster");
-Object.defineProperty(exports, "extractVideoFrameAtPosition", { enumerable: true, get: function () { return videoPoster_1.extractVideoFrameAtPosition; } });
+var videoPoster_2 = require("./videoPoster");
+Object.defineProperty(exports, "extractVideoFrameAtPosition", { enumerable: true, get: function () { return videoPoster_2.extractVideoFrameAtPosition; } });
 var trimVideo_1 = require("./trimVideo");
 Object.defineProperty(exports, "trimVideo", { enumerable: true, get: function () { return trimVideo_1.trimVideo; } });
 var heroUpload_1 = require("./heroUpload");

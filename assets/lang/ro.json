@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Videoclip șters cu succes",
+  "avatars.details.videosDeleted": "Videoclipuri șterse cu succes",
+  "avatars.details.imageDeleted": "Imagine ștearsă cu succes",
+  "avatars.details.imagesDeleted": "Imagini șterse cu succes",
+  "avatars.details.keepPhoto": "Avatarul trebuie să aibă cel puțin o fotografie de profil.",
   "payment.cards": "Carduri salvate",
   "payment.hint": "Opțional pentru plăți rapide fără reintroducerea cardului",
   "payment.add": "Adaugă card",

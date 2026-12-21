@@ -654,11 +654,30 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
         }
         _layout?.disconnect();
         _layout = null;
-        _slotReady = true;
-        if (_owns) {
-          _sync();
+        void present() {
+          if (!mounted || _slot != slot) return;
+          _slotReady = true;
+          if (_owns) {
+            _sync();
+          } else {
+            _present();
+          }
+        }
+
+        // A Safari Home video handoff can resize the previous slot.
+        if (widget.homeWheel) {
+          web.window.requestAnimationFrame(
+            ((num _) {
+              if (!mounted || _slot != slot) return;
+              if (!slot.isConnected || slot.clientHeight == 0) {
+                _waitForLayout(slot);
+                return;
+              }
+              present();
+            }).toJS,
+          );
         } else {
-          _present();
+          present();
         }
       }).toJS,
     )..observe(slot);

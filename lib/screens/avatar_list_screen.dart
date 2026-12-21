@@ -95,7 +95,8 @@ class AvatarListScreen extends StatefulWidget {
     String id,
     model.AvatarData? row,
     bool Function() stillVisible,
-  ) showOnHome;
+  )
+  showOnHome;
 
   const AvatarListScreen({
     super.key,
@@ -312,12 +313,10 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                   hasNext: page.hasNext,
                 );
                 _rememberPosition();
-                preloadListPortraits(
-                  context,
-                  owner,
-                  [...page.rows, ?page.pending],
-                  ownerList: true,
-                );
+                preloadListPortraits(context, owner, [
+                  ...page.rows,
+                  ?page.pending,
+                ], ownerList: true);
               } else {
                 OwnerStartSession.forOwner(
                   owner.uid,
@@ -1302,7 +1301,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
               children: [
                 Row(
                   children: [
-                      // Open the same Home card as Favorites.
+                    // Open the same Home card as Favorites.
                     Builder(
                       builder: (context) {
                         const double h = 150; // ~2.5 * 60
@@ -1311,7 +1310,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           message:
                               '${loc.t('access.openAvatar')} · ${avatar.displayName}',
                           child: InkWell(
-                              onTap: () => _openCardPage('chat', avatar.id, source),
+                            onTap: () =>
+                                _openCardPage('chat', avatar.id, source),
                             borderRadius: BorderRadius.circular(12),
                             child: Container(
                               width: w,
@@ -1690,6 +1690,16 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     if (!_ownsScreen(owner) || avatar.userId != owner?.uid) return;
     final selected = _avatars.where((item) => item.id == avatar.id).firstOrNull;
     if (selected == null || (selected.isPublic == true) == visible) return;
+    if (visible && selected.needsMediaSetup) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            context.read<LocalizationService>().t('avatars.details.keepPhoto'),
+          ),
+        ),
+      );
+      return;
+    }
     if (_visibilityPending.containsKey(avatar.id)) return;
     setState(
       () => _visibilityPending[avatar.id] = (

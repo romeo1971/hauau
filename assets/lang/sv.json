@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "Videon har tagits bort",
+  "avatars.details.videosDeleted": "Videorna har tagits bort",
+  "avatars.details.imageDeleted": "Bilden har tagits bort",
+  "avatars.details.imagesDeleted": "Bilderna har tagits bort",
+  "avatars.details.keepPhoto": "En avatar måste ha minst en profilbild.",
   "payment.cards": "Sparade kort",
   "payment.hint": "Valfritt för snabbare betalning utan att ange kortet igen",
   "payment.add": "Lägg till kort",

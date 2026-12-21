@@ -11,6 +11,28 @@ import 'package:sunriza26/widgets/guest_avatar_discovery.dart';
 
 void main() {
   test(
+    'Safari keeps the visible neighbor playing throughout a return glide',
+    () {
+      for (final sign in [-1, 1]) {
+        var last = 2.0;
+        for (final part in [.1, .49, .51, .49, .2, .01, 0.0]) {
+          final page = 2.0 + sign * part;
+          expect(homeSwipePreviewPage(page, last, 2), part == 0 ? 2 : 2 + sign);
+          last = page;
+        }
+      }
+      // A follow-up gesture can already be leaving a second card.
+      expect(homeSwipePreviewPage(3.2, 3.3, 2), 3);
+      expect(homeSwipePreviewPage(3.2, 3.1, 2), 4);
+      expect(homeSwipePreviewPage(.8, .7, 2), 1);
+      expect(homeSwipePreviewPage(.8, .9, 2), 0);
+      // Other pagers continue following the latest direction.
+      expect(homeSwipePreviewPage(2.4, 2.5, null), 2);
+      expect(homeSwipePreviewPage(1.6, 1.5, null), 2);
+    },
+  );
+
+  test(
     'Safari Home waits for its neighbour without opening a network player',
     () {
       final opened = <String>[], released = <String>[];
@@ -134,7 +156,10 @@ void main() {
         provider,
         () => OneFrameImageStreamCompleter(Future.value(frame)),
       );
+      expect(visit.hasDecodedPhoto('selected'), isFalse);
       await tester.pump();
+      expect(visit.hasDecodedPhoto('selected'), isTrue);
+      expect(visit.hasDecodedPhoto('changed'), isFalse);
       bool? firstFrame;
       await tester.pumpWidget(
         Directionality(
@@ -152,15 +177,54 @@ void main() {
     },
   );
 
+  test('Home prepares the same positions for public and private cards', () {
+    final deck = List.generate(8, (i) => i);
+    Iterable<int> neighbors(int selected) {
+      final starts = <int>[];
+      final window = FeedHeroWindow<int>();
+      window.update(homeFeedNeighbors(deck, selected, preferPrevious: true), (
+        row,
+        lease,
+      ) async {
+        starts.add(row);
+      });
+      window.clear();
+      return starts;
+    }
+
+    expect(neighbors(0), [1, 2]);
+    expect(neighbors(3), [4, 2, 5]);
+    expect(neighbors(4), [5, 3, 6]);
+    expect(neighbors(7), [6]);
+    expect(neighbors(6), [7, 5]);
+  });
+
+  test('Safari Home keeps the private return within a short feed warm', () {
+    final window = FeedHeroWindow<String>();
+    final starts = <String>[];
+    const deck = ['private', 'public-a', 'public-b'];
+    for (final selected in [1, 2, 1]) {
+      window.update(
+        homeFeedNeighbors(deck, selected, preferPrevious: true),
+        (row, lease) async {
+          starts.add(row);
+        },
+        retain: homeRetained(deck, selected),
+      );
+    }
+    expect(starts.where((row) => row == 'private'), hasLength(1));
+    window.clear();
+  });
+
   test('Home can reserve both swipe directions within the HTML window', () {
     final deck = List.generate(8, (i) => i);
     Iterable<int> neighbors(int selected) =>
         homeFeedNeighbors(deck, selected, preferPrevious: true);
-    expect(neighbors(0), [1, 2, 3, 4]);
-    expect(neighbors(3), [4, 2, 5, 6]);
-    expect(neighbors(2), [3, 1, 4, 5]);
-    expect(neighbors(6), [7, 5, 4, 3]);
-    expect(neighbors(7), [6, 5, 4, 3]);
+    expect(neighbors(0), [1, 2]);
+    expect(neighbors(3), [4, 2, 5]);
+    expect(neighbors(2), [3, 1, 4]);
+    expect(neighbors(6), [7, 5]);
+    expect(neighbors(7), [6]);
     expect(neighbors(8), isEmpty);
   });
 

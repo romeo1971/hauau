@@ -7,6 +7,19 @@ import '../models/profile_media.dart';
 class ProfileVideoExport {
   static const maxDuration = Duration(seconds: 10);
 
+  static bool acceptsDuration(Object? ms) =>
+      ms is int && ms > 0 && ms <= maxDuration.inMilliseconds;
+
+  // The player can round a fractional millisecond down at the 10s boundary.
+  // Other video containers need the player's duration instead.
+  static int? sourceDurationMs(Uint8List bytes) {
+    try {
+      return _movieDurationMs(bytes);
+    } on FormatException {
+      return null;
+    }
+  }
+
   // MOV and MP4 can contain identical H.264 packets. Check the container,
   // not the file picker extension or the codec.
   static bool isMp4(Uint8List bytes) {
@@ -56,7 +69,7 @@ class ProfileVideoExport {
     required Future<Uint8List> Function(int endMs) encode,
   }) async {
     final targetMs = endMs - startMs;
-    if (startMs < 0 || targetMs <= 0 || targetMs > maxDuration.inMilliseconds) {
+    if (startMs < 0 || !acceptsDuration(targetMs)) {
       throw const FormatException('Video');
     }
     var cutoff = endMs;

@@ -115,6 +115,7 @@ class MediaRights {
     required bool paid,
     String? confirmedSellerUid,
     bool forUpload = false,
+    AnimationStyle? animationStyle,
   }) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null) return null;
@@ -130,6 +131,7 @@ class MediaRights {
     bool checked = false, explicitContent = false;
     final accepted = await showDialog<bool>(
       context: context,
+      animationStyle: animationStyle,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, refresh) => AlertDialog(
           title: Text(filename),

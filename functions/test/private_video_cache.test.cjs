@@ -8,6 +8,96 @@ const app=admin.initializeApp({projectId,storageBucket:projectId+'.appspot.com'}
 const db=app.firestore();
 after(()=>app.delete());
 
+test('only the current hero gets its upload poster, within the existing publication or gallery grant', async()=>{
+  assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST || '',/^127\.0\.0\.1:\d+$/);
+  const {avatarAccess}=require('../lib/avatarAccess');
+  const {getPublicAvatars}=require('../lib/publicAvatarDirectory');
+  const avatar=db.collection('avatars').doc();
+  const media=avatar.collection('videos').doc('123-test');
+  const prefix=avatar.path+'/videos/';
+  const bucket=app.storage().bucket();
+  const url=path=>'https://firebasestorage.googleapis.com/v0/b/'+bucket.name+'/o/'+encodeURIComponent(path)+'?alt=media';
+  const source=url(prefix+media.id+'_clip.mp4');
+  const still=bucket.file(prefix+'thumbs/'+media.id+'_custom_abc.jpg');
+  const automatic=prefix+'thumbs/'+media.id+'_generated.jpg';
+  const jpeg=Buffer.from([255,216,255,217]);
+  const thumbUrl=url(still.name);
+  const open=(uid,extra={})=>avatarAccess.run({auth:uid?{uid,token:{}}:undefined,
+    data:{avatarId:avatar.id,action:'open',...extra}});
+  const page=async data=>(await getPublicAvatars.run({data})).items.find(row=>row.id===avatar.id);
+  try {
+    await avatar.set({userId:'owner',isPublic:true,training:{heroVideoUrl:source}});
+    await media.set({url:source});
+    const {uploadVideoPoster}=require('../lib/videoPoster');
+    const {attachVideoPoster}=require('../lib/mediaMaintenance');
+    const fs=require('node:fs/promises');
+    const output=__dirname+'/'+avatar.id+'.jpg';
+    await fs.writeFile(output,jpeg,{flag:'wx'});
+    try {
+      const {thumbUrl:generated}=await uploadVideoPoster(bucket,output,automatic);
+      assert.ok(new URL(generated).searchParams.get('token'));
+      assert.deepEqual(Buffer.from(await (await fetch(generated)).arrayBuffer()),jpeg);
+      assert.equal(await attachVideoPoster(await media.get(),generated,9/16,bucket.name),true);
+      assert.deepEqual((await page({memberHome:true})).feedVideoPoster,{source,url:generated});
+    } finally {
+      await fs.unlink(output);
+    }
+    await still.save(jpeg,{metadata:{contentType:'image/jpeg'}});
+    const signed = 'https://storage.googleapis.com/'+bucket.name+'/'+prefix+'thumbs/'+media.id+'_generated.jpg?Signature=example';
+    await media.update({thumbUrl:signed});
+    assert.deepEqual((await page({memberHome:true})).feedVideoPoster,{source,url:signed});
+    await media.update({thumbUrl});
+    for (const data of [{memberHome:true},{id:avatar.id,checkpointVersion:1},
+      {checkpointIds:[avatar.id]},{id:avatar.id,feedVideo:true},{discoverFrom:'z'}]) {
+      assert.deepEqual((await page(data)).feedVideoPoster,{source,url:thumbUrl});
+    }
+    await media.update({url:source+'&token=rotated'});
+    assert.equal((await page({memberHome:true})).feedVideoPoster.url,thumbUrl);
+    await media.update({thumbUrl:url('avatars/another/videos/thumbs/123-test_abc.jpg')});
+    assert.equal((await page({memberHome:true})).feedVideoPoster,undefined);
+    await media.update({thumbUrl:url(prefix+'thumbs/other_abc.jpg')});
+    assert.equal((await page({memberHome:true})).feedVideoPoster,undefined);
+    await media.update({thumbUrl,url:source});
+    const cut=url(prefix+'revisions/new/trimmed.mp4');
+    await avatar.update({'training.heroVideoUrl':cut});
+    assert.equal((await page({memberHome:true})).feedVideoPoster,undefined);
+    await media.update({url:cut,thumbUrl:cut});
+    assert.equal((await page({memberHome:true})).feedVideoPoster,undefined);
+    await media.update({thumbUrl});
+    assert.deepEqual((await page({memberHome:true})).feedVideoPoster,{source:cut,url:thumbUrl});
+    await avatar.update({isPublic:false});
+    assert.equal((await page({memberHome:true})).feedVideoPoster,undefined);
+    const expected='data:image/jpeg;base64,'+jpeg.toString('base64');
+    const trimmed = bucket.file(prefix+'revisions/new/trimmed.mp4');
+    await trimmed.save(Buffer.from('clip'));
+    const [file] = await trimmed.getMetadata();
+    const grant = await open('owner');
+    const checked = await open('owner',{key:grant.media[0].key,version:grant.version,knownGeneration:String(file.generation)});
+    assert.equal(checked.confirmedKey,grant.media[0].key);
+    assert.equal(checked.media[0].poster,expected);
+    for(const uid of [undefined,'viewer','owner']){
+      const grant=await open(uid);
+      assert.equal(grant.media[0].poster,expected);
+      assert.ok(!JSON.stringify(grant).includes(still.name));
+    }
+    assert.equal((await open('viewer',{statusOnly:true})).media,undefined);
+    await avatar.collection('privateAccess').doc('password').set({hash:'protected',version:'changed'});
+    assert.equal((await open()).media,undefined);
+    assert.deepEqual(await open('viewer'),{state:'password'});
+    await avatar.collection('avatarMembers').doc('viewer').set({joined:true,version:'changed'});
+    assert.equal((await open('viewer')).media[0].poster,expected);
+    await avatar.collection('avatarMembers').doc('viewer').update({blocked:true});
+    assert.deepEqual(await open('viewer'),{state:'blocked'});
+    await still.delete();
+    assert.equal((await open('owner')).media[0].poster,undefined);
+  } finally {
+    await bucket.file(automatic).delete({ignoreNotFound:true});
+    await bucket.file(prefix+'revisions/new/trimmed.mp4').delete({ignoreNotFound:true});
+    await still.delete({ignoreNotFound:true});
+    await db.recursiveDelete(avatar);
+  }
+});
+
 test('private video cache keys require current access, viewer and file generation',async()=>{
   assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST || '',/^127\.0\.0\.1:\d+$/);
   let {avatarAccess}=require('../lib/avatarAccess');

@@ -104,6 +104,24 @@ async function verify() {
   check(await hauauVideoGeneration(scope,key) === '','signed out');
   await hauauVideoWrite(JSON.stringify(['demo',null,null,'avatar']),key,'124',mime,secret,new Uint8Array([6]));
   check((await all('videos')).length === 2,'no guest writes');
+  window.hauauAvatarViewer = () => JSON.stringify({project:'demo',uid:'owner',login:7});
+  const picture = new Blob(['jpeg fixture'],{type:'image/jpeg'});
+  const preview = [scope,key,'124',mime];
+  await hauauVideoWritePoster(...preview,secret,picture);
+  const poster = await hauauVideoReadPoster(...preview,secret);
+  check(poster?.type==='image/jpeg' && await poster.text()==='jpeg fixture','authorized poster');
+  const stored = (await all('versions')).find(v=>v.generation==='124');
+  check(Object.keys(stored.poster).sort().join()==='cipher,iv' &&
+    stored.poster.cipher.byteLength===picture.size+16,'encrypted poster only');
+  check(!await hauauVideoReadPoster(...preview,btoa('c'.repeat(32))),'different server key');
+  check(!await hauauVideoReadPoster(scope,key,'125',mime,secret),'different generation');
+  window.hauauAvatarViewer = () => JSON.stringify({project:'demo',uid:'other',login:7});
+  check(!await hauauVideoReadPoster(...preview,secret),'different user');
+  window.hauauAvatarViewer = () => JSON.stringify({project:'demo',uid:'owner',login:7});
+  await write(scope,key,'125',mime,secret,new Uint8Array([7]));
+  await hauauVideoWritePoster(...preview,secret,picture);
+  check(!await hauauVideoReadPoster(...preview,secret),'stale write after replacement');
+  check(!await hauauVideoReadPoster(scope,key,'125',mime,secret),'no old poster for replacement');
   return 'ok';
 }
 

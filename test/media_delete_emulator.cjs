@@ -157,6 +157,113 @@ test('real Storage emulator deletes the original, its stored thumbnail and leave
   assert.deepEqual(await Promise.all([original,thumb,neighbour].map(async name => (await bucket.file(name).exists())[0])), [false,false,true]);
 });
 
+test('delete video two with its generated and chosen posters, preserve the starred video and shared frames', async () => {
+  const bucket = getStorage(app).bucket('demo-hauau-media-delete.appspot.com');
+  const avatar = db.collection('avatars').doc('profile-two');
+  const videos = avatar.collection('videos'), selected = videos.doc('second');
+  const folder = avatar.path + '/videos/', thumbs = folder + 'thumbs/';
+  const url = name => 'gs://' + bucket.name + '/' + name;
+  const first = folder + 'first.mp4', second = folder + 'second.mp4';
+  const poster = thumbs + 'second_custom_abc12345-1111-2222-3333-0123456789ab.jpg';
+  const generated = thumbs + 'second_abc12345-1111-2222-3333-0123456789ab.jpg';
+  const shared = thumbs + 'second_123.jpg', neighbour = thumbs + 'second_more_123.jpg';
+  const names = [first, second, poster, generated, shared, neighbour];
+  await Promise.all(names.map(name => bucket.file(name).save('frame')));
+  await avatar.set({userId:'owner', videoUrls:[url(first), url(second)], training:{heroVideoUrl:url(first)}});
+  await videos.doc('first').set({url:url(first), thumbUrl:url(shared)});
+  await selected.set({url:url(second), storagePath:second, thumbUrl:url(poster)});
+  const removed = await selected.get();
+  await db.runTransaction(async tx => {
+    tx.update(avatar, {videoUrls:[url(first)]});
+    tx.delete(selected);
+  });
+  const cutoff = Date.now()+10;
+  await cleanupDeletedMedia(removed, bucket, cutoff);
+  await cleanupDeletedMedia(removed, bucket, cutoff);
+  assert.deepEqual(await Promise.all(names.map(async n => (await bucket.file(n).exists())[0])),
+    [true, false, false, false, true, true]);
+  assert.equal((await avatar.get()).get('training.heroVideoUrl'), url(first));
+  assert.deepEqual((await avatar.get()).get('videoUrls'), [url(first)]);
+});
+
+test('release only proven older video versions, protecting purchases, unrelated sources and live references', async () => {
+  const avatar = db.collection('avatars').doc('profile-retired');
+  const uid = 'previous-clips-owner', videos = avatar.collection('videos');
+  const target = videos.doc('1234567890123-12345678901234567890');
+  const folder = avatar.path + '/videos/', original = folder + target.id + '_second.mp4';
+  const revision = i => folder + 'revisions/' + String(i).padStart(20, 'a') + '/123_trimmed.mp4';
+  const paths = [original, ...[1,2,3,4,5,6].map(revision)];
+  const bucket = bucketWith(paths);
+  await avatar.set({userId:uid});
+  await target.set({url:gs(original)});
+  const receipts = db.collection('users').doc(uid).collection('mediaDeclarations');
+  for (const [i, source] of paths.entries()) {
+    const receipt = i ? String(i).padStart(20, 'a') : target.id;
+    await receipts.doc(receipt).set({target:target.path, accepted:true, source, rightsUid:uid, rightsReceipt:receipt,
+      ...(i ? {url:gs(source)} : {checksum:'expected'})});
+    const meta = bucket.files.get(source);
+    meta.metadata = i ? {mediaRevision:i===5?'wrong':receipt} : {mediaId:target.id, type:'video', ownerUid:uid};
+    meta.md5Hash = 'expected';
+  }
+  await videos.doc('other').set({trimSourceUrl:gs(paths[2]),url:gs(folder+'live.mp4')});
+  await db.collection('mediaLibraryDeliveries').doc('paid-version').set({path:paths[3]});
+  await db.collection('users').doc('buyer').collection('purchased_media').doc('paid-version')
+    .set({avatarId:avatar.id, mediaUrl:gs(paths[4])});
+  await target.update({url:gs(paths[6]),storagePath:paths[6],trimOriginalUrl:gs(original),trimSourceUrl:gs(paths[5]),
+    rightsUid:uid,rightsReceipt:'6'.padStart(20, 'a')});
+  const removed = await target.get();
+  await target.delete();
+  await cleanupDeletedMedia(removed, bucket, Date.now()+10);
+  assert.deepEqual(paths.map(n => bucket.files.has(n)), [false,false,true,true,true,true,false]);
+  assert.equal((await receipts.doc(target.id).get()).exists,true);
+});
+
+test('conflicting document or revision markers protect the current video and unrelated poster', async () => {
+  const avatar = db.collection('avatars').doc('video-marker-conflict');
+  const target = avatar.collection('videos').doc('selected');
+  const path = avatar.path + '/videos/revisions/0123456789abcdefghij/123_trimmed.mp4';
+  const poster = avatar.path + '/videos/thumbs/selected_123.jpg';
+  const bucket = bucketWith([path,poster]);
+  bucket.files.get(path).metadata = {mediaRevision:'other'};
+  bucket.files.get(poster).metadata = {mediaDocumentId:'another-video'};
+  await target.set({url:gs(path), thumbUrl:gs(poster)});
+  const removed = await target.get();
+  await target.delete();
+  await cleanupDeletedMedia(removed, bucket, Date.now()+10);
+  assert.deepEqual([...bucket.files.keys()], [path,poster]);
+});
+
+test('a retry restores a retired source after loss of its ownership proof', async () => {
+  const avatar = db.collection('avatars').doc('retired-proof-retry');
+  const uid = 'proof-owner', target = avatar.collection('videos').doc('second');
+  const initial = avatar.path + '/videos/second_clip.mp4';
+  const path = avatar.path + '/videos/revisions/0123456789abcdefghij/123_trimmed.mp4';
+  const bucket = bucketWith([initial]);
+  Object.assign(bucket.files.get(initial), {md5Hash:'verified',metadata:{mediaId:target.id,ownerUid:uid,type:'video'}});
+  await avatar.set({userId:uid});
+  const proof = db.collection('users').doc(uid).collection('mediaDeclarations').doc(target.id);
+  await proof.set({target:target.path, accepted:true, source:initial, rightsUid:uid, rightsReceipt:target.id, checksum:'verified'});
+  await target.set({url:gs(path), trimOriginalUrl:gs(initial), rightsUid:uid});
+  const removed = await target.get();
+  await target.delete();
+  const cutoff = Date.now()+10, open = bucket.file.bind(bucket);
+  bucket.file = (name, options) => {
+    const file = open(name, options);
+    if (name === initial && options?.generation) {
+      const remove = file.delete;
+      file.delete = async () => {await remove(); throw Error('lost acknowledgement');};
+    }
+    return file;
+  };
+  await assert.rejects(cleanupDeletedMedia(removed,bucket,cutoff), /lost acknowledgement/);
+  assert.equal(bucket.files.has(initial),false);
+  await proof.delete();
+  await db.collection('mediaLibraryDeliveries').doc('retired-source').set({path:initial});
+  for (const data of bucket.files.values()) data.timeCreated='2001-01-01T00:00:00Z';
+  await cleanupDeletedMedia(removed,bucket,cutoff);
+  assert.deepEqual([...bucket.files.keys()],[initial]);
+});
+
 test('deleting a trimmed video removes only its last referenced revision and preserves the source bytes', async () => {
   const bucket = getStorage(app).bucket('demo-hauau-media-delete.appspot.com');
   const avatar = db.collection('avatars').doc('trim-lifecycle');

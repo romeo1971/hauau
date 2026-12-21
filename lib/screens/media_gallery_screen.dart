@@ -200,6 +200,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   bool _audioBusy = false; // Busy-Guard für Audio-Operationen
   final _pendingPrices = <(String, AvatarMediaType, String)>{};
   final _pendingTrims = <(String, AvatarMediaType, String)>{};
+  final _trimOperations =
+      <(String, AvatarMediaType, String), VideoTrimPreparation>{};
   final _audioPriceDrafts = <(String, Object), MediaPriceDraft>{};
   final _priceRevision = ValueNotifier<int>(0);
 
@@ -766,6 +768,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         videoUrl: media.url,
         avatarId: media.avatarId,
         beforeTrim: () async => _currentLoad(generation),
+        onStarted: (operation) {
+          if (!_currentLoad(generation)) {
+            operation.cancel();
+            return;
+          }
+          setState(() => _trimOperations[media.identity] = operation);
+        },
         documentId: media.documentId,
         persistResult: (replacement, durationMs, revision) async {
           if (!_currentLoad(generation)) throw StateError('Gallery changed');
@@ -797,12 +806,16 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       );
     } finally {
       _pendingTrims.remove(media.identity);
+      _trimOperations.remove(media.identity);
       if (mounted) setState(() {});
     }
   }
 
   @override
   void dispose() {
+    for (final operation in _trimOperations.values) {
+      operation.cancel();
+    }
     _authSubscription?.cancel();
     _gallerySettingsChanges?.cancel();
     _visitClosed?.cancel();
@@ -3322,7 +3335,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             if (!reserved) {
               sourceChecksum ??= base64Encode(
                 (bytes != null
-                        ? md5.convert(bytes)
+                        ? await GalleryMediaUpload.checksum(bytes)
                         : await md5.bind(source.openRead()).first)
                     .bytes,
               );
@@ -3543,6 +3556,34 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       child: _buildStaticPreview(it, cardBuilder: card),
     );
   }
+
+  Widget _trimStatus(
+    VideoTrimPreparation operation,
+  ) => ValueListenableBuilder<int?>(
+    valueListenable: operation.progress,
+    builder: (context, percent, _) => Stack(
+      alignment: Alignment.center,
+      children: [
+        SizedBox.square(
+          dimension: 32,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            value: percent == null || percent == 0 || percent == 100
+                ? null
+                : percent / 100,
+          ),
+        ),
+        if (percent != 100)
+          IconButton(
+            constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+            tooltip: context.read<LocalizationService>().t('buttons.cancel'),
+            padding: EdgeInsets.zero,
+            icon: const Icon(Icons.close, size: 20),
+            onPressed: operation.cancel,
+          ),
+      ],
+    ),
+  );
 
   Widget _buildMediaCardContent(
     AvatarMedia it,
@@ -3767,7 +3808,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         borderRadius: BorderRadius.circular(8),
                         border: Border.all(color: const Color(0x66FFFFFF)),
                       ),
-                      child: ProfileMedia.isTrimmedVideo(it.url)
+                      child: _trimOperations.containsKey(it.identity)
+                          ? _trimStatus(_trimOperations[it.identity]!)
+                          : _pendingTrims.contains(it.identity)
+                          ? const SizedBox.square(
+                              dimension: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : ProfileMedia.isTrimmedVideo(it.url)
                           ? ShaderMask(
                               shaderCallback: (bounds) => const LinearGradient(
                                 colors: [

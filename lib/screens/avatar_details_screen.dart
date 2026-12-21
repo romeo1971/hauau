@@ -1,7 +1,8 @@
 import '../services/owner_storage.dart';
 import '../services/owner_start_session.dart';
 import 'avatar_media_setup_screen.dart';
-import 'media_gallery_screen.dart' show showVideoThumbnailSelector;
+import 'media_gallery_screen.dart'
+    show showVideoThumbnailSelector, buildSuccessSnackBar, buildErrorSnackBar;
 import '../widgets/media/profile_video_clip_dialog.dart';
 import '../services/media_revision.dart';
 import '../services/media_rights.dart';
@@ -19,7 +20,6 @@ import 'package:flutter/foundation.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:crop_your_image/crop_your_image.dart' as cyi;
 import 'package:file_picker/file_picker.dart';
@@ -150,6 +150,68 @@ class _NamedItem {
   const _NamedItem({required this.name, required this.widget});
 }
 
+typedef _VideoSave = ({
+  String name,
+  ValueNotifier<int?> progress,
+  Future<Uint8List?>? frame,
+  VoidCallback? cancel,
+});
+
+// Only this owner's editor sees the local file. Never put its path in
+// AvatarData, a Firestore change, or the visitor's media list.
+class _ProfileVideoUpload {
+  _ProfileVideoUpload(this.avatarId, this.owner, this.name);
+  final String avatarId, name;
+  final OwnerLogin owner;
+  final progress = ValueNotifier<int?>(0);
+  final published = Completer<AvatarMedia?>();
+  final preview = web.ProfileClipPreview();
+  String? publishingUrl;
+  Directory? _temp;
+  late final Future<String> source;
+  Uint8List? frame;
+  bool editing = false;
+  bool _preparing = false;
+  bool _closed = false;
+
+  Future<String> _path(Uint8List? bytes, File? file, String mime) async {
+    if (kIsWeb) return preview.remember(name, bytes!, mime);
+    if (file != null) return file.path;
+    final dir = _temp = await Directory.systemTemp.createTemp('profile-clip-');
+    final clip = await File(p.join(dir.path, 'clip.mp4')).writeAsBytes(bytes!);
+    return clip.path;
+  }
+
+  Future<void> prepare(Uint8List? bytes, File? file, String mime) async {
+    _preparing = true;
+    try {
+      final path = await (source = _path(bytes, file, mime));
+      frame = kIsWeb
+          ? await web.readVideoPoster(path)
+          : await vt.VideoThumbnail.thumbnailData(video: path, maxWidth: 360);
+    } catch (_) {
+      // Poster extraction is optional. The source remains editable.
+    } finally {
+      _preparing = false;
+      if (_closed) _release();
+    }
+  }
+
+  void _release() {
+    preview.dispose();
+    final dir = _temp;
+    _temp = null;
+    if (dir != null) unawaited(dir.delete(recursive: true));
+  }
+
+  void close() {
+    if (_closed || editing) return;
+    _closed = true;
+    progress.dispose();
+    if (!_preparing) _release();
+  }
+}
+
 class AvatarDetailsScreen extends StatefulWidget {
   const AvatarDetailsScreen({
     super.key,
@@ -200,7 +262,50 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   String? _slugCache;
   final List<String> _imageUrls = [];
   final List<String> _videoUrls = [];
-  final _guideClipPreview = web.ProfileClipPreview();
+  // Keep the active clip and the most recently edited alternative in this
+  // owner's screen. A different file, owner or avatar releases its blob.
+  final _clipPreviews = <String, web.ProfileClipPreview>{};
+  final _profileDurations = <String, int>{};
+  final _videoSaves = <String, _VideoSave>{};
+  final _videoScroll = ScrollController();
+  final _uploads = <String, _ProfileVideoUpload>{};
+  final _uploadedTileKeys = <String, String>{};
+  final _localFrames = <String, Uint8List>{};
+  Future<void> _uploadTail = Future.value();
+  int _nextUpload = 0;
+  Object? _lastProfileAction;
+  final _pendingVideoPosters = <String, Uint8List?>{};
+
+  web.ProfileClipPreview _clipPreview(String url) {
+    final hit = _clipPreviews[url];
+    if (hit != null) return hit;
+    if (_clipPreviews.length >= 2) {
+      final evict = _clipPreviews.keys.firstWhere(
+        (key) => key != _getHeroVideoUrl(),
+      );
+      _clipPreviews.remove(evict)?.dispose();
+    }
+    return _clipPreviews[url] = web.ProfileClipPreview();
+  }
+
+  void _retainClips([List<String> urls = const []]) {
+    _selectedRemoteVideos.retainAll(urls);
+    _thumbControllers.removeWhere((url, controller) {
+      if (urls.contains(url)) return false;
+      controller.then((ready) => ready?.dispose());
+      return true;
+    });
+    _clipPreviews.removeWhere((url, preview) {
+      if (urls.contains(url)) return false;
+      preview.dispose();
+      return true;
+    });
+    _pendingVideoPosters.removeWhere((url, _) => !urls.contains(url));
+    _localFrames.removeWhere((url, _) => !urls.contains(url));
+    _uploadedTileKeys.removeWhere((url, _) => !urls.contains(url));
+    _profileDurations.removeWhere((url, _) => !urls.contains(url));
+  }
+
   // Web-Only: URLs von frisch getrimmten Videos, für die die „Fertig stellen“-Kachel angezeigt wird
   final Set<String> _recentlyTrimmedVideoUrls = {};
   final List<String> _textFileUrls = [];
@@ -263,7 +368,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       return;
     }
     final operation = Object();
-    setState(() => _foregroundProfileAction = operation);
+    setState(() => _lastProfileAction = _foregroundProfileAction = operation);
     try {
       await action();
     } catch (error) {
@@ -282,9 +387,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
   }
 
-  Future<void> _writeProfileMedia({
+  Future<ProfileMediaUpdate> _writeProfileMedia({
     required String avatarId,
     required bool video,
+    OwnerLogin? deletionOwner,
     required void Function(ProfileMedia) change,
     void Function(Transaction, Map<String, Map<String, dynamic>>)?
     writeDocuments,
@@ -298,6 +404,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     final result = await db.runTransaction((tx) async {
       final data = (await tx.get(ref)).data();
       if (data == null) throw StateError('Avatar');
+      if (deletionOwner != null &&
+          (currentOwnerLogin() != deletionOwner ||
+              data['userId'] != deletionOwner.uid ||
+              data['deleting'] == true)) {
+        throw StateError('Profile changed');
+      }
       final sources = <String, Map<String, dynamic>>{};
       for (final source in originals) {
         final latest = (await tx.get(source.reference)).data();
@@ -322,17 +434,49 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       writeDocuments?.call(tx, sources);
       return update;
     });
-    _applyProfileMediaUpdate(avatarId, result);
+    // A deletion can finish on a different visit to the same avatar.
+    if (deletionOwner == null) _applyProfileMediaUpdate(avatarId, result);
+    return result;
   }
+
+  int? _lastVideoWrite;
+  int? _lastImageWrite;
 
   void _applyProfileMediaUpdate(String avatarId, ProfileMediaUpdate update) {
     if (!mounted ||
         _avatarData?.id != avatarId ||
-        _avatarData?.userId != FirebaseAuth.instance.currentUser?.uid)
+        _avatarData?.userId != FirebaseAuth.instance.currentUser?.uid) {
       return;
+    }
     final media = update.media;
     final video = media.video;
-    final training = update.training;
+    if (update.fields['updatedAt'] is int) {
+      // Local transactions can complete in a different order than they commit.
+      final stamp = update.fields['updatedAt'] as int;
+      final previous = video ? _lastVideoWrite : _lastImageWrite;
+      if (previous != null && stamp < previous) {
+        // Even a superseded response may have released the pending indicator.
+        setState(() {});
+        return;
+      }
+      if (video) {
+        _lastVideoWrite = stamp;
+      } else {
+        _lastImageWrite = stamp;
+      }
+    }
+    if (!_guided) _deletions.record(update);
+    final training = Map<String, dynamic>.of(_avatarData!.training ?? {});
+    for (final field in update.fields.keys.where(
+      (key) => key.startsWith('training.'),
+    )) {
+      final key = field.substring('training.'.length);
+      if (update.training.containsKey(key)) {
+        training[key] = update.training[key];
+      } else {
+        training.remove(key);
+      }
+    }
     final resetDynamics = update.resetDynamics;
     final previousHero = _getHeroVideoUrl();
     setState(() {
@@ -353,6 +497,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         _imageUrls
           ..clear()
           ..addAll(media.urls);
+        _selectedRemoteImages.retainAll(_imageUrls);
         _profileImageUrl = media.hero;
         _isImageLoopMode = media.timeline['loopMode'] as bool? ?? true;
         _isTimelineEnabled = media.timeline['enabled'] as bool? ?? true;
@@ -378,7 +523,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         updatedAt: DateTime.now(),
       );
     });
-    if (video) _guideClipPreview.retainOnly(media.hero);
+    if (video) _retainClips(media.urls);
     if (!_guided && video && previousHero != media.hero) {
       unawaited(_initInlineFromHero());
       unawaited(_checkHeroVideoDuration());
@@ -527,7 +672,44 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   final Set<String> _selectedLocalImages = {};
   final Set<String> _selectedRemoteVideos = {};
   final Set<String> _selectedLocalVideos = {};
-  bool _isDeleteMode = false;
+  bool get _isDeleteMode =>
+      _selectedRemoteImages.isNotEmpty || _selectedLocalImages.isNotEmpty;
+  ProfileMediaDeletions _deletions = ProfileMediaDeletions();
+  StreamSubscription<ProfileMediaUpdate?>? _deletionChanges;
+
+  List<String> get _visibleImages =>
+      _deletions.visible(_imageUrls, video: false);
+  List<String> get _visibleVideos =>
+      _deletions.visible(_videoUrls, video: true);
+  String? _visibleHeroVideo() {
+    final url = _getHeroVideoUrl();
+    return url != null && _deletions.pending(url, video: true)
+        ? _visibleVideos.firstOrNull
+        : url;
+  }
+
+  void _watchDeletions(AvatarData data) {
+    final login = currentOwnerLogin();
+    final session = AvatarSectionSession.forCurrentOwner(data.id);
+    _deletionChanges?.cancel();
+    _deletions = session?.profileDeletions ?? ProfileMediaDeletions();
+    _deletionChanges = _deletions.changes.listen((update) {
+      if (!mounted ||
+          _avatarData?.id != data.id ||
+          currentOwnerLogin() != login) {
+        return;
+      }
+      if (update != null) {
+        _applyProfileMediaUpdate(data.id, update);
+      } else {
+        setState(() {});
+      }
+      if (_inlineHero != null && _inlineHero != _visibleHeroVideo()) {
+        unawaited(_initInlineFromHero());
+      }
+    });
+  }
+
   bool _isDirty = false;
   String? _greetingBaseline;
   int _greetingRecordingRevision = 0;
@@ -770,9 +952,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // Berechne Start-Zeit für ein Image (basierend auf akkumulierter Duration)
   String _getImageStartTime(int index) {
     int totalSeconds = 0;
+    final images = _visibleImages;
     for (int i = 0; i < index; i++) {
-      if (i < _imageUrls.length) {
-        final url = _imageUrls[i];
+      if (i < images.length) {
+        final url = images[i];
         // Nur aktive Bilder zählen für die Timeline
         if (_imageActive[url] ?? true) {
           totalSeconds += _imageDurations[url] ?? 60;
@@ -787,8 +970,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // Berechne die Gesamt-Endzeit aller aktiven Bilder
   String _getTotalEndTime() {
     int totalSeconds = 0;
-    for (int i = 0; i < _imageUrls.length; i++) {
-      final url = _imageUrls[i];
+    for (final url in _visibleImages) {
       if (_imageActive[url] ?? true) {
         totalSeconds += _imageDurations[url] ?? 60;
       }
@@ -993,9 +1175,15 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     String avatarId, {
     AvatarSectionSession? visit,
   }) async {
+    final login = currentOwnerLogin();
+    final previous = Map.of(_mediaThumbUrls);
     try {
       final mediaList = await _mediaSvc.list(avatarId, visit: visit);
-      if (!mounted || _avatarData?.id != avatarId) return;
+      if (!mounted ||
+          _avatarData?.id != avatarId ||
+          currentOwnerLogin() != login) {
+        return;
+      }
 
       String stripQuery(String u) {
         final i = u.indexOf('?');
@@ -1003,17 +1191,22 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
 
       setState(() {
-        _mediaOriginalNames.clear();
-        _mediaThumbUrls.clear();
         for (final media in mediaList) {
           // originalFileName mit Basis-URL (ohne Token) speichern
           final baseUrl = stripQuery(media.url);
+          if (media.type == AvatarMediaType.video &&
+              (media.durationMs ?? 0) > 0 &&
+              _videoUrls.contains(media.url)) {
+            _profileDurations[media.url] = media.durationMs!;
+          }
           if (media.originalFileName != null &&
               media.originalFileName!.isNotEmpty) {
             _mediaOriginalNames[baseUrl] = media.originalFileName!;
           }
           // thumbUrl ebenfalls unter Basis-URL (ohne Token) speichern
-          if (media.thumbUrl != null && media.thumbUrl!.isNotEmpty) {
+          if (media.thumbUrl != null &&
+              media.thumbUrl!.isNotEmpty &&
+              _mediaThumbUrls[baseUrl] == previous[baseUrl]) {
             _mediaThumbUrls[baseUrl] = media.thumbUrl!;
           }
         }
@@ -1259,7 +1452,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   @override
   void dispose() {
     _voiceController.dispose();
-    _guideClipPreview.dispose();
+    _deletionChanges?.cancel();
+    _videoScroll.dispose();
+    for (final saving in _videoSaves.values) {
+      saving.cancel?.call();
+    }
+    _retainClips();
     _avatarDocSubscription?.cancel();
     _firstNameController.dispose();
     _nicknameController.dispose();
@@ -1273,11 +1471,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     _regionInputController.dispose();
     _inlineRequest++;
     _inlineVideoController?.dispose();
-    // Thumbnail-Controller aufräumen
-    for (final controller in _thumbControllers.values) {
-      controller.then((ready) => ready?.dispose());
-    }
-    _thumbControllers.clear();
     // Dynamics Timer aufräumen (ALLE Timer!)
     for (final timer in _dynamicsTimers.values) {
       timer?.cancel();
@@ -1329,7 +1522,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           return;
         }
         if (editor == 'trim') {
-          unawaited(_runProfileAction(() => _editGuideVideo(video)));
+          unawaited(_runProfileAction(() => _editHeroVideo(video)));
         } else if (editor == 'poster') {
           unawaited(_runProfileAction(() => _chooseGuideVideoPoster(video)));
         }
@@ -1351,7 +1544,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   void _closeGuide() {
-    _guideClipPreview.dispose();
+    _retainClips();
     if (!mounted) return;
     final route = ModalRoute.of(context);
     if (route == null || !route.isActive) return;
@@ -1741,12 +1934,44 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     final sameAvatar =
         _avatarData?.id == data.id && _avatarData?.userId == data.userId;
     if (!sameAvatar) {
-      _guideClipPreview.dispose();
+      _lastVideoWrite = null;
+      _lastImageWrite = null;
+      _selectedRemoteImages.clear();
+      if (!_guided) {
+        _watchDeletions(data);
+        data = _deletions.onReturn(data);
+      }
+      _retainClips();
+      _mediaOriginalNames.clear();
+      _mediaThumbUrls.clear();
+      _mediaOriginalNamesLoaded = false;
       _cloneNotice = null;
+    }
+    // A text/profile save can return after a media transaction. Its draft
+    // must not put back the old media or change the current video star.
+    if (sameAvatar && !_guided && snapshot == null) {
+      final training = Map<String, dynamic>.of(data.training ?? {});
+      final hero = _getHeroVideoUrl();
+      if (hero == null) {
+        training.remove('heroVideoUrl');
+      } else {
+        training['heroVideoUrl'] = hero;
+      }
+      data = data.copyWith(
+        imageUrls: List.of(_imageUrls),
+        videoUrls: List.of(_videoUrls),
+        avatarImageUrl: _profileImageUrl,
+        clearAvatarImageUrl: _profileImageUrl == null,
+        training: training,
+      );
     }
     setState(() {
       _avatarData = data;
       if (!_guided) {
+        if (!sameAvatar) {
+          _mediaTab =
+              AvatarSectionSession.lookup(data.id)?.profileMediaTab ?? 'images';
+        }
         final keepDraft =
             sameAvatar &&
             _greetingBaseline != null &&
@@ -1797,13 +2022,32 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
       final images = ProfileMedia.fromAvatar(data.toMap(), video: false);
       final videos = ProfileMedia.fromAvatar(data.toMap(), video: true);
-      _guideClipPreview.retainOnly(videos.hero);
+      _retainClips(videos.urls);
       _imageUrls
         ..clear()
         ..addAll(images.urls);
       _videoUrls
         ..clear()
         ..addAll(videos.urls);
+      final visit = AvatarSectionSession.lookup(data.id);
+      if (!_guided &&
+          visit != null &&
+          visit.hasLiveOwner &&
+          data.userId == currentOwnerLogin()?.uid) {
+        final known =
+            _mediaSvc.loadedByType(visit, AvatarMediaType.video) ??
+            visit.galleryCache.media(AvatarMediaType.video);
+        for (final video in known ?? const <AvatarMedia>[]) {
+          if (!_videoUrls.contains(video.url)) continue;
+          final key = ProfileMedia.key(video.url);
+          if (video.thumbUrl?.isNotEmpty == true) {
+            _mediaThumbUrls.putIfAbsent(key, () => video.thumbUrl!);
+          }
+          if (video.originalFileName?.isNotEmpty == true) {
+            _mediaOriginalNames.putIfAbsent(key, () => video.originalFileName!);
+          }
+        }
+      }
       _textFileUrls
         ..clear()
         ..addAll(data.textFileUrls);
@@ -1896,6 +2140,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       });
     }
 
+    final metadata = _loadMediaOriginalNames(
+      data.id,
+      visit: snapshot == null ? null : AvatarSectionSession.lookup(data.id),
+    );
     // ElevenLabs Voices nur laden, wenn externe Stimme aktiv ist UND noch keine Voices im Cache sind.
     // Eigene Stimme (cloneVoice) → KEIN Backend-Call, damit der nervige Fehler verschwindet.
     if (!_useOwnVoice && _elevenVoices.isEmpty) {
@@ -1904,10 +2152,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
     // OriginalFileNames aus Firestore laden - AWAIT!
     if (!mounted) return;
-    await _loadMediaOriginalNames(
-      data.id,
-      visit: snapshot == null ? null : AvatarSectionSession.lookup(data.id),
-    );
+    await metadata;
     // Timeline-Daten laden
     if (!mounted) return;
     await _loadTimelineData(data.id, snapshot: snapshot);
@@ -1950,7 +2195,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     return MediaNavigationBar(
       currentTab: _mediaTab,
       currentViewMode: _heroViewMode,
-      imageCount: _imageUrls.length,
+      imageCount: _visibleImages.length,
       slug: _avatarSlug,
       onCreateSlug: _createSlugFlow,
       onShowSlug: _showSlugInfo,
@@ -1967,11 +2212,14 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       },
       onTabChanged: (tab) => setState(() {
         if (_mediaTab != tab) {
+          _lastProfileAction = null;
+          AvatarSectionSession.lookup(_avatarData?.id ?? '')?.profileMediaTab =
+              tab;
+          if (tab == 'images') unawaited(_inlineVideoController?.pause());
           _selectedRemoteImages.clear();
           _selectedRemoteVideos.clear();
           _selectedLocalImages.clear();
           _selectedLocalVideos.clear();
-          _isDeleteMode = false;
         }
         _mediaTab = tab;
       }),
@@ -1979,6 +2227,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ? null
           : () => _runProfileAction(
               _mediaTab == 'images' ? _onAddImages : _onAddVideos,
+              guideMedia: _mediaTab == 'images'
+                  ? AvatarMediaType.image
+                  : AvatarMediaType.video,
             ),
       onInfoPressed: () async {
         await _showExplorerInfoDialog(forceShow: true);
@@ -1995,6 +2246,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   // Hero-Media Content (innerhalb ScrollView)
   Widget _buildMediaContent() {
+    final images = _visibleImages;
+    final videos = _visibleVideos;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -2007,9 +2260,16 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ),
         ),
 
-        const SizedBox(height: 12),
+        SizedBox(
+          height: 12,
+          child: _deletions.saving
+              ? const Center(child: LinearProgressIndicator(minHeight: 2))
+              : null,
+        ),
 
         // Medienbereich (gelber Rahmen-Bereich) – show/hide
+        if (_mediaTab == 'videos')
+          for (final saving in _videoSaves.values) _videoSavingStatus(saving),
         AbsorbPointer(
           absorbing: _profileMediaBusy,
           child: _mediaTab == 'images'
@@ -2018,8 +2278,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   heroViewMode: _heroViewMode,
                   isListViewExpanded: _isListViewExpanded,
                   // Images
-                  imageUrls: _imageUrls,
-                  profileImageUrl: _profileImageUrl,
+                  imageUrls: images,
+                  profileImageUrl: images.firstOrNull,
                   profileLocalPath: _profileLocalPath,
                   // Timeline State
                   imageActive: _imageActive,
@@ -2050,7 +2310,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   ),
                   onReorder: (oldIndex, newIndex) =>
                       _runProfileAction(() async {
-                        final order = List.of(_imageUrls);
+                        final order = List.of(images);
                         final item = order.removeAt(oldIndex);
                         final target = newIndex > oldIndex
                             ? newIndex - 1
@@ -2092,7 +2352,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                       }),
                   onDeleteModeCancel: () {
                     setState(() {
-                      _isDeleteMode = false;
                       _selectedRemoteImages.clear();
                       _selectedLocalImages.clear();
                     });
@@ -2111,18 +2370,46 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 )
               : DetailsVideoMediaSection(
                   avatarId: _avatarData?.id ?? '',
+                  videoScroll: _videoScroll,
+                  uploadedTileKeys: _uploadedTileKeys,
+                  localFrames: _localFrames,
+                  uploads: {
+                    for (final entry in _uploads.entries)
+                      if (_ownsUpload(entry.value))
+                        entry.key: (
+                          name: entry.value.name,
+                          frame: entry.value.frame,
+                          progress: entry.value.progress,
+                        ),
+                  },
                   // Videos
-                  videoUrls: _videoUrls,
-                  inlineVideoController: _inlineVideoController,
+                  // A server snapshot can arrive before publish() returns.
+                  // Keep the **same** local tile and cut action until then.
+                  videoUrls: _uploads.isEmpty
+                      ? videos
+                      : videos
+                            .where(
+                              (url) => !_uploads.values.any(
+                                (job) =>
+                                    job.publishingUrl == url &&
+                                    _ownsUpload(job),
+                              ),
+                            )
+                            .toList(),
+                  inlineVideoController: _inlineHero == _visibleHeroVideo()
+                      ? _inlineVideoController
+                      : null,
                   // Audio State
                   videoAudioEnabled: _videoAudioEnabled,
                   // Delete Mode
-                  isDeleteMode: _isDeleteMode,
+                  isDeleteMode: _deletingVideos,
                   selectedRemoteVideos: _selectedRemoteVideos,
                   selectedLocalVideos: _selectedLocalVideos,
                   recentlyTrimmedVideoUrls: _recentlyTrimmedVideoUrls,
+                  pendingPosters: _pendingVideoPosters,
+                  savingVideos: _videoSaves.keys.toSet(),
                   // Callbacks
-                  getHeroVideoUrl: _getHeroVideoUrl,
+                  getHeroVideoUrl: _visibleHeroVideo,
                   playNetworkInline: _playNetworkInline,
                   thumbnailForRemote: _thumbnailForRemote,
                   thumbUrlForMedia: _thumbUrlForMedia,
@@ -2143,7 +2430,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                       _runProfileAction(() => _setHeroVideo(url)),
                   onDeleteModeCancel: () {
                     setState(() {
-                      _isDeleteMode = false;
                       _selectedRemoteVideos.clear();
                       _selectedLocalVideos.clear();
                     });
@@ -2152,7 +2438,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                       _runProfileAction(_confirmDeleteSelectedImages),
                   onTrashIconTap: (url) {
                     setState(() {
-                      _isDeleteMode = true;
                       if (_selectedRemoteVideos.contains(url)) {
                         _selectedRemoteVideos.remove(url);
                       } else {
@@ -2164,12 +2449,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   videoControllerForThumb: _videoControllerForThumb,
                   // Original-Dateiname Resolver
                   fileNameFromUrl: _fileNameFromUrl,
-                  // Trim Hero-Video
-                  onTrimHeroVideo: () =>
-                      _runProfileAction(_showVideoTrimDialog),
-                  // Trim beliebiges Video
-                  onTrimVideo: (url) =>
-                      _runProfileAction(() => _showTrimDialogForVideo(url)),
+                  onTrimVideo: (url) => _runProfileAction(() {
+                    final upload = _uploads[url];
+                    return upload == null
+                        ? _editHeroVideo(url)
+                        : _editUploadingVideo(upload);
+                  }),
                 ),
         ),
         const SizedBox.shrink(),
@@ -2331,7 +2616,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         for (final id in _stoppingDynamics) id: -1,
       },
       onShowVideoTrimDialog: () => _runProfileAction(_showVideoTrimDialog),
-      onSwitchToVideos: () => setState(() => _mediaTab = 'videos'),
+      onSwitchToVideos: () {
+        AvatarSectionSession.lookup(_avatarData?.id ?? '')?.profileMediaTab =
+            'videos';
+        setState(() => _mediaTab = 'videos');
+      },
       onResetDefaults: (id) => _resetToDefaults(id),
       onDrivingMultiplierChanged: (id, v) =>
           setState(() => _drivingMultipliers[id] = v),
@@ -3920,7 +4209,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           _avatarData?.training?['voice']?['sampleInfo']?[digest]?['name'];
       if (original is String && original.isNotEmpty) return original;
     }
-    if (!_mediaOriginalNamesLoaded && !_guided) {
+    if (!_mediaOriginalNamesLoaded &&
+        !_guided &&
+        !_mediaOriginalNames.containsKey(ProfileMedia.key(url))) {
       return '';
     }
 
@@ -4546,6 +4837,23 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // Hero-Image Thumbnail mit GMBC Border 2px nur für Hero-Image
   Widget _buildHeroImageThumbNetwork(String url, bool isHero) {
     final selected = _selectedRemoteImages.contains(url);
+    final canToggle = ProfileMediaDeletions.canToggleImage(
+      _visibleImages,
+      _selectedRemoteImages,
+      url,
+    );
+    void toggle() {
+      if (!ProfileMediaDeletions.canToggleImage(
+        _visibleImages,
+        _selectedRemoteImages,
+        url,
+      )) {
+        return;
+      }
+      setState(() {
+        if (!_selectedRemoteImages.add(url)) _selectedRemoteImages.remove(url);
+      });
+    }
 
     final Widget imageContent = Stack(
       fit: StackFit.expand,
@@ -4615,16 +4923,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           right: 6,
           bottom: 6,
           child: InkWell(
-            onTap: () {
-              setState(() {
-                _isDeleteMode = true;
-                if (selected) {
-                  _selectedRemoteImages.remove(url);
-                } else {
-                  _selectedRemoteImages.add(url);
-                }
-              });
-            },
+            onTap: canToggle ? toggle : null,
             child: Container(
               padding: const EdgeInsets.all(6),
               decoration: BoxDecoration(
@@ -4639,9 +4938,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                       : const Color(0x66FFFFFF),
                 ),
               ),
-              child: const Icon(
+              child: Icon(
                 Icons.delete_outline,
-                color: Colors.white,
+                color: canToggle ? Colors.white : Colors.white38,
                 size: 16,
               ),
             ),
@@ -4651,35 +4950,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     );
 
     return MouseRegion(
-      cursor: isHero && !_isDeleteMode
+      cursor: _isDeleteMode
+          ? (canToggle ? SystemMouseCursors.click : SystemMouseCursors.basic)
+          : isHero
           ? SystemMouseCursors.basic
           : SystemMouseCursors.click,
       child: GestureDetector(
-        onTap: isHero && !_isDeleteMode
+        onTap: _isDeleteMode
+            ? (canToggle ? toggle : null)
+            : isHero
             ? null
-            : () async {
-                if (_isDeleteMode) {
-                  setState(() {
-                    if (selected) {
-                      _selectedRemoteImages.remove(url);
-                    } else {
-                      _selectedRemoteImages.add(url);
-                    }
-                  });
-                } else {
-                  await _selectProfileImage(url);
-                }
-              },
-        onLongPress: () => setState(() {
-          // Long-Press nur im Löschmodus relevant
-          if (_isDeleteMode) {
-            if (selected) {
-              _selectedRemoteImages.remove(url);
-            } else {
-              _selectedRemoteImages.add(url);
-            }
-          }
-        }),
+            : () => _selectProfileImage(url),
+        onLongPress: _isDeleteMode && canToggle ? toggle : null,
         child: isHero
             ? Container(
                 decoration: BoxDecoration(
@@ -4867,10 +5149,23 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         true;
   }
 
-  Future<void> _setHeroVideo(String url) async {
+  Future<void> _setHeroVideo(String url, {bool checked = false}) async {
+    if (_deletingVideos ||
+        _isSelectedVideo(url) ||
+        (!_guided && !_videoCurrent(url))) {
+      return;
+    }
+    if (!_guided && !checked) {
+      final duration = await _readHeroVideoDuration(url);
+      if (!_videoCurrent(url) || _isSelectedVideo(url)) return;
+      if (duration > ProfileVideoClipDialog.limit) {
+        await _editHeroVideo(url, selectAfterTrim: true);
+        return;
+      }
+    }
     final currentDynamics = dynamicsVideoUrl(_dynamicsData['basic']);
-    if (_isDeleteMode ||
-        url == _getHeroVideoUrl() ||
+    if (_deletingVideos ||
+        _isSelectedVideo(url) ||
         !await _confirmDynamicsChange() ||
         !mounted) {
       return;
@@ -4891,10 +5186,31 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   int _inlineRequest = 0;
+  String? _inlineHero;
+
+  // The fragment selects the profile player's existing WebKit layer rule.
+  // It is local to the browser and never changes the Storage request.
+  Uri _profilePlayerUri(String url) {
+    final uri = Uri.parse(url);
+    return kIsWeb &&
+            (uri.scheme == 'https' || uri.scheme == 'http') &&
+            uri.fragment.isEmpty
+        ? uri.replace(fragment: 'hauau-profile-video')
+        : uri;
+  }
+
   Future<void> _initInlineFromHero({bool play = false}) async {
-    final request = ++_inlineRequest;
-    final hero = _getHeroVideoUrl();
+    final hero = _visibleHeroVideo();
     final previous = _inlineVideoController;
+    if (_inlineHero == hero &&
+        previous != null &&
+        previous.value.isInitialized &&
+        !previous.value.hasError) {
+      if (play) await previous.play();
+      return;
+    }
+    final request = ++_inlineRequest;
+    _inlineHero = null;
     if (mounted) setState(() => _inlineVideoController = null);
     await previous?.dispose();
     if (!mounted || request != _inlineRequest || hero == null) return;
@@ -4906,16 +5222,21 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ).timeout(const Duration(seconds: 8), onTimeout: () => null) ??
           hero;
       if (!mounted || request != _inlineRequest) return;
-      final ctrl = VideoPlayerController.networkUrl(Uri.parse(url));
+      final ctrl = VideoPlayerController.networkUrl(_profilePlayerUri(url));
       pending = ctrl;
       await ctrl.initialize().timeout(const Duration(seconds: 15));
-      if (!mounted || request != _inlineRequest || _getHeroVideoUrl() != hero) {
+      if (!mounted ||
+          request != _inlineRequest ||
+          _visibleHeroVideo() != hero) {
         return;
       }
       await ctrl.setLooping(false);
       if (play) await ctrl.play();
       if (!mounted || request != _inlineRequest) return;
-      setState(() => _inlineVideoController = ctrl);
+      setState(() {
+        _inlineHero = hero;
+        _inlineVideoController = ctrl;
+      });
       pending = null;
     } catch (_) {
       if (play && mounted && request == _inlineRequest) {
@@ -4944,7 +5265,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     try {
       final fresh = await _refreshDownloadUrl(url) ?? url;
       if (!mounted) return null;
-      controller = VideoPlayerController.networkUrl(Uri.parse(fresh));
+      controller = VideoPlayerController.networkUrl(_profilePlayerUri(fresh));
       await controller.initialize();
       return controller;
     } catch (_) {
@@ -4954,12 +5275,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<void> _playNetworkInline(String url) async {
-    if (url == _getHeroVideoUrl()) await _initInlineFromHero(play: true);
+    if (url == _visibleHeroVideo()) await _initInlineFromHero(play: true);
   }
 
   // Lokales Video im großen Player abspielen
   Future<void> _playLocalInline(File file) async {
     try {
+      _inlineHero = null;
       await _inlineVideoController?.dispose();
       final controller = VideoPlayerController.file(file);
       await controller.initialize();
@@ -5346,6 +5668,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     required MediaRights rights,
     Uint8List? bytes,
     File? file,
+    Future<Digest>? clipDigest,
+    _ProfileVideoUpload? localVideo,
     int? durationMs,
     bool convertHero = false,
     String? guidePhotoBefore,
@@ -5359,16 +5683,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
     final size = bytes?.length ?? await file!.length();
     final digest = bytes != null
-        ? md5.convert(bytes)
+        ? await (clipDigest ?? GalleryMediaUpload.checksum(bytes))
         : await md5.bind(file!.openRead()).first;
     final checksum = base64Encode(digest.bytes);
     final recovery = GalleryUploadRecovery(avatarId: avatarId, ownerUid: uid);
+    final fullProfileVideo = convertHero && !_guided;
     final pending = await recovery.pendingProfileFile(
       type,
       name,
       size,
       checksum,
       convertHero: convertHero,
+      fullProfileVideo: fullProfileVideo,
       guidePhotoBefore: guidePhotoBefore,
     );
     final collection = MediaService().collection(avatarId, type);
@@ -5400,7 +5726,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       aspectRatio: type == AvatarMediaType.image ? 9 / 16 : null,
       isFree: true,
     );
-    if (!mounted) throw StateError('Upload closed');
+    if (localVideo == null
+        ? !mounted
+        : currentOwnerLogin() != localVideo.owner) {
+      throw StateError('Upload closed');
+    }
     await recovery.reserve(
       upload,
       draft,
@@ -5409,6 +5739,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       rights: rights,
       profile: true,
       convertHero: convertHero,
+      fullProfileVideo: fullProfileVideo,
       guidePhotoBefore: guidePhotoBefore,
     );
     final ref = FirebaseStorage.instance.ref(upload.storagePath);
@@ -5457,20 +5788,46 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       if (hero != null) 'durationMs': hero.durationMs,
       'url': hero?.url ?? await ref.getDownloadURL(),
     }, documentId: upload.id);
-    await recovery.publish(
+    if (localVideo != null) localVideo.publishingUrl = media.url;
+    final published = await recovery.publish(
       upload,
       media,
-      onProfileCommitted: (update) =>
-          _applyProfileMediaUpdate(avatarId, update),
+      onProfileCommitted: (update) {
+        if (localVideo != null && !_ownsUpload(localVideo)) return;
+        if (mounted &&
+            _avatarData?.id == avatarId &&
+            _avatarData?.userId == uid &&
+            currentOwnerLogin()?.uid == uid &&
+            type == AvatarMediaType.video) {
+          if (media.durationMs case final int ms) {
+            _profileDurations[media.url] = ms;
+          }
+          // A background upload must never evict a blob open in the editor.
+          if (kIsWeb &&
+              !convertHero &&
+              bytes != null &&
+              (_clipPreviews.length < 2 || !_profileMediaBusy || _guided)) {
+            _clipPreview(media.url).remember(media.url, bytes, 'video/mp4');
+          }
+        }
+        _applyProfileMediaUpdate(avatarId, update);
+      },
     );
-    _showPublishedProfileUpload(avatarId, media);
+    if (localVideo != null) {
+      if (!_ownsUpload(localVideo)) throw StateError('Upload closed');
+      if (localVideo.frame case final frame?) {
+        _localFrames[published.url] = frame;
+      }
+      localVideo.published.complete(published);
+    }
+    _showPublishedProfileUpload(avatarId, published);
     if (!mounted || !_guided || ModalRoute.of(context)?.isActive != true) {
-      return media.url;
+      return published.url;
     }
     if (type == AvatarMediaType.video) {
-      await _setHeroVideo(media.url);
+      await _setHeroVideo(published.url);
     }
-    return media.url;
+    return published.url;
   }
 
   void _showPublishedProfileUpload(String avatarId, AvatarMedia media) {
@@ -5484,6 +5841,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       _mediaOriginalNamesLoaded = true;
     });
     if (media.type == AvatarMediaType.video) {
+      if (media.durationMs case final int ms) _profileDurations[media.url] = ms;
       unawaited(_watchVideoThumb(avatarId, media.url));
     }
   }
@@ -5598,7 +5956,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     final failed = <String>[];
     for (final file in files) {
       if (!mounted) break;
-      if (_imageUrls.length >= ProfileMedia.imageLimit) {
+      if (_visibleImages.length >= ProfileMedia.imageLimit) {
         failed.add('${file.name} (max. ${ProfileMedia.imageLimit})');
         continue;
       }
@@ -5636,6 +5994,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   Future<void> _onAddVideos() async {
     final avatarId = _avatarData!.id;
+    final login = currentOwnerLogin();
+    if (login == null || _avatarData?.userId != login.uid) return;
     final loc = context.read<LocalizationService>();
     final mobile = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
     final source = mobile
@@ -5673,126 +6033,316 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
     }
     int saved = 0;
-    final progress = ValueNotifier<double>(0);
-    if (_guided && accepted.isNotEmpty) {
+    bool current() =>
+        mounted &&
+        currentOwnerLogin() == login &&
+        _avatarData?.id == avatarId &&
+        _avatarData?.userId == login.uid;
+    unawaited(_inlineVideoController?.pause());
+    final pending = <Future<void>>[];
+    for (final file in accepted) {
+      if (!current() || !mounted || ModalRoute.of(context)?.isCurrent != true) {
+        break;
+      }
       try {
-        if (!mounted) return;
         final clip = await showDialog<ProfileVideoClip>(
           context: context,
           barrierDismissible: false,
-          builder: (_) => ProfileVideoClipDialog.picked(accepted.single),
+          builder: (_) => ProfileVideoClipDialog.picked(file, setup: _guided),
         );
-        if (clip == null || !await _canContinueProfileAction() || !mounted) {
-          return;
+        if (clip == null) continue;
+        if (!await _canContinueProfileAction() || !current() || !mounted) break;
+        final durationMs = clip.endMs - clip.startMs;
+        if (!ProfileVideoExport.acceptsDuration(durationMs)) {
+          throw const FormatException('Hero video');
         }
-        final rights = await MediaRights.ask(
-          context,
-          clip.name!,
-          paid: false,
-          forUpload: true,
-        );
-        if (rights == null || !mounted) return;
-        // Inspect the selected clip after any user-requested edit. Never send
-        // the discarded part of the recording to the server.
-        final convertHero = !ProfileVideoExport.isMp4(clip.bytes!);
-        final url = await _showBlockingProgress<String>(
-          showInGuide: true,
-          title: loc.t('avatars.details.uploadVideosTitle'),
-          message: loc.t(
-            'avatars.details.fileSavingMessage',
-            params: {'name': clip.name!},
-          ),
-          progress: progress,
-          task: () => _saveProfileUpload(
-            avatarId,
-            p.setExtension(clip.name!, '.mp4'),
-            type: AvatarMediaType.video,
-            convertHero: convertHero,
-            rights: rights,
-            bytes: clip.bytes!,
-            durationMs: clip.endMs - clip.startMs,
-            onProgress: (part) => progress.value = part,
-          ),
-        );
-        if (url != null) {
-          await _chooseGuideVideoPoster(
-            url,
-            bytes: convertHero ? null : clip.bytes,
+        // Only local work can overlap consent. Reserve and upload strictly
+        // after acceptance, and only for the selected range.
+        final bytes = clip.bytes;
+        final digest = bytes == null
+            ? null
+            : GalleryMediaUpload.checksum(bytes);
+        final native = !kIsWeb && clip.wholeVideo && bytes == null
+            ? File(file.path!)
+            : null;
+        final header =
+            bytes ??
+            Uint8List.fromList(
+              await native!.openRead(0, file.size.clamp(0, 65536)).first,
+            );
+        if (!current() || !mounted) break;
+        final convertHero = !ProfileVideoExport.isMp4(header);
+        final name = p.setExtension(clip.name!, '.mp4');
+        final local = _guided
+            ? null
+            : _ProfileVideoUpload(avatarId, login, name);
+        if (local != null) {
+          unawaited(
+            _prepareVideoTile(
+              local,
+              bytes,
+              native,
+              FirebaseStorageService.videoContentType(clip.name!),
+            ),
           );
         }
-      } finally {
-        progress.dispose();
-      }
-      return;
-    }
-    Future<void> upload() async {
-      for (int i = 0; i < accepted.length; i++) {
-        final file = accepted[i];
+        final MediaRights? rights;
         try {
-          if (!mounted) break;
-          final rights = await MediaRights.ask(
+          rights = await MediaRights.ask(
             context,
-            file.name,
+            clip.name!,
             paid: false,
             forUpload: true,
+            // The outgoing modal barrier must not swallow a tap on the new tile.
+            animationStyle: _guided
+                ? null
+                : const AnimationStyle(reverseDuration: Duration.zero),
           );
-          if (rights == null || !mounted) continue;
-          Uint8List? bytes;
-          if (kIsWeb) {
-            if (file.bytes != null) {
-              bytes = file.bytes;
-            } else {
-              final buffer = BytesBuilder(copy: false);
-              if (file.readStream != null) {
-                await for (final chunk in file.readStream!) {
-                  buffer.add(chunk);
-                }
-              }
-              if (buffer.isEmpty) throw const FormatException();
-              bytes = buffer.takeBytes();
-            }
-          }
-          await _saveProfileUpload(
-            avatarId,
-            file.name,
-            type: AvatarMediaType.video,
-            rights: rights,
-            bytes: bytes,
-            file: !kIsWeb && file.path != null ? File(file.path!) : null,
-            onProgress: (part) =>
-                progress.value = (i + part * 0.98) / accepted.length,
-          );
-          saved++;
-        } catch (error) {
-          failed.add('${file.name} ($error)');
+        } catch (_) {
+          local?.close();
+          rethrow;
         }
-        if (!mounted) break;
+        if (rights == null ||
+            !await _canContinueProfileAction() ||
+            !current()) {
+          local?.close();
+          continue;
+        }
+        Future<String> save(ValueChanged<double> onProgress) =>
+            _saveProfileUpload(
+              avatarId,
+              name,
+              type: AvatarMediaType.video,
+              convertHero: convertHero,
+              rights: rights!,
+              bytes: bytes,
+              file: native,
+              clipDigest: digest,
+              localVideo: local,
+              durationMs: durationMs,
+              onProgress: onProgress,
+            );
+        if (local == null) {
+          final url = await _saveGuideVideo(name, save);
+          saved++;
+          if (current()) {
+            await _chooseGuideVideoPoster(
+              url,
+              bytes: convertHero ? null : bytes,
+            );
+          }
+        } else {
+          pending.add(
+            _enqueueVideo(local, save).then<void>(
+              (_) {
+                saved++;
+              },
+              onError: (Object error) {
+                failed.add('${file.name} ($error)');
+              },
+            ),
+          );
+        }
+      } catch (error) {
+        if (_guided) rethrow;
+        failed.add('${file.name} ($error)');
       }
     }
+    if (pending.isNotEmpty) {
+      // End the foreground action now. A late save must not release the
+      // lock belonging to the next click or keep the editor waiting.
+      unawaited(
+        Future.wait(pending).then((_) {
+          if (current()) _reportProfileUploads(saved, failed);
+        }),
+      );
+      return;
+    }
+    if (current()) _reportProfileUploads(saved, failed);
+  }
 
+  Future<String> _saveGuideVideo(
+    String name,
+    Future<String> Function(ValueChanged<double>) save,
+  ) async {
+    final loc = context.read<LocalizationService>();
+    final progress = ValueNotifier<double>(0);
     try {
-      if (accepted.isNotEmpty) {
-        await _showBlockingProgress<void>(
-          title: loc.t('avatars.details.uploadVideosTitle'),
-          message: accepted.length == 1
-              ? loc.t(
-                  'avatars.details.fileSavingMessage',
-                  params: {'name': accepted.single.name},
-                )
-              : loc.t(
-                  'avatars.details.filesSavingMessage',
-                  params: {'count': '${accepted.length}'},
-                ),
-          progress: progress,
-          task: upload,
-        );
-      } else {
-        await upload();
-      }
+      final result = await _showBlockingProgress<String>(
+        showInGuide: true,
+        title: loc.t('avatars.details.uploadVideosTitle'),
+        message: loc.t(
+          'avatars.details.fileSavingMessage',
+          params: {'name': name},
+        ),
+        progress: progress,
+        task: () => save((part) => progress.value = part),
+      );
+      if (result == null) throw StateError('Upload closed');
+      return result;
     } finally {
       progress.dispose();
     }
-    _reportProfileUploads(saved, failed);
+  }
+
+  bool _ownsUpload(_ProfileVideoUpload job) =>
+      mounted &&
+      _avatarData?.id == job.avatarId &&
+      _avatarData?.userId == job.owner.uid &&
+      currentOwnerLogin() == job.owner;
+
+  Future<void> _prepareVideoTile(
+    _ProfileVideoUpload job,
+    Uint8List? bytes,
+    File? file,
+    String mime,
+  ) async {
+    await job.prepare(bytes, file, mime);
+    if (!mounted || !_ownsUpload(job) || job.frame == null) return;
+    unawaited(precacheImage(MemoryImage(job.frame!), context));
+    if (_uploads.containsValue(job)) setState(() {});
+  }
+
+  // Show every accepted file immediately. Only the storage writes are queued.
+  Future<void> _enqueueVideo(
+    _ProfileVideoUpload job,
+    Future<String> Function(ValueChanged<double>) save,
+  ) async {
+    final key = 'local-video:${_nextUpload++}';
+    setState(() {
+      _selectedRemoteVideos.clear();
+      _selectedLocalVideos.clear();
+      _uploads[key] = job;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_ownsUpload(job) && _videoScroll.hasClients) {
+        _videoScroll.jumpTo(_videoScroll.position.maxScrollExtent);
+      }
+    });
+    final previous = _uploadTail;
+    final done = Completer<void>();
+    _uploadTail = done.future;
+    try {
+      await previous;
+      if (currentOwnerLogin() != job.owner) throw StateError('Upload closed');
+      final url = await save(
+        (part) => job.progress.value = (part * 100).floor(),
+      );
+      if (_ownsUpload(job) && _videoUrls.contains(url)) {
+        _uploadedTileKeys[url] = key;
+      }
+    } finally {
+      done.complete();
+      if (!job.published.isCompleted) job.published.complete(null);
+      if (mounted) setState(() => _uploads.remove(key));
+      job.close();
+    }
+  }
+
+  Future<void> _editUploadingVideo(_ProfileVideoUpload job) async {
+    if (!_ownsUpload(job) || job.editing) return;
+    final action = _foregroundProfileAction;
+    job.editing = true;
+    unawaited(_inlineVideoController?.pause());
+    try {
+      final clip = await showDialog<ProfileVideoClip>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => ProfileVideoClipDialog.stored(
+          null,
+          localPath: job.source,
+          setup: false,
+        ),
+      );
+      if (clip == null || !_ownsUpload(job)) return;
+      if (identical(_foregroundProfileAction, action)) {
+        setState(() => _foregroundProfileAction = null);
+      }
+      final media = await job.published.future;
+      if (media == null || !_ownsUpload(job) || !_videoCurrent(media.url)) {
+        return;
+      }
+      if (clip.wholeVideo) {
+        if (identical(_lastProfileAction, action) && _mediaTab == 'videos') {
+          _foregroundProfileAction = action;
+          await _chooseGuideVideoPoster(media.url);
+        }
+      } else {
+        await _trimProfileVideo(
+          media.url,
+          selectAfterTrim: false,
+          clip: clip,
+          expectedDocumentId: media.documentId,
+          editAction: action,
+        );
+      }
+    } finally {
+      job.editing = false;
+      if (job.published.isCompleted) job.close();
+    }
+  }
+
+  Widget _videoSavingStatus(_VideoSave saving) {
+    final loc = context.read<LocalizationService>();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          if (saving.frame != null)
+            FutureBuilder<Uint8List?>(
+              future: saving.frame,
+              builder: (_, snapshot) => snapshot.data == null
+                  ? const SizedBox.shrink()
+                  : Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: Image.memory(
+                        snapshot.data!,
+                        width: 36,
+                        height: 64,
+                        fit: BoxFit.cover,
+                      ),
+                    ),
+            ),
+          Expanded(
+            child: ValueListenableBuilder<int?>(
+              valueListenable: saving.progress,
+              builder: (_, percent, _) => Column(
+                children: [
+                  Text(
+                    percent == null
+                        ? loc.t('avatars.details.cropImage')
+                        : percent == 100
+                        ? loc.t('avatars.details.savingData')
+                        : loc.t(
+                            'avatars.details.fileSavingMessage',
+                            params: {'name': saving.name},
+                          ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  LinearProgressIndicator(
+                    value: percent != null && percent > 0 && percent < 100
+                        ? percent / 100
+                        : null,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (saving.cancel != null)
+            ValueListenableBuilder<int?>(
+              valueListenable: saving.progress,
+              builder: (_, value, _) => value == 100
+                  ? const SizedBox.shrink()
+                  : IconButton(
+                      onPressed: saving.cancel,
+                      icon: const Icon(Icons.close),
+                      tooltip: loc.t('buttons.cancel'),
+                    ),
+            ),
+        ],
+      ),
+    );
   }
 
   Future<void> _onAddTexts() async {
@@ -6853,6 +7403,17 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         }
 
         // 3) Profilbild setzen, falls noch nicht gewählt
+        // Other media operations may have completed during the text upload.
+        if (_newImageFiles.isEmpty) {
+          allImages
+            ..clear()
+            ..addAll(_imageUrls);
+        }
+        if (_newVideoFiles.isEmpty) {
+          allVideos
+            ..clear()
+            ..addAll(_videoUrls);
+        }
         String? avatarImageUrl = _profileImageUrl;
         if (avatarImageUrl == null && allImages.isNotEmpty) {
           avatarImageUrl = allImages.first;
@@ -6927,7 +7488,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             ok = await _avatarService.updateAvatar(
               updated,
               previous: original,
-              fields: const {
+              fields: {
                 'firstName',
                 'nickname',
                 'lastName',
@@ -6937,10 +7498,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 'birthDate',
                 'deathDate',
                 'calculatedAge',
-                'imageUrls',
-                'videoUrls',
+                if (_newImageFiles.isNotEmpty) 'imageUrls',
+                if (_newVideoFiles.isNotEmpty) 'videoUrls',
                 'textFileUrls',
-                'avatarImageUrl',
+                if (_newImageFiles.isNotEmpty) 'avatarImageUrl',
                 'greetingText',
                 'role',
                 'training.totalDocuments',
@@ -7190,15 +7751,34 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<void> _confirmDeleteSelectedImages() async {
+    final avatarId = _avatarData!.id;
+    final login = currentOwnerLogin();
+    if (login == null || _avatarData?.userId != login.uid) return;
+    bool current() =>
+        mounted &&
+        _avatarData?.id == avatarId &&
+        currentOwnerLogin() == login &&
+        _avatarData?.userId == login.uid;
+    // A listener can update the list while the confirmation is visible.
+    final video = _mediaTab == 'videos';
+    final images = video ? <String>[] : List.of(_selectedRemoteImages);
+    final videos = video ? List.of(_selectedRemoteVideos) : <String>[];
+    final localImages = video ? <String>{} : Set.of(_selectedLocalImages);
+    final localVideos = video ? Set.of(_selectedLocalVideos) : <String>{};
+    final visibleHero = _visibleHeroVideo();
+    final deletingHero =
+        visibleHero != null &&
+        videos.any(
+          (url) => ProfileMedia.key(url) == ProfileMedia.key(visibleHero),
+        );
+    final promoted = deletingHero && !_isSelectedVideo(visibleHero);
     final total =
-        _selectedRemoteImages.length +
-        _selectedLocalImages.length +
-        _selectedRemoteVideos.length +
-        _selectedLocalVideos.length;
+        images.length + videos.length + localImages.length + localVideos.length;
     if (total == 0) return;
     final localFrames = <String, Future<Uint8List?>>{};
     final ok = await showDialog<bool>(
       context: context,
+      animationStyle: const AnimationStyle(reverseDuration: Duration.zero),
       builder: (ctx) => AlertDialog(
         title: Text(
           context.read<LocalizationService>().t(
@@ -7213,7 +7793,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               spacing: 8,
               runSpacing: 8,
               children: [
-                ..._selectedRemoteImages.map(
+                ...images.map(
                   (u) => ClipRRect(
                     borderRadius: BorderRadius.circular(8),
                     child: Image.network(
@@ -7224,7 +7804,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                     ),
                   ),
                 ),
-                ..._selectedRemoteVideos.map(
+                ...videos.map(
                   (u) => ClipRRect(
                     borderRadius: BorderRadius.circular(8),
                     child: SizedBox(
@@ -7232,7 +7812,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                       height: 96,
                       child: DetailsVideoThumbnail(
                         url: u,
-                        avatarId: _avatarData?.id ?? '',
+                        avatarId: avatarId,
+                        localFrame: _localFrames[u],
                         candidate: _thumbUrlForMedia(u),
                         posterMetadataReady: true,
                         thumbnailForRemote: _thumbnailForRemote,
@@ -7241,7 +7822,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                     ),
                   ),
                 ),
-                ..._selectedLocalVideos.map(
+                ...localVideos.map(
                   (filePath) => ClipRRect(
                     borderRadius: BorderRadius.circular(8),
                     child: SizedBox(
@@ -7313,59 +7894,99 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         ],
       ),
     );
-    if (ok != true) return;
-
-    final avatarId = _avatarData!.id;
-    for (final video in [false, true]) {
-      final selected = List.of(
-        video ? _selectedRemoteVideos : _selectedRemoteImages,
+    if (ok != true || !current()) return;
+    final selected = video ? videos : images;
+    final confirmedDynamics = promoted
+        ? null
+        : dynamicsVideoUrl(_dynamicsData['basic']);
+    if (deletingHero && !promoted && !await _confirmDynamicsChange()) return;
+    if (!mounted || !current()) return;
+    final loc = context.read<LocalizationService>();
+    final messenger = ScaffoldMessenger.of(context);
+    if (!video &&
+        images.isNotEmpty &&
+        !_visibleImages.any((url) => !images.contains(url))) {
+      messenger.showSnackBar(
+        buildErrorSnackBar(loc.t('avatars.details.keepPhoto')),
       );
-      if (selected.isEmpty) continue;
-      final deletingVideoHero = video && selected.contains(_getHeroVideoUrl());
-      final confirmedDynamics = dynamicsVideoUrl(_dynamicsData['basic']);
-      if (deletingVideoHero && !await _confirmDynamicsChange()) return;
-      final documents = await MediaService().profileSourceDocuments(
-        avatarId,
-        video ? AvatarMediaType.video : AvatarMediaType.image,
-        selected,
-      );
-      await _writeProfileMedia(
-        avatarId: avatarId,
-        video: video,
-        originals: documents.values.expand((docs) => docs),
-        invalidateDynamics: deletingVideoHero,
-        confirmedDynamicsUrl: confirmedDynamics,
-        change: (media) {
-          if (video && deletingVideoHero != selected.any(media.isHero)) {
-            throw StateError('Hero selection changed');
-          }
-          for (final url in selected) {
-            if (media.indexOf(url) < 0) throw StateError('Media has changed');
-            media.remove(url);
-          }
-        },
-        writeDocuments: (tx, _) {
-          for (final docs in documents.values) {
-            for (final doc in docs) {
-              tx.delete(doc.reference);
-            }
-          }
-        },
-      );
-      for (final url in selected) {
-        // Deleting the typed row invokes the reference-aware Storage cleanup.
-        (video ? _selectedRemoteVideos : _selectedRemoteImages).remove(url);
-        _recentlyTrimmedVideoUrls.remove(url);
-      }
+      return;
     }
-    if (!mounted) return;
     setState(() {
-      _newImageFiles.removeWhere((f) => _selectedLocalImages.contains(f.path));
-      _newVideoFiles.removeWhere((f) => _selectedLocalVideos.contains(f.path));
-      _selectedLocalImages.clear();
-      _selectedLocalVideos.clear();
-      _isDeleteMode = false;
+      _selectedRemoteImages.removeAll(images);
+      _selectedRemoteVideos.removeAll(videos);
+      _newImageFiles.removeWhere((f) => localImages.contains(f.path));
+      _newVideoFiles.removeWhere((f) => localVideos.contains(f.path));
+      _selectedLocalImages.removeAll(localImages);
+      _selectedLocalVideos.removeAll(localVideos);
     });
+    final message = loc.t(
+      video
+          ? (total == 1
+                ? 'avatars.details.videoDeleted'
+                : 'avatars.details.videosDeleted')
+          : (total == 1
+                ? 'avatars.details.imageDeleted'
+                : 'avatars.details.imagesDeleted'),
+    );
+    if (selected.isEmpty) {
+      messenger.showSnackBar(buildSuccessSnackBar(message));
+      return;
+    }
+    // The dialog owns the foreground action only through confirmation.
+    // The session keeps the selected URLs hidden across tab/route changes.
+    final deletion = _deletions.run(
+      video: video,
+      urls: selected,
+      commit: () async {
+        if (currentOwnerLogin() != login) throw StateError('Profile changed');
+        final documents = await _mediaSvc.profileSourceDocuments(
+          avatarId,
+          video ? AvatarMediaType.video : AvatarMediaType.image,
+          selected,
+        );
+        if (currentOwnerLogin() != login) throw StateError('Profile changed');
+        return _writeProfileMedia(
+          avatarId: avatarId,
+          video: video,
+          deletionOwner: login,
+          originals: documents.values.expand((docs) => docs),
+          invalidateDynamics: deletingHero,
+          confirmedDynamicsUrl: confirmedDynamics,
+          change: (media) {
+            if (video && deletingHero != selected.any(media.isHero)) {
+              throw StateError('Hero selection changed');
+            }
+            ProfileMediaDeletions.removeSelection(media, selected);
+          },
+          writeDocuments: (tx, _) {
+            // Typed document deletion triggers the existing file/poster cleanup.
+            for (final docs in documents.values) {
+              for (final doc in docs) {
+                tx.delete(doc.reference);
+              }
+            }
+          },
+        );
+      },
+    );
+    unawaited(
+      deletion.then<void>(
+        (saved) {
+          if (!saved || currentOwnerLogin() != login) return;
+          if (current()) _recentlyTrimmedVideoUrls.removeAll(videos);
+          if (messenger.mounted) {
+            messenger.showSnackBar(buildSuccessSnackBar(message));
+          }
+        },
+        onError: (Object error) {
+          if (messenger.mounted && currentOwnerLogin() == login) {
+            messenger.showSnackBar(
+              buildErrorSnackBar(loc.t('avatars.details.deleteFailed')),
+            );
+          }
+        },
+      ),
+    );
   }
 
   @override
@@ -7399,7 +8020,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         onTrimVideo: urls[1] == null
             ? null
             : () => _runProfileAction(
-                () => _editGuideVideo(urls[1]!),
+                () => _editHeroVideo(urls[1]!),
                 guideMedia: AvatarMediaType.video,
               ),
         onVideoPoster: () => _runProfileAction(
@@ -7435,7 +8056,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         }, guideMedia: type),
       );
     }
-    final backgroundImage = _profileImageUrl ?? _avatarData?.avatarImageUrl;
+    final backgroundImage = _visibleImages.firstOrNull;
     final info = AvatarSectionSession.lookup(_avatarData?.id ?? '')?.avatarInfo;
     final isEmbed = ((ModalRoute.of(context)?.settings.arguments is Map)
         ? ((ModalRoute.of(context)?.settings.arguments as Map)['embed'] == true)
@@ -8059,10 +8680,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   */
 
   Future<Duration> _readHeroVideoDuration(String url) {
+    final known = _profileDurations[url];
+    if (known != null && known > 0) {
+      return Future.value(Duration(milliseconds: known));
+    }
     Future<Duration> read() async {
-      final controller = VideoPlayerController.networkUrl(Uri.parse(url));
+      final source = _clipPreviews[url]?.cached(url) ?? url;
+      final controller = VideoPlayerController.networkUrl(Uri.parse(source));
       try {
         await controller.initialize().timeout(const Duration(seconds: 15));
+        if (controller.value.duration <= Duration.zero) {
+          throw const FormatException('Video');
+        }
         return controller.value.duration;
       } finally {
         await controller.dispose();
@@ -8885,6 +9514,22 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // Hinweis: initState existiert bereits weiter oben und setzt alles auf.
   // Zusätzliche Initialisierung erfolgt in _applyAvatar(), wo wir den Listener starten.
 
+  void _syncProfileVideos(String avatarId, Map<String, dynamic> data) {
+    final media = ProfileMedia.fromAvatar(data, video: true);
+    if (listEquals(_videoUrls, media.urls) &&
+        _getHeroVideoUrl() == media.hero &&
+        mapEquals(_videoAudioEnabled, media.audio)) {
+      return;
+    }
+    // Use the existing owner stream. Keep drafts and the playing hero intact.
+    _applyProfileMediaUpdate(avatarId, (
+      media: media,
+      training: {if (media.hero != null) 'heroVideoUrl': media.hero},
+      resetDynamics: false,
+      fields: {'training.heroVideoUrl': media.hero},
+    ));
+  }
+
   void _startDynamicsListener(String avatarId) {
     _avatarDocSubscription?.cancel();
     final login = currentOwnerLogin();
@@ -8892,14 +9537,21 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     _avatarDocSubscription = FirebaseFirestore.instance
         .collection('avatars')
         .doc(avatarId)
-        .snapshots()
+        .snapshots(includeMetadataChanges: true)
         .listen((snap) {
-          if (!mounted || currentOwnerLogin() != login) return;
+          if (!mounted ||
+              _avatarData?.id != avatarId ||
+              currentOwnerLogin() != login) {
+            return;
+          }
           final data = snap.data();
           if (data == null ||
               data['userId'] != login.uid ||
               data['deleting'] == true) {
             return;
+          }
+          if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites) {
+            _syncProfileVideos(avatarId, data);
           }
           final dynamics = data['dynamics'] as Map<String, dynamic>?;
           if (dynamics == null) return;
@@ -8913,21 +9565,38 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         });
   }
 
-  // Alias für Widget-Callback (Hero-Video)
-  Future<void> _showTrimDialogForVideo(String url) =>
-      _trimProfileVideo(url, hero: false);
+  bool get _deletingVideos =>
+      _selectedRemoteVideos.isNotEmpty || _selectedLocalVideos.isNotEmpty;
+
+  bool _isSelectedVideo(String url) {
+    final active = _getHeroVideoUrl();
+    return active != null && ProfileMedia.key(active) == ProfileMedia.key(url);
+  }
+
+  bool _videoCurrent(String url) =>
+      mounted &&
+      !_deletions.pending(url, video: true) &&
+      _avatarData?.userId == FirebaseAuth.instance.currentUser?.uid &&
+      _videoUrls.contains(url) &&
+      (!_guided || _isSelectedVideo(url));
 
   Future<void> _showVideoTrimDialog() async {
     final url = _getHeroVideoUrl();
-    if (url != null) await _trimProfileVideo(url, hero: true);
+    if (url == null) return;
+    await _editHeroVideo(url);
   }
 
   Future<void> _chooseGuideVideoPoster(String url, {Uint8List? bytes}) async {
     if (!await _canContinueProfileAction() ||
         !mounted ||
-        _getHeroVideoUrl() != url) {
+        !_videoCurrent(url) ||
+        _pendingVideoPosters.containsKey(url) ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        (!_guided && _mediaTab != 'videos')) {
       return;
     }
+    final login = currentOwnerLogin();
+    final cache = _clipPreview(url);
     final draft = widget.guideDraft;
     draft?.edit('poster', ProfileMedia.key(url));
     final id = _avatarData!.id;
@@ -8936,18 +9605,22 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     );
     final previous = _guidePoster;
     final previewUrl = kIsWeb && bytes != null
-        ? _guideClipPreview.remember(
+        ? cache.remember(
             url,
             bytes,
             FirebaseStorageService.videoContentType(_fileNameFromUrl(url)),
           )
-        : _guideClipPreview.cached(url);
+        : cache.cached(url);
+    bool current() =>
+        _videoCurrent(url) &&
+        _avatarData?.id == id &&
+        currentOwnerLogin() == login;
     try {
       await showVideoThumbnailSelector(
         context: context,
         videoUrl: url,
         previewUrl: previewUrl,
-        previewCache: _guideClipPreview,
+        previewCache: cache,
         avatarId: id,
         resolveMediaId: () async {
           final docs = await _profileMediaDocs(id, url, video: true);
@@ -8961,10 +9634,14 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           draft.sharePosition();
         },
         onSelected: (position, frame) {
-          if (!mounted || _getHeroVideoUrl() != url) return;
+          if (!current()) return;
           draft?.edit(null, ProfileMedia.key(url));
           setState(() {
             _foregroundProfileAction = null;
+            if (!_guided) {
+              _pendingVideoPosters[url] = frame;
+              return;
+            }
             _guidePoster = (
               videoUrl: url,
               frame: frame,
@@ -8974,34 +9651,49 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           });
         },
         onComplete: (posterUrl) {
-          if (!mounted) return;
+          if (!current()) return;
           setState(() {
-            if (_getHeroVideoUrl() == url) {
-              _mediaThumbUrls[ProfileMedia.key(url)] = posterUrl;
+            _mediaThumbUrls[ProfileMedia.key(url)] = posterUrl;
+            if (_guided) {
               _guidePoster = (
                 videoUrl: url,
                 frame: _guidePoster?.frame,
                 position: _guidePoster?.position,
                 confirmedUrl: posterUrl,
               );
-            } else {
-              _guidePoster = null;
             }
           });
         },
       );
     } catch (_) {
-      if (mounted) setState(() => _guidePoster = previous);
+      if (current() && _guided) setState(() => _guidePoster = previous);
       rethrow;
     } finally {
+      if (current() && !_guided) {
+        setState(() => _pendingVideoPosters.remove(url));
+      }
       if (mounted && _getHeroVideoUrl() == url && draft?.editor == 'poster') {
         draft?.edit(null, ProfileMedia.key(url));
       }
     }
   }
 
-  Future<void> _editGuideVideo(String url) async {
-    if (!await _canContinueProfileAction() || !mounted) return;
+  Future<void> _editHeroVideo(
+    String url, {
+    bool selectAfterTrim = false,
+  }) async {
+    if (!await _canContinueProfileAction() ||
+        !mounted ||
+        !_videoCurrent(url) ||
+        _pendingVideoPosters.containsKey(url) ||
+        _videoSaves.containsKey(url)) {
+      return;
+    }
+    final login = currentOwnerLogin();
+    final id = _avatarData!.id;
+    final selected = _getHeroVideoUrl();
+    final wasHero = _isSelectedVideo(url);
+    unawaited(_inlineVideoController?.pause());
     final draft = widget.guideDraft;
     draft?.edit('trim', ProfileMedia.key(url));
     final clip = await showDialog<ProfileVideoClip>(
@@ -9009,7 +9701,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       barrierDismissible: false,
       builder: (_) => ProfileVideoClipDialog.stored(
         url,
-        preview: _guideClipPreview,
+        preview: _clipPreview(url),
+        setup: _guided,
         initialStartMs: draft?.startMs,
         initialEndMs: draft?.endMs,
         onRangeCommitted: () {
@@ -9028,13 +9721,22 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
     if (clip == null ||
         !await _canContinueProfileAction() ||
-        _getHeroVideoUrl() != url) {
+        !_videoCurrent(url) ||
+        login != currentOwnerLogin() ||
+        _avatarData?.id != id ||
+        wasHero != _isSelectedVideo(url) ||
+        (selectAfterTrim && selected != _getHeroVideoUrl())) {
       return;
     }
     if (clip.wholeVideo) {
+      if (selectAfterTrim) await _setHeroVideo(url, checked: true);
       await _chooseGuideVideoPoster(url);
     } else {
-      await _trimProfileVideo(url, hero: true, clip: clip);
+      await _trimProfileVideo(
+        url,
+        clip: clip,
+        selectAfterTrim: selectAfterTrim,
+      );
     }
     if (mounted && draft != null && draft.editor == 'trim') {
       draft.edit(null, draft.video);
@@ -9043,86 +9745,149 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   Future<void> _trimProfileVideo(
     String url, {
-    required bool hero,
-    ProfileVideoClip? clip,
+    required bool selectAfterTrim,
+    required ProfileVideoClip clip,
+    String? expectedDocumentId,
+    Object? editAction,
   }) async {
     final id = _avatarData!.id;
+    final login = currentOwnerLogin();
+    final selected = _getHeroVideoUrl();
+    final hero = _isSelectedVideo(url);
+    final changesHero = hero || selectAfterTrim;
+    bool current() =>
+        _videoCurrent(url) &&
+        _avatarData?.id == id &&
+        currentOwnerLogin() == login &&
+        hero == _isSelectedVideo(url) &&
+        (!selectAfterTrim || selected == _getHeroVideoUrl());
     final docs = await _profileMediaDocs(id, url, video: true);
-    if (!mounted) return;
+    if (!mounted || !current()) return;
+    if (expectedDocumentId != null &&
+        (docs.length != 1 ||
+            docs.single.id != expectedDocumentId ||
+            docs.single.data()['url'] != url)) {
+      throw StateError('Profile video changed');
+    }
     final fallback = FirebaseFirestore.instance
         .collection('avatars')
         .doc(id)
         .collection('videos')
         .doc();
     String? confirmedDynamics;
-    final newUrl = await VideoTrimService.showTrimDialogAndTrim(
-      context: context,
-      videoUrl: url,
-      avatarId: id,
-      heroVideo: hero,
-      selectedSeconds: clip == null
-          ? null
-          : RangeValues(clip.startMs / 1000, clip.endMs / 1000),
-      preparedClip: clip?.bytes,
-      beforeTrim: hero
-          ? () {
-              confirmedDynamics = dynamicsVideoUrl(_dynamicsData['basic']);
-              return _confirmDynamicsChange();
-            }
-          : null,
-      documentId: docs.isEmpty ? fallback.id : docs.single.id,
-      persistResult: (replacement, durationMs, job) async {
-        Map<String, dynamic> fields(Map<String, dynamic> row) =>
-            MediaService.trimmedVideoFields(
-              row,
-              sourceUrl: url,
-              replacement: replacement,
-              storagePath: FirebaseStorageService.pathFromUrl(replacement),
-              durationMs: durationMs,
-            );
-        await _writeProfileMedia(
-          avatarId: id,
-          video: true,
-          change: (media) {
-            if (hero != media.isHero(url)) {
-              throw StateError('Hero selection changed');
-            }
-            media.replace(url, replacement);
-          },
-          originals: docs,
-          invalidateDynamics: hero,
-          confirmedDynamicsUrl: confirmedDynamics,
-          writeDocuments: (tx, current) {
-            job.publish(tx);
-            final evidence = job.evidence(tx, replacement);
-            for (final doc in docs) {
-              tx.update(doc.reference, {
-                ...fields(current[doc.id]!),
-                ...evidence,
-              });
-            }
-            if (docs.isEmpty) {
-              tx.set(fallback, {
-                'mediaCreatedAt': FieldValue.serverTimestamp(),
-                ...AvatarMedia(
-                  id: fallback.id,
-                  avatarId: id,
-                  type: AvatarMediaType.video,
-                  url: replacement,
-                  durationMs: durationMs,
-                  originalFileName: _fileNameFromUrl(url),
-                  createdAt: DateTime.now().millisecondsSinceEpoch,
-                ).toMap(),
-                ...fields(const {}),
-                ...evidence,
-                'isFree': true,
-              });
-            }
-          },
-        );
-      },
-    );
-    if (newUrl == null) return;
+    final foreground = editAction ?? _foregroundProfileAction;
+    final local = web.ProfileClipPreview();
+    final String? result;
+    try {
+      result = await VideoTrimService.showTrimDialogAndTrim(
+        context: context,
+        videoUrl: url,
+        avatarId: id,
+        // The editor and duration policy apply to every profile slot. Only
+        // replacing the selected slot (or a star tap) can change Dynamics.
+        heroVideo: true,
+        selectedSeconds: RangeValues(clip.startMs / 1000, clip.endMs / 1000),
+        preparedClip: clip.bytes,
+        onStarted: _guided
+            ? null
+            : (operation) {
+                if (!current() || _videoSaves.containsKey(url)) {
+                  operation.cancel();
+                  return;
+                }
+                final frame = kIsWeb && clip.bytes != null
+                    ? web.readVideoPoster(
+                        local.remember(url, clip.bytes!, 'video/mp4'),
+                      )
+                    : null;
+                setState(() {
+                  _videoSaves[url] = (
+                    name: _fileNameFromUrl(url),
+                    progress: operation.progress,
+                    frame: frame,
+                    cancel: operation.cancel,
+                  );
+                  if (identical(_foregroundProfileAction, foreground)) {
+                    _foregroundProfileAction = null;
+                  }
+                });
+              },
+        beforeTrim: () async {
+          if (!changesHero) return current();
+          confirmedDynamics = dynamicsVideoUrl(_dynamicsData['basic']);
+          return await _confirmDynamicsChange() && current();
+        },
+        documentId: docs.isEmpty ? fallback.id : docs.single.id,
+        persistResult: (replacement, durationMs, job) async {
+          if (!current()) throw StateError('Profile video changed');
+          Map<String, dynamic> fields(Map<String, dynamic> row) =>
+              MediaService.trimmedVideoFields(
+                row,
+                sourceUrl: url,
+                replacement: replacement,
+                storagePath: FirebaseStorageService.pathFromUrl(replacement),
+                durationMs: durationMs,
+              );
+          await _writeProfileMedia(
+            avatarId: id,
+            video: true,
+            change: (media) {
+              if (hero != media.isHero(url) ||
+                  (selectAfterTrim && selected != media.hero)) {
+                throw StateError('Hero selection changed');
+              }
+              media.replace(url, replacement);
+              if (selectAfterTrim) media.select(replacement);
+            },
+            originals: docs,
+            invalidateDynamics: changesHero,
+            confirmedDynamicsUrl: confirmedDynamics,
+            writeDocuments: (tx, current) {
+              job.publish(tx);
+              final evidence = job.evidence(tx, replacement);
+              for (final doc in docs) {
+                tx.update(doc.reference, {
+                  ...fields(current[doc.id]!),
+                  ...evidence,
+                });
+              }
+              if (docs.isEmpty) {
+                tx.set(fallback, {
+                  'mediaCreatedAt': FieldValue.serverTimestamp(),
+                  ...AvatarMedia(
+                    id: fallback.id,
+                    avatarId: id,
+                    type: AvatarMediaType.video,
+                    url: replacement,
+                    durationMs: durationMs,
+                    originalFileName: _fileNameFromUrl(url),
+                    createdAt: DateTime.now().millisecondsSinceEpoch,
+                  ).toMap(),
+                  ...fields(const {}),
+                  ...evidence,
+                  'isFree': true,
+                });
+              }
+            },
+          );
+          if (mounted && _videoUrls.contains(replacement)) {
+            _profileDurations[replacement] = durationMs;
+          }
+        },
+      );
+    } finally {
+      local.dispose();
+      if (mounted && _videoSaves.containsKey(url)) {
+        setState(() => _videoSaves.remove(url));
+      }
+    }
+    final newUrl = result;
+    if (newUrl == null ||
+        !_videoCurrent(newUrl) ||
+        login != currentOwnerLogin() ||
+        id != _avatarData?.id) {
+      return;
+    }
     if (mounted) {
       setState(() {
         _mediaOriginalNames[ProfileMedia.key(newUrl)] = _fileNameFromUrl(url);
@@ -9130,19 +9895,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         _mediaThumbUrls.remove(ProfileMedia.key(url));
       });
     }
-    if (mounted && kIsWeb && !hero) {
+    if (mounted && kIsWeb && !changesHero) {
       setState(() => _recentlyTrimmedVideoUrls.add(newUrl));
     }
     unawaited(_watchVideoThumb(id, newUrl));
-    if (clip != null) {
-      await _chooseGuideVideoPoster(newUrl, bytes: clip.bytes);
-      return;
+    if (!_guided) {
+      if (!identical(_lastProfileAction, foreground) ||
+          _foregroundProfileAction != null) {
+        return;
+      }
+      _foregroundProfileAction = foreground;
     }
-    if (mounted) {
-      _showSystemSnack(
-        context.read<LocalizationService>().t('avatars.details.savedTitle'),
-      );
-    }
+    await _chooseGuideVideoPoster(newUrl, bytes: clip.bytes);
   }
 }
 

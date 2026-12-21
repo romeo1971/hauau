@@ -1,4 +1,5 @@
 import 'services/media_checkout_return.dart';
+import 'screens/private_avatar_screen.dart' show startPrivateHomeReload;
 
 import 'package:flutter/material.dart';
 import 'package:country_picker/country_picker.dart' show CountryLocalizations;
@@ -117,7 +118,10 @@ Future<void> bootstrapHauauApp({
       'Firebase build configuration does not match the Dart entry point',
     );
   }
-  if (kIsWeb) web.recordStartupFirebaseApp();
+  if (kIsWeb) {
+    web.recordStartupFirebaseApp();
+    if (web.hasHomeDiskHint) startPrivateHomeReload();
+  }
 
   // Firestore: Offline-Persistenz deaktivieren, um LevelDB-LOCKs zu vermeiden (z.B. bei parallel laufenden Instanzen)
   try {

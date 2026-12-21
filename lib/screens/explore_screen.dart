@@ -93,6 +93,63 @@ class _DelayedGuestStatusState extends State<_DelayedGuestStatus> {
       : const SizedBox.expand();
 }
 
+// A change of direction only affects the preview being left and the one
+// entering the viewport. Keep the directory, grants and media window intact.
+class _HomeNeighborPreview extends StatefulWidget {
+  const _HomeNeighborPreview({
+    required this.id,
+    required this.incoming,
+    required this.builder,
+  });
+  final String id;
+  final ValueNotifier<String?> incoming;
+  final WidgetBuilder builder;
+
+  @override
+  State<_HomeNeighborPreview> createState() => _HomeNeighborPreviewState();
+}
+
+class _HomeNeighborPreviewState extends State<_HomeNeighborPreview> {
+  bool _entering = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.incoming.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(_HomeNeighborPreview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.incoming != oldWidget.incoming) {
+      oldWidget.incoming.removeListener(_changed);
+      widget.incoming.addListener(_changed);
+    }
+  }
+
+  void _changed() {
+    final entering = widget.incoming.value == widget.id;
+    if (_entering != entering) setState(() => _entering = entering);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _entering = widget.incoming.value == widget.id;
+    return widget.builder(context);
+  }
+
+  @override
+  void dispose() {
+    widget.incoming.removeListener(_changed);
+    super.dispose();
+  }
+}
+
+class _VisibleSwipe extends ValueNotifier<({String from, String to})?> {
+  _VisibleSwipe() : super(null);
+  void refreshActions() => notifyListeners();
+}
+
 class ExploreScreen extends StatefulWidget {
   final ValueNotifier<String?>? circleAvatar;
   final Function(String avatarId)? onCurrentAvatarChanged;
@@ -106,6 +163,7 @@ class ExploreScreen extends StatefulWidget {
   /// - Chat/Aktionen können zusätzlich gegated werden
   final bool publicEntry;
   final bool inHomeNavigation;
+  final bool deferHomeSwipeHandoff;
   final HeroVideoCache? videos;
   final GuestAvatarDiscovery? discovery;
   final Widget? ownerTestView;
@@ -126,6 +184,7 @@ class ExploreScreen extends StatefulWidget {
     this.initialAvatarId,
     this.publicEntry = false,
     this.inHomeNavigation = false,
+    this.deferHomeSwipeHandoff = false,
     this.videos,
     this.discovery,
     this.ownerTestView,
@@ -361,6 +420,7 @@ class ExploreScreenState extends State<ExploreScreen> {
         })
       >{};
   final _homePreviewKeys = <String, GlobalKey<PrivateFeedSwipePreviewState>>{};
+  final _homeMedia = PrivateHomeMedia();
   bool? _homePrivatePhotos(String id) {
     final writing = _heroWrites[id];
     if (writing != null) return writing.photos;
@@ -439,6 +499,8 @@ class ExploreScreenState extends State<ExploreScreen> {
     if (owner == null || _favoriteAccess[id] != 'granted') {
       return null;
     }
+    final shown = _homeMedia.neighbor(owner, id, _homePrivatePhotos(id));
+    if (shown != null) return shown;
     final entry = _privateSwipeMedia[id];
     final prepared = entry != null && entry.lease.active ? entry : null;
     return PrivateFeedSwipePreview(
@@ -462,10 +524,11 @@ class ExploreScreenState extends State<ExploreScreen> {
     AvatarData? Function(String) rowFor,
   ) {
     final viewer = currentOwnerLogin();
+    _homeMedia.prune();
     _warmedCaptions.removeWhere((_, item) => !item.lease.active);
     _privateSwipeMedia.removeWhere((_, item) => !item.lease.active);
-    _UpcomingHero describe(String id) {
-      final row = rowFor(id);
+    _UpcomingHero describe(String id, [AvatarData? retained]) {
+      final row = retained ?? rowFor(id);
       final private = _favoriteAccess[id] == 'granted' && row?.isPublic != true;
       return (
         id: id,
@@ -489,7 +552,7 @@ class ExploreScreenState extends State<ExploreScreen> {
       );
     }
 
-    _heroWindow.update(ids.map(describe), (entry, lease) async {
+    Future<void> prepare(_UpcomingHero entry, FeedHeroLease lease) async {
       bool current() =>
           mounted && lease.active && currentOwnerLogin() == entry.viewer;
       void rememberCaption(AvatarData row) {
@@ -583,7 +646,31 @@ class ExploreScreenState extends State<ExploreScreen> {
           );
         }
       }
-    });
+    }
+
+    final homeWheel =
+        widget.inHomeNavigation && _signedIn && web.checksHomeWheelFrame;
+    bool canStart(_UpcomingHero entry) {
+      if (!homeWheel || !entry.private) return true;
+      if (viewer != null &&
+          _homeMedia.hasFrame(viewer, entry.id, entry.privatePhotos)) {
+        return false;
+      }
+      // Both types already come from the same ordered Home window.
+      return true;
+    }
+
+    _heroWindow.update(
+      ids.map(describe),
+      prepare,
+      canStart: canStart,
+      retain: homeWheel
+          ? homeRetained(
+              _cachedAvatars,
+              _currentPageIndex,
+            ).map((row) => describe(row.id, row))
+          : null,
+    );
   }
 
   GuestAvatarDiscovery? _directVisit;
@@ -735,7 +822,8 @@ class ExploreScreenState extends State<ExploreScreen> {
     _startupPageMotion = null;
     web.takeStartupHomeSwipe();
     _visibleSwipe.value = null;
-    _incomingHomeAvatar = null;
+    _incomingHome.value = null;
+    _lastHomePage = null;
     _socialOverlayUrl = null;
     _activePanel = null;
     _pendingHomeId = id;
@@ -915,16 +1003,38 @@ class ExploreScreenState extends State<ExploreScreen> {
   final _homeNeighbor = PrivateHomeNeighbor();
   final _homePrivateCards = <String, AvatarData>{};
   final _homePagesKey = GlobalKey<AvatarMediaPagesState>();
+  AvatarMediaPagesState? get previewWheelPager {
+    if (!mounted ||
+        !widget.deferHomeSwipeHandoff ||
+        !_homeSwipeAttached ||
+        memberDirectory == null ||
+        _pendingHomeId != null ||
+        _privateOpen ||
+        _activePanel != null ||
+        _searchOpen ||
+        liveVoiceChat ||
+        !TickerMode.valuesOf(context).enabled ||
+        ModalRoute.isCurrentOf(context) != true) {
+      return null;
+    }
+    return _homePagesKey.currentState;
+  }
+
   final _homeToolbarKey = GlobalKey();
   final _warmedCaptions = <String, ({FeedHeroLease lease, AvatarData row})>{};
-  final _visibleSwipe = ValueNotifier<({String from, String to})?>(null);
+  final _visibleSwipe = _VisibleSwipe();
 
   void _refreshSwipeCaption(String id) {
     if (_visibleSwipe.value?.to != id) return;
     // A grant can finish during build, after the pager has already reported
     // this card as visible. Read the current grant again on the next build.
     scheduleMicrotask(() {
-      if (mounted && _visibleSwipe.value?.to == id) setState(() {});
+      if (!mounted || _visibleSwipe.value?.to != id) return;
+      if (_signedIn && widget.inHomeNavigation && web.checksHomeWheelFrame) {
+        _visibleSwipe.refreshActions();
+      } else {
+        setState(() {});
+      }
     });
   }
 
@@ -1046,10 +1156,28 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   // PageController für persistente Scroll-Position
   late PageController _pageController;
-  String? _incomingHomeAvatar;
+  final _incomingHome = ValueNotifier<String?>(null);
+  String? get _incomingHomeAvatar => _incomingHome.value;
+  double? _lastHomePage;
   VoidCallback? _unbindHomeReload;
 
   String? _visibleHomePageId;
+  String? _homeEntryId;
+  bool _homeTabActive = false;
+  bool get _isHomeFeed =>
+      !widget.publicEntry && (widget.inHomeNavigation || !_signedIn);
+
+  void restartHomeAtCurrentCard() {
+    if (!_isHomeFeed || _pendingHomeId != null || _currentAvatarId == null) {
+      return;
+    }
+    _homePagesKey.currentState?.alignToPage(_currentPageIndex);
+    setState(() {
+      _homeEntryId = _currentAvatarId;
+      _startupPageMotion = null;
+    });
+  }
+
   ValueNotifier<bool>? _movingPages;
 
   // Keep the slots under the pointer stable while new neighbours arrive.
@@ -1176,11 +1304,23 @@ class ExploreScreenState extends State<ExploreScreen> {
     }
     final page = _pageController.page;
     if (page == null) return;
-    final next = page > _currentPageIndex ? page.ceil() : page.floor();
+    final last = _lastHomePage ?? _currentPageIndex.toDouble();
+    _lastHomePage = page;
+    if (page == last) return;
+    final keepPreview =
+        widget.inHomeNavigation &&
+        !widget.publicEntry &&
+        web.checksHomeWheelFrame &&
+        _signedIn;
+    final next = homeSwipePreviewPage(
+      page,
+      last,
+      keepPreview ? _currentPageIndex : null,
+    );
     final id = next == _currentPageIndex
         ? null
         : _cachedAvatars.elementAtOrNull(next)?.id;
-    if (id != _incomingHomeAvatar) setState(() => _incomingHomeAvatar = id);
+    _incomingHome.value = id;
   }
 
   StreamSubscription<void>? _startupSwipes;
@@ -1311,6 +1451,7 @@ class ExploreScreenState extends State<ExploreScreen> {
     _accounts?.cancel();
     _favoriteChanges?.cancel();
     _visibleSwipe.dispose();
+    _incomingHome.dispose();
     _pageController.dispose();
     _explorerTimer?.cancel();
     _imageTick.dispose();
@@ -1350,6 +1491,7 @@ class ExploreScreenState extends State<ExploreScreen> {
         when transfer.owner != currentOwnerLogin()) {
       transfer.release();
     }
+    _homeEntryId = null;
     _observedAccount = account;
     if (widget.ownerPreview) {
       _clearProfiles();
@@ -1367,7 +1509,8 @@ class ExploreScreenState extends State<ExploreScreen> {
     }
     final version = ++_accountVersion;
     _forgetListSelection();
-    _incomingHomeAvatar = null;
+    _incomingHome.value = null;
+    _lastHomePage = null;
     _visibleHomePageId = null;
     _visibleSwipe.value = null;
     _warmedCaptions.clear();
@@ -1428,6 +1571,23 @@ class ExploreScreenState extends State<ExploreScreen> {
       }
       _homeNeighbor.select(const [], visible: id);
       _watchPrivateFavorites([id]);
+      if (owner != null && web.hasVideoDisk) {
+        final hint = web.takeHomeDiskHint(_homeLogin(owner), id);
+        if (hint != null) {
+          prepareHomeDiskCheck(
+            owner,
+            id,
+            hint,
+            () =>
+                mounted &&
+                _accountVersion == version &&
+                (_restorePrivateHome ?? _visibleHomePageId) == id &&
+                _homePrivateStorageKey != null &&
+                web.getSessionStorage(_homePrivateStorageKey!) == id &&
+                currentOwnerLogin() == owner,
+          );
+        }
+      }
     }
     _homeOwnerPages?.dispose();
     _homeOwnerPages = null;
@@ -1849,7 +2009,11 @@ class ExploreScreenState extends State<ExploreScreen> {
   }
 
   Future<void> _selectPublicTab(int index) async {
-    if (_openingTab || (index == 0 && !widget.publicEntry)) return;
+    if (_openingTab) return;
+    if (index == 0 && !widget.publicEntry) {
+      restartHomeAtCurrentCard();
+      return;
+    }
     final nav = Navigator.of(context);
     final route = ModalRoute.of(context);
     _openingTab = true;
@@ -1986,9 +2150,19 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final visible =
-        TickerMode.valuesOf(context).enabled &&
-        ModalRoute.isCurrentOf(context) != false;
+    final tabActive = TickerMode.valuesOf(context).enabled;
+    final visible = tabActive && ModalRoute.isCurrentOf(context) != false;
+    if (_isHomeFeed) {
+      // Rebase once on entry, never while swiping through the deck.
+      if (tabActive && !_homeTabActive) {
+        _homeEntryId =
+            _pendingHomeId ??
+            _restorePrivateHome ??
+            _currentAvatarId ??
+            _restoreAvatarId;
+      }
+      _homeTabActive = tabActive;
+    }
     // The tab stack owns one bounded Home window for this login. Changing tabs
     // pauses the foreground player but keeps the confirmed neighbours available.
     final prepareMedia =
@@ -2210,6 +2384,12 @@ class ExploreScreenState extends State<ExploreScreen> {
               _restoreAvatarId ??
               directoryRows.firstOrNull?.id ??
               ownerIds.firstOrNull;
+          final entry =
+              _pendingHomeId ??
+              _restorePrivateHome ??
+              _homeEntryId ??
+              _restoreAvatarId ??
+              _currentAvatarId;
           final prefix = {...published, ...listed, ...ownerIds};
           final inPrefix = prefix.contains(selected);
           final publicAhead = inPrefix && selected != null
@@ -2237,12 +2417,19 @@ class ExploreScreenState extends State<ExploreScreen> {
             window.candidates,
             selected,
             preferPrevious: web.checksHomeWheelFrame,
+            entry: entry,
           ).toList();
           _homeNeighbor.select(
             prepareMedia && web.supportsPrivateGallerySurface
                 ? nearby
                 : const [],
             visible: prepareMedia ? selected : null,
+            retain: prepareMedia && web.checksHomeWheelFrame
+                ? homeRetained(
+                    _cachedAvatars,
+                    _currentPageIndex,
+                  ).map((row) => row.id)
+                : const [],
           );
           _watchPrivateFavorites(
             {
@@ -2320,10 +2507,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                 : window.reachable,
             _homePrivateCards,
           );
-          final ordered = _stableHomeOrder(combined);
-          avatars = listEquals(ordered, _cachedAvatars)
-              ? _cachedAvatars
-              : ordered;
+          avatars = combined;
           if (visible && avatars.isEmpty) {
             final checkingOwned = owned.any(
               (id) => _favoriteAccess[id] == null,
@@ -2351,7 +2535,9 @@ class ExploreScreenState extends State<ExploreScreen> {
             widget.inHomeNavigation &&
             avatars.isNotEmpty &&
             _guestVisit?.memberHome == true) {
-          final swipe = web.takeStartupHomeSwipe();
+          final swipe = web.takeStartupHomeSwipe(
+            wheelOnly: widget.deferHomeSwipeHandoff,
+          );
           if (swipe != null) {
             final previous = _startupPageMotion;
             final origin =
@@ -2387,14 +2573,34 @@ class ExploreScreenState extends State<ExploreScreen> {
         } else {
           requested = null;
         }
-        if (!identical(avatars, _cachedAvatars) || requested != null) {
-          final previousId =
+        final previousId =
+            requested ??
+            _currentAvatarId ??
+            _restoreAvatarId ??
+            (_guestVisit == null
+                ? null
+                : web.guestFeedSelected(_guestVisit!.browserScope));
+        // The HTML startup gesture and browser selection can resolve later
+        // than the directory. Use that actual card as the first page.
+        if (_isHomeFeed && avatars.isNotEmpty) {
+          final entry =
               requested ??
-              _currentAvatarId ??
-              _restoreAvatarId ??
-              (_guestVisit == null
-                  ? null
-                  : web.guestFeedSelected(_guestVisit!.browserScope));
+              (_currentAvatarId == null ? previousId : null) ??
+              _homeEntryId ??
+              previousId;
+          if (entry != null && avatars.any((row) => row.id == entry)) {
+            _homeEntryId = entry;
+          } else {
+            _homeEntryId = avatars.first.id;
+          }
+          final ordered = _stableHomeOrder(
+            homeEntryFirst(avatars, _homeEntryId, (row) => row.id),
+          );
+          avatars = listEquals(ordered, _cachedAvatars)
+              ? _cachedAvatars
+              : ordered;
+        }
+        if (!identical(avatars, _cachedAvatars) || requested != null) {
           final restoring = _restoreAvatarId != null;
           _cachedAvatars = avatars;
           _restoreAvatarId = null;
@@ -2412,9 +2618,11 @@ class ExploreScreenState extends State<ExploreScreen> {
             _currentPageIndex = 0;
           } else {
             final found = avatars.indexWhere((a) => a.id == previousId);
-            final target = found < 0
-                ? _currentPageIndex.clamp(0, avatars.length - 1)
-                : found;
+            final target = found >= 0
+                ? found
+                : _isHomeFeed && _currentAvatarId == null
+                ? 0
+                : _currentPageIndex.clamp(0, avatars.length - 1);
             final reposition =
                 restoring ||
                 requested != null ||
@@ -2519,6 +2727,24 @@ class ExploreScreenState extends State<ExploreScreen> {
                 )
               : upcomingFeedHeroes(avatars, _currentPageIndex);
           final next = neighbors.where((row) => !awaitingGallery(row));
+          // Only the merged deck knows where private cards occur. Hand the
+          // public reader the public subset of these exact three positions.
+          if (visible &&
+              widget.inHomeNavigation &&
+              _signedIn &&
+              web.checksHomeWheelFrame) {
+            final viewer = currentOwnerLogin();
+            if (viewer != null && viewer.login != null) {
+              web.setHomeVideoWindow(
+                _homeLogin(viewer),
+                current.isPublic == true ? current.id : '',
+                [
+                  for (final row in next)
+                    if (row.isPublic == true) row.id,
+                ],
+              );
+            }
+          }
           if (visible && _privateSwipeMedia.containsKey(current.id)) {
             _adoptPreparedPrivate(current.id);
           }
@@ -2670,6 +2896,18 @@ class ExploreScreenState extends State<ExploreScreen> {
                       : null;
                 },
           paintWheelNeighbors: homeWheel,
+          homeWheelInput: personalHome,
+          nativeHomeScroll:
+              personalHome &&
+              visible &&
+              !_privateOpen &&
+              !_searchOpen &&
+              _activePanel == null &&
+              _socialOverlayUrl == null &&
+              !liveVoiceChat &&
+              web.supportsHomeScrollEnd,
+          wheelPhase: personalHome ? web.homeInputPhase : web.avatarWheelPhase,
+          atHomeEntry: _isHomeFeed && current.id == _homeEntryId,
           cancelWheelPreview: homeViewer == null
               ? web.cancelGuestWheel
               : _cancelHomeWheel,
@@ -2697,6 +2935,13 @@ class ExploreScreenState extends State<ExploreScreen> {
                       final proof = galleryProof(row);
                       if (proof == null)
                         return (identity: identity, ready: false);
+                      if (_homeMedia.hasFrame(
+                        wheelOwner!,
+                        row.id,
+                        _homePrivatePhotos(row.id),
+                      )) {
+                        return (identity: identity, ready: true);
+                      }
                       final entry = _privateSwipeMedia[row.id];
                       final prepared = entry?.lease.active == true
                           ? entry!.medium
@@ -2779,7 +3024,8 @@ class ExploreScreenState extends State<ExploreScreen> {
                 }
               : null,
           scrollable: !_privateOpen,
-          awaitingPreviousPage: personalHome && awaitingHomeNeighbors,
+          awaitingPreviousPage:
+              personalHome && _homeEntryId == null && awaitingHomeNeighbors,
           awaitingNextPage:
               personalHome &&
               (awaitingHomeNeighbors || _publicProfiles.hasMore),
@@ -2790,13 +3036,15 @@ class ExploreScreenState extends State<ExploreScreen> {
               !personalHome ||
                   !kIsWeb ||
                   !visible ||
+                  (widget.deferHomeSwipeHandoff && homeViewer == null) ||
                   (_homeSwipeAttached && _startupPageMotion == null)
               ? null
               : () {
                   if (!_homeSwipeAttached &&
                       (avatars.length > 1 || !awaitingHomeNeighbors)) {
-                    web.releaseStartupHomeSwipeCapture();
-                    _homeSwipeAttached = true;
+                    _homeSwipeAttached = web.releaseStartupHomeSwipeCapture(
+                      wheelOnly: widget.deferHomeSwipeHandoff,
+                    );
                   }
                   final motion = _startupPageMotion;
                   if (motion == null || motion.origin != current.id)
@@ -2829,7 +3077,8 @@ class ExploreScreenState extends State<ExploreScreen> {
               return;
             }
             _restorePrivateHome = null;
-            _incomingHomeAvatar = null;
+            _incomingHome.value = null;
+            _lastHomePage = null;
             _currentPageIndex = index; // Position speichern
             _visibleSwipe.value = null;
             final avatarId = _cachedAvatars[index].id;
@@ -2880,12 +3129,18 @@ class ExploreScreenState extends State<ExploreScreen> {
           },
           itemBuilder: (context, index) {
             final avatar = avatars[index];
-            return avatar.id == current.id
+            Widget preview(BuildContext context) => avatar.id == current.id
                 ? currentBody
                 : directoryGallery(avatar)
                 ? _privateSwipePreview(avatar.id) ??
                       const ColoredBox(color: Colors.black)
                 : _buildAvatarPage(avatar).body;
+            if (!kIsWeb || !_isHomeFeed) return preview(context);
+            return _HomeNeighborPreview(
+              id: avatar.id,
+              incoming: _incomingHome,
+              builder: preview,
+            );
           },
         );
         if (directoryGallery(current)) {
@@ -3210,6 +3465,13 @@ class ExploreScreenState extends State<ExploreScreen> {
         : null,
     ownerPortrait: _privateOwnerPortrait(id),
     homePhotos: _homePrivatePhotos(id),
+    homeMedia:
+        pages != null &&
+            widget.inHomeNavigation &&
+            _signedIn &&
+            web.checksHomeWheelFrame
+        ? _homeMedia
+        : null,
     onHomeContentReady: () => _homeContentReady(id),
     onMemberMode: (avatar, target, scope) =>
         _toggleFeedHero(avatar, targetPhotos: target, grantScope: scope),

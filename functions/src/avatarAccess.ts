@@ -6,6 +6,7 @@ import {createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual} from 'cryp
 import {promisify} from 'util';
 import {validMediaId, mediaKey} from './mediaPricing';
 import {storageObjectPath} from './mediaDeletion';
+import {privateHeroPoster} from './heroPoster';
 import {accountDeletionPending,activeAccountOwners} from './stripeAccountOwner';
 
 type Doc = FirebaseFirestore.DocumentSnapshot;
@@ -111,16 +112,20 @@ async function socialLinks(tx:Tx,avatar:Doc,provider?:unknown) {
 function label(avatar:Doc) {
   return avatar.get('nickname') || avatar.get('firstName') || 'Avatar';
 }
+function hasProfilePhoto(avatar: Doc): boolean {
+  const photo = avatar.get('avatarImageUrl'), images = avatar.get('imageUrls');
+  return (typeof photo === 'string' && !!photo.trim()) ||
+    (Array.isArray(images) && typeof images[0] === 'string' && !!images[0].trim());
+}
+
 export function guestGalleryCandidate(avatar: Doc): boolean {
   if (!avatar.exists || avatar.get('deleting') || !validMediaId(avatar.get('userId'))) return false;
   const visibility = avatar.get('isPublic');
   // The creation wizard saves an unfinished document before the first photo.
   if (visibility != null) return visibility === false;
-  const photo = avatar.get('avatarImageUrl'), images = avatar.get('imageUrls');
   // Legacy drafts have no visibility decision. Only the cover slot is
   // published, matching visibleMedia and passwordlessFeed in the rules.
-  return (typeof photo === 'string' && !!photo.trim()) ||
-    (Array.isArray(images) && typeof images[0] === 'string' && !!images[0].trim());
+  return hasProfilePhoto(avatar);
 }
 
 export function allowsPasswordlessAvatarAccess(avatar: Doc, credential: Doc) {
@@ -251,6 +256,7 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
   const signal=ref.collection('accessState').doc('current');
   const password=data.password;
   if (password!==undefined && (typeof password!=='string' || Buffer.byteLength(password)>1024)) throw invalid();
+  let hero:string|undefined;
   const result=await db.runTransaction(async tx=>{
     const avatar=await tx.get(ref);
     if (!avatar.exists || avatar.get('deleting') || !validMediaId(avatar.get('userId'))) return {state:'missing'};
@@ -265,6 +271,9 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
       if (!auth || avatar.get('userId') !== auth.uid ||
           (await tx.get(db.doc('accountErasures/'+auth.uid))).exists) throw denied();
       if (typeof data.visible !== 'boolean') throw invalid();
+      if (data.visible && !hasProfilePhoto(avatar)) {
+        throw new HttpsError('failed-precondition', 'A profile photo is required.');
+      }
       if (avatar.get('isPublic') !== data.visible) {
         const previous = avatar.get('publicationEpoch');
         const epoch = Math.max(Date.now(), Number.isSafeInteger(previous) ? previous + 1 : 0);
@@ -288,6 +297,7 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
         if (data.accessVersion !== version) throw denied();
         return selectedMedium(media, data.key);
       }
+      hero = avatar.get('training.heroVideoUrl');
       return {state:'granted', guest:true, isOwner:false, version, name:guestGalleryName(avatar),
         bio:avatar.get('shortBio') || '', greeting:avatar.get('greetingText') || '',
         media:media.map(({key,type}) => ({key,type}))};
@@ -358,6 +368,7 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
     if (action === 'open' && data.statusOnly === true) return {state:'granted',...(passwordless && {passwordless:true})};
     const media=visibleMedia(avatar);
     if(action==='media') return selectedMedium(media, data.key, version);
+    hero = avatar.get('training.heroVideoUrl');
     const gallery = {state:'granted' as const,name:passwordless && !owner ? guestGalleryName(avatar) : label(avatar),
       bio:avatar.get('shortBio')||'',greeting:avatar.get('greetingText')||'',
       media:media.map(({key,type})=>({key,type})),version,isOwner:owner,...(passwordless && {passwordless:true})};
@@ -377,11 +388,17 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
     }
     return gallery;
   });
-  if (result.state === 'verify' && result.gallery && result.path) {
-    const [meta] = await admin.storage().bucket().file(result.path).getMetadata();
-    return String(meta.generation) === data.knownGeneration
-      ? {...result.gallery, confirmedKey:result.key, generation:String(meta.generation)}
-      : result.gallery;
+  const gallery = result.state === 'verify' ? result.gallery : result.state === 'granted' ? result : null;
+  const clip = gallery?.media?.find((item:{type:string}) => item.type === 'video');
+  if (gallery) {
+    const [file,poster] = await Promise.all([
+      result.state === 'verify' && result.path ? admin.storage().bucket().file(result.path).getMetadata() : undefined,
+      clip && hero ? privateHeroPoster(ref.id,hero).catch(() => undefined) : undefined,
+    ]);
+    if (clip && poster) Object.assign(clip,{poster});
+    return file && result.state === 'verify' && String(file[0].generation) === data.knownGeneration
+      ? {...gallery, confirmedKey:result.key, generation:String(file[0].generation)}
+      : gallery;
   }
   if(result.state==='media' && result.path){
     const file=admin.storage().bucket().file(result.path);

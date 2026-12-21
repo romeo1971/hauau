@@ -1,4 +1,9 @@
 {
+  "avatars.details.videoDeleted": "동영상을 삭제했습니다",
+  "avatars.details.videosDeleted": "선택한 동영상을 삭제했습니다",
+  "avatars.details.imageDeleted": "이미지를 삭제했습니다",
+  "avatars.details.imagesDeleted": "선택한 이미지를 삭제했습니다",
+  "avatars.details.keepPhoto": "아바타에는 프로필 사진이 한 장 이상 필요합니다.",
   "payment.cards": "저장된 카드",
   "payment.hint": "선택 사항으로 카드 정보를 다시 입력하지 않고 빠르게 결제할 수 있습니다",
   "payment.add": "카드 추가",

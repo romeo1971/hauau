@@ -41,6 +41,7 @@ exports.revokeOwnerStorageWrites = revokeOwnerStorageWrites;
 exports.storageUsage = storageUsage;
 exports.reserveHeroReplacement = reserveHeroReplacement;
 const admin = __importStar(require("firebase-admin"));
+const firestore_1 = require("firebase-admin/firestore");
 const https_1 = require("firebase-functions/v2/https");
 const storage_1 = require("firebase-functions/v2/storage");
 const node_crypto_1 = require("node:crypto");
@@ -61,7 +62,6 @@ const store = (uid) => admin.firestore().collection('ownerStorage').doc(uid);
 const hash = (path) => (0, node_crypto_1.createHash)('sha256').update(path).digest('hex');
 const fileRef = (key) => admin.firestore().collection('ownerStorageObjects').doc(key);
 const validId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 512 && !id.includes('/') && id !== '.' && id !== '..';
-const fields = admin.firestore.FieldValue;
 // Storage rules must spend their two document reads on ownership and the
 // permit (or on canonical and legacy ownership). Revoke all copies in the
 // transaction that creates accountErasures/{uid}. Finalization can consume
@@ -84,7 +84,7 @@ async function revokeOwnerStorageWrites(tx, uid) {
         return collect(jobs.select(field), row => {
             var _a;
             if (((_a = row.ref.parent.parent) === null || _a === void 0 ? void 0 : _a.parent.path) === 'avatars' && row.get(field)) {
-                changes.push([row.ref, { [field]: fields.delete() }]);
+                changes.push([row.ref, { [field]: firestore_1.FieldValue.delete() }]);
             }
         });
     }
@@ -93,9 +93,9 @@ async function revokeOwnerStorageWrites(tx, uid) {
             if (row.id === row.get('id') && row.get('deleting') !== true)
                 changes.push([row.ref, { deleting: true }]);
         }),
-        collect(root.collection('reservations').where('writeUntil', '>', admin.firestore.Timestamp.now()).select('writeUntil'), row => {
+        collect(root.collection('reservations').where('writeUntil', '>', firestore_1.Timestamp.now()).select('writeUntil'), row => {
             // Keep quota and token for late finalization and inventory accounting.
-            changes.push([row.ref, { writeUntil: admin.firestore.Timestamp.fromMillis(0) }]);
+            changes.push([row.ref, { writeUntil: firestore_1.Timestamp.fromMillis(0) }]);
         }),
         pending('galleryUploads', 'storagePermit'),
         pending('mediaRevisionJobs', 'storagePermits'),
@@ -151,7 +151,7 @@ async function observeObjects(uid, files) {
             if (!first && (old.get('deleted') || !file.deleted)) {
                 // A replay can also retire a path left by an older deletion handler.
                 if (old.get('deleted') && old.get('path') !== undefined)
-                    tx.update(item, { path: fields.delete() });
+                    tx.update(item, { path: firestore_1.FieldValue.delete() });
                 continue;
             }
             if (old.exists) {
@@ -165,7 +165,7 @@ async function observeObjects(uid, files) {
         }
         for (const [owner, delta] of changes)
             if (delta)
-                tx.set(store(owner), { bytes: fields.increment(delta) }, { merge: true });
+                tx.set(store(owner), { bytes: firestore_1.FieldValue.increment(delta) }, { merge: true });
     });
 }
 async function storageUsage(uid) {
@@ -211,7 +211,7 @@ async function recordObject(event, deleted) {
     if (!deleted && (metadata === null || metadata === void 0 ? void 0 : metadata.profileUpload) === 'pending-v1' &&
         /^users\/[^/]+\/images\/profileImage\/profile_[a-zA-Z0-9]{20}\.jpg$/.test(name)) {
         await admin.firestore().collection('pendingProfileUploads').doc(hash(JSON.stringify([name, String(generation)])))
-            .set({ path: name, generation: String(generation), observedAt: fields.serverTimestamp() });
+            .set({ path: name, generation: String(generation), observedAt: firestore_1.FieldValue.serverTimestamp() });
         return;
     }
     if (!owner)
@@ -250,11 +250,11 @@ async function reserveHeroReplacement(tx, uid, path, size, token) {
         throw new https_1.HttpsError('resource-exhausted', 'Storage quota reached.');
     if (!hold && !additional)
         return;
-    tx.set(holds.doc(key), { path, size, additional, token, uid, ownerUid: uid, issuedAt: fields.serverTimestamp(),
+    tx.set(holds.doc(key), { path, size, additional, token, uid, ownerUid: uid, issuedAt: firestore_1.FieldValue.serverTimestamp(),
         heroReplacement: true, renewedToken: (hold === null || hold === void 0 ? void 0 : hold.get('heroReplacement')) === true,
-        writeUntil: admin.firestore.Timestamp.now(),
+        writeUntil: firestore_1.Timestamp.now(),
         until: Date.now() + 8 * 86400000 });
-    tx.set(root, { reservationRevision: fields.increment(1) }, { merge: true });
+    tx.set(root, { reservationRevision: firestore_1.FieldValue.increment(1) }, { merge: true });
 }
 exports.reserveOwnerStorage = (0, https_1.onCall)({ region: 'us-central1', timeoutSeconds: 300 }, async (req) => {
     var _a, _b, _c, _d, _e;
@@ -324,12 +324,12 @@ exports.reserveOwnerStorage = (0, https_1.onCall)({ region: 'us-central1', timeo
         if (additional > 0 && Number((_c = usage.get('bytes')) !== null && _c !== void 0 ? _c : 0) + reserved + additional > galleryCapacity(usage.data()))
             throw new https_1.HttpsError('resource-exhausted', 'Storage quota reached.');
         const token = (_e = (_d = (hero ? intent === null || intent === void 0 ? void 0 : intent.get('storagePermit.token') : null)) !== null && _d !== void 0 ? _d : prior.get('token')) !== null && _e !== void 0 ? _e : root.collection('tokens').doc().id;
-        const now = Date.now(), writeUntil = admin.firestore.Timestamp.fromMillis(now + 60 * 60 * 1000);
+        const now = Date.now(), writeUntil = firestore_1.Timestamp.fromMillis(now + 60 * 60 * 1000);
         const renewedToken = token === prior.get('token') || (hero && token === (intent === null || intent === void 0 ? void 0 : intent.get('storagePermit.token')));
         tx.set(ref, { path, size, additional, token, uid, ownerUid: uid, renewedToken,
-            issuedAt: fields.serverTimestamp(), writeUntil, until: now + 8 * 86400000 });
+            issuedAt: firestore_1.FieldValue.serverTimestamp(), writeUntil, until: now + 8 * 86400000 });
         // Force conflicting simultaneous reservations for different new files to retry.
-        tx.set(root, { reservationRevision: fields.increment(1) }, { merge: true });
+        tx.set(root, { reservationRevision: firestore_1.FieldValue.increment(1) }, { merge: true });
         if (job) {
             const permit = { path, size, token, writeUntil };
             if (revision)

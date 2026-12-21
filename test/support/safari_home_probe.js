@@ -42,8 +42,12 @@
     const digest=await crypto.subtle.digest('SHA-256',data);
     return Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('');
   }
-  let stopped=false, timer, last=null, lastTime, lastKey, started=0, reloadPending=false, inFlight=0;
-  let passive=false, pendingDirection, reportedKey, motionAtChange=0;
+  let stopped=false, timer, last=null, lastTime, lastKey, started=0, reloadPending=false, inFlight=0, flushPhase;
+  // The four-browser localhost harness includes this probe on the user's
+  // live Home tab. Never synthesize gestures or reloads during a manual run.
+  const manualHome=location.hostname==='localhost' && location.pathname==='/' &&
+    navigator.vendor==='Apple Computer, Inc.' && /Macintosh.*Safari\//.test(navigator.userAgent);
+  let passive=manualHome, pendingDirection, reportedKey, motionAtChange=0;
   const cancel = new AbortController();
   const options = {capture:true,signal:cancel.signal};
   addEventListener('test-neighbor-take',()=>m.neighborTake++,options);
@@ -63,6 +67,7 @@
   }
   async function finish(reason) {
     if (stopped) return;
+    flushPhase?.();
     stopped=true;
     clearInterval(timer);
     cancel.abort();
@@ -140,6 +145,40 @@
     pending.add(promise);
     promise.catch(()=>m.privateUnknown++).finally(()=>pending.delete(promise));
   }
+  // Local timings only. Do not retain account information or response bodies.
+  const timings={login:0,received:0,mounted:0,mediaRequest:0,capture:0,
+    privateSelected:0,privateGrant:0,privateRead:0,videoSaved:0};
+  // Phase fields are milliseconds, not aggregate counts. Match only the
+  // selected private Home card. A neighbour may need its own access check.
+  function selectedScope(scope) {
+    if(!manualHome || stopped)return false;
+    try {
+      const [project,uid,login,id]=JSON.parse(scope);
+      return !!id && id===window.privateHomeAvatar?.() &&
+        JSON.stringify({project,uid,login})===window.memberHomeLogin?.();
+    } catch {return false;}
+  }
+  function selectedRequest(body) {
+    if(!manualHome || stopped || timings.privateSelected)return false;
+    const request=payload(body);
+    if(!request?.videoCache || request.offset || !request.avatarId ||
+        request.avatarId!==window.privateHomeAvatar?.())return false;
+    timings.privateSelected=Math.round(performance.now());
+    return true;
+  }
+  function receivedMedia(){timings.privateGrant=Math.round(performance.now());}
+  const promotion=/^https:\/\/us-central1-hauau-dev\.cloudfunctions\.net\/promotionAction(?:\?|$)/;
+  const roleRequests=new WeakSet();
+  function trackRole(body) {
+    if(!manualHome || stopped || timings.login)return false;
+    try {
+      if(ArrayBuffer.isView(body) || body instanceof ArrayBuffer)body=new TextDecoder().decode(body);
+      if(JSON.parse(body)?.data?.action!=='role')return false;
+      timings.login=Math.round(performance.now());
+      return true;
+    } catch {return false;}
+  }
+  function receivedRole(){timings.received=Math.round(performance.now());}
   const originalFetch=window.fetch;
   const measuredFetch=window.fetch=function(input,...args){
     const measure=!stopped && api.test(input?.url || input);
@@ -149,6 +188,9 @@
       try {body=args[0]?.body ?? input.clone().text().catch(()=>null);} catch {}
     }
     const res=originalFetch.call(this,input,...args);
+    if(manualHome && promotion.test(input?.url || input) && trackRole(args[0]?.body))
+      res.then(receivedRole,()=>{});
+    if(measure && selectedRequest(body))res.then(receivedMedia,()=>{});
     if (measure) observe(res.then(response=>response.clone().json())
       .then(async value=>mediaResult(value,payload(await body),viewer)));
     return res;
@@ -156,13 +198,17 @@
   const tracked=new WeakSet();
   const open=XMLHttpRequest.prototype.open;
   const measuredOpen=XMLHttpRequest.prototype.open=function(method,url,...args){
+    if(manualHome && promotion.test(url))roleRequests.add(this);
+    else roleRequests.delete(this);
     if (!stopped && api.test(url)) tracked.add(this);
     else tracked.delete(this);
     return open.call(this,method,url,...args);
   };
   const send=XMLHttpRequest.prototype.send;
   const measuredSend=XMLHttpRequest.prototype.send=function(body){
+    if(roleRequests.has(this) && trackRole(body))this.addEventListener('load',receivedRole,{once:true});
     if (tracked.has(this)) {
+      if(selectedRequest(body))this.addEventListener('load',receivedMedia,{once:true});
       inFlight++;
       const viewer=window.memberHomeLogin?.(),request=payload(body);
       this.addEventListener('loadend',()=>{
@@ -255,7 +301,7 @@
     m.private=m.public=m.photo=0;
     if (!v || v.readyState<2 || !v.videoWidth || v.seeking) {
       const photo=m.signed && [...document.images].find(img=>img.naturalWidth &&
-        !img.hasAttribute('data-video-frame') && centered(img));
+        !img.hasAttribute('data-video-frame') && !img.hasAttribute('data-private-poster') && centered(img));
       const selected=photo && (privateId || sessionStorage.getItem('hauau.home.private.'+window.memberHomeLogin()+'.public'));
       if (selected) {
         m.photo=1;
@@ -346,12 +392,201 @@
     }
   }
   const resetHooks=[];
+  if (manualHome) {
+    // Separate numeric phase records from the existing cumulative samples.
+    // No target ids, source addresses, account data or pixels are sent.
+    const trace={wheels:0,queued:0,steps:0,ready:0,empty:0,switch:0,first:0,flutter:0,initial:0};
+    // The aggregate ticket counter concerns neighbours only. In a phase
+    // record, check for the current card's handoff before startup consumes it.
+    trace.ticket=Number(!!sessionStorage.getItem('hauau.privateGallery.videoTransfer.v1'));
+    // Phase timings only. The HTTP request itself is timed by selectedRequest.
+    // Observe the synchronous handoff even if Dart is quicker than IndexedDB.
+    addEventListener('hauau-avatar-viewer',()=>{
+      if(!window.privateHomeAvatar?.() || !window.hauauAvatarViewer?.())return;
+      trace.firstActive ||= Math.round(performance.now());
+      const prepare=window.hauauPrepareHomeMedia;
+      trace.readCandidate ??= Number(!!window.hauauTakeHomeDiskHint);
+      if(!prepare || prepare.probe)return;
+      const wrapped=function(...args){
+        trace.privateKeyed=Math.round(performance.now());
+        const pending=prepare.apply(this,args);
+        const take=window.hauauTakeHomeMedia;
+        if(!take || stopped)return pending;
+        const claim=function(...args){
+          const result=take.apply(this,args);
+          if(result)trace.privateSame=Math.round(performance.now());
+          else trace.readMissing=Math.round(performance.now());
+          return result;
+        };
+        window.hauauTakeHomeMedia=claim;
+        resetHooks.push(()=>{if(window.hauauTakeHomeMedia===claim)window.hauauTakeHomeMedia=take;});
+        return pending;
+      };
+      wrapped.probe=true;
+      window.hauauPrepareHomeMedia=wrapped;
+      resetHooks.push(()=>{if(window.hauauPrepareHomeMedia===wrapped)window.hauauPrepareHomeMedia=prepare;});
+    },options);
+    let previous, flush, settled, reportedDelay=false;
+    // Count distinct intermediate positions of the outgoing player, not
+    // wheel packets. DOM geometry cannot prove WebKit composited each frame.
+    let sampled, priorY, expires=0, animation=0, previousTick=0;
+    trace.raf=trace.gap=trace.drags=0;
+    const observeMotion=now=>{
+      animation=0;
+      if(stopped || document.hidden || now>expires){previousTick=0;return;}
+      if(previousTick)trace.gap=Math.max(trace.gap,Math.round(now-previousTick));
+      previousTick=now;
+      if(sampled!==last){sampled=last;priorY=undefined;}
+      if(sampled?.isConnected){
+        const {top,height}=sampled.getBoundingClientRect();
+        if(height>80 && priorY!==undefined && Math.abs(top-priorY)>1 &&
+           Math.abs(top-priorY)<height*.85){
+          trace.raf++;
+          trace.action ||= Math.round(now); // first intermediate position
+        }
+        priorY=top;
+      }
+      animation=requestAnimationFrame(observeMotion);
+    };
+    resetHooks.push(()=>{if(animation)cancelAnimationFrame(animation);});
+    const phase=()=>{
+      if(stopped)return;
+      const body=JSON.stringify({...trace,...timings,event:'phase',ms:Math.round(performance.now()),
+        cover:Number(!!document.getElementById('home-start')),moving:m.moving,dark:m.dark});
+      fetch('PROBE_RECEIVER',{method:'POST',credentials:'omit',referrerPolicy:'no-referrer',body,keepalive:true}).catch(()=>{});
+    };
+    flushPhase=phase;
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)phase();},options);
+    // The local receiver permits only fixed integer counters. In a phase
+    // record pixels = callback time, progress = mediaTime in ms, color =
+    // expectedDisplayTime, still = loaded poster in a visible slot, all ms.
+    // A compositor submission is distinct from the card accepting the frame.
+    function observeSlot(slot,scope) {
+      let watched, handle, poster;
+      const current=()=>!stopped && selectedScope(scope) && slot.isConnected;
+      const inspect=()=>{
+        const image=slot.querySelector('img[data-private-poster]');
+        if(image && image!==poster){
+          poster=image;
+          const visible=()=>{
+            if(current() && image.parentNode===slot && image.naturalWidth && centered(image))
+              trace.still ||= Math.round(performance.now());
+          };
+          if(image.complete)visible();
+          else image.addEventListener('load',visible,{once:true,signal:cancel.signal});
+        }
+        const video=slot.querySelector('video');
+        if(!video?.requestVideoFrameCallback || watched===video || trace.pixels)return;
+        if(handle!=null)watched.cancelVideoFrameCallback?.(handle);
+        watched=video;
+        handle=video.requestVideoFrameCallback((now,{mediaTime,expectedDisplayTime})=>{
+          if(!current() || watched!==video || video.parentNode!==slot)return;
+          handle=null;
+          trace.pixels=Math.round(now);
+          if(Number.isFinite(mediaTime) && mediaTime>=0)trace.progress=Math.round(mediaTime*1000);
+          if(Number.isFinite(expectedDisplayTime) && expectedDisplayTime>=0)trace.color=Math.round(expectedDisplayTime);
+          queueMicrotask(phase);
+        });
+      };
+      const changes=new MutationObserver(inspect);
+      changes.observe(slot,{childList:true});
+      inspect();
+      const stop=()=>{
+        changes.disconnect();
+        if(handle!=null)watched?.cancelVideoFrameCallback?.(handle);
+        handle=null;
+      };
+      const limit=setTimeout(stop,5000);
+      resetHooks.push(()=>{clearTimeout(limit);stop();});
+    }
+    addEventListener('wheel',e=>{
+      if(!e.isTrusted || !e.deltaY || e.ctrlKey)return;
+      trace.wheels++;
+      expires=performance.now()+1650;
+      if(!animation){trace.drags++;animation=requestAnimationFrame(observeMotion);}
+      trace.first ||= Math.round(performance.now());
+      clearTimeout(flush);
+      clearTimeout(settled);
+      flush=setTimeout(phase,180);
+      settled=setTimeout(phase,3300);
+    },options);
+    addEventListener('hauau-home-swipe',()=>trace.queued++,options);
+    const tick=setInterval(()=>{
+      if(document.hidden)return;
+      const now=Math.round(performance.now());
+      if(!timings.mounted && document.querySelector('video'))timings.mounted=now;
+      if(m.mediaRequest)timings.mediaRequest ||= now;
+      if(document.documentElement.hasAttribute('data-home-swipe-start'))timings.capture=now;
+      if(!trace.initial && now>=1000 && !reportedDelay){reportedDelay=true;phase();}
+      if(m.flutter || document.querySelector('flutter-view'))trace.flutter ||= Math.round(performance.now());
+      if(lastKey && canMeasure && m.moving-motionAtChange>=2 && previous!==lastKey){
+        if(previous)trace.switch++;
+        previous=lastKey;
+        trace.initial ||= Math.round(performance.now());
+        phase();
+      }
+      const gallery=window.hauauPrivateGalleryStart;
+      // mounted samples ANY video, including a neighbour. For the selected
+      // video record the actual mount call and its first accepted frame.
+      const mount=gallery?.mount;
+      if(mount && !mount.probe && !trace.visible){
+        const bind=function(...args){
+          const [slot,scope]=args;
+          const video=args[5], onFrame=args[9], active=args[12], homeSlot=args[15];
+          if(!trace.privateFirst && video && active && selectedScope(scope) && typeof onFrame==='function'){
+            trace.privateFirst ||= Math.round(performance.now());
+            observeSlot(slot,scope);
+            trace.privateReload=Number(!!homeSlot);
+            trace.readyState=Number(slot.isConnected && slot.clientWidth>0 && slot.clientHeight>0);
+            args[9]=function(...values){
+              if(!stopped && selectedScope(scope)){
+                trace.visible ||= Math.round(performance.now());
+                queueMicrotask(phase);
+              }
+              return onFrame.apply(this,values);
+            };
+          }
+          return mount.apply(this,args);
+        };
+        bind.probe=true;
+        gallery.mount=bind;
+        resetHooks.push(()=>{if(gallery.mount===bind)gallery.mount=mount;});
+      }
+      const take=gallery?.takeNeighbor;
+      if(take && !take.probe){
+        const hook=async function(...args){
+          const selected=args[1]===window.privateHomeAvatar?.();
+          const start=performance.now();
+          try{return await take.apply(this,args);}
+          finally{if(selected)trace.privateGap=Math.round(performance.now()-start);}
+        };
+        hook.probe=true;
+        gallery.takeNeighbor=hook;
+        resetHooks.push(()=>{if(gallery.takeNeighbor===hook)gallery.takeNeighbor=take;});
+      }
+      const check=window.hauauHomeWheelReady;
+      if(!check || check.probe)return;
+      const wrapped=function(...args){
+        const result=check.apply(this,args);
+        trace.steps++;
+        if(result===true)trace.ready++;
+        if(result==null)trace.empty++;
+        return result;
+      };
+      wrapped.probe=true;
+      window.hauauHomeWheelReady=wrapped;
+      resetHooks.push(()=>{if(window.hauauHomeWheelReady===wrapped)window.hauauHomeWheelReady=check;});
+    },100);
+    resetHooks.push(()=>{clearInterval(tick);clearTimeout(flush);clearTimeout(settled);});
+  }
   function hooks() {
     if (window.hauauPrivateGalleryFile && !window.hauauPrivateGalleryFile.probe) {
       const read=window.hauauPrivateGalleryFile;
       const wrapped=window.hauauPrivateGalleryFile=async function(...args) {
         const reply=await read.apply(this,args);
         if (args[3]?.startsWith('video/') && args[4]?.length && !args[6]) {
+          if(reply && selectedScope(args[0]))
+            timings.videoSaved ||= Math.round(performance.now());
           if (reply) m.videoSaved++;
           else m.videoMiss++;
         } else if (args[5] && reply && JSON.parse(reply).mime?.startsWith('video/')) m.sharedVideoHit++;
@@ -376,6 +611,8 @@
       const read=window.hauauVideoRead;
       window.hauauVideoRead=async function(...args) {
         const bytes=await read.apply(this,args);
+        if(bytes?.length && selectedScope(args[0]))
+          timings.privateRead ||= Math.round(performance.now());
         if(bytes?.length)m.privateRead++;
         else m.privateReadsMiss++;
         return bytes;

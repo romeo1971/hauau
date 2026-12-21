@@ -50,15 +50,17 @@ service cloud.firestore {
     function liveFeed(id) {
       return publiclyAvailable(get(/databases/$(db)/documents/avatars/$(id)).data);
     }
+    function hasProfilePhoto(avatar) {
+      let images = avatar.get('imageUrls', []);
+      return (avatar.get('avatarImageUrl','') is string && avatar.get('avatarImageUrl','').matches('.*[^\\s].*')) ||
+        (images is list && images.size() > 0 && images[0] is string && images[0].matches('.*[^\\s].*'));
+    }
     function passwordlessFeed(id) {
       let avatar = get(/databases/$(db)/documents/avatars/$(id)).data;
       let password = /databases/$(db)/documents/avatars/$(id)/privateAccess/password;
-      let images = avatar.get('imageUrls', []);
       return avatar.get('userId','') is string && avatar.userId.size() > 0
         && !avatar.get('deleting',false)
-        && (avatar.get('isPublic',null) == false || (avatar.get('isPublic',null) == null &&
-          ((avatar.get('avatarImageUrl','') is string && avatar.get('avatarImageUrl','').matches('.*[^\\s].*')) ||
-            (images is list && images.size() > 0 && images[0] is string && images[0].matches('.*[^\\s].*')))))
+        && (avatar.get('isPublic',null) == false || (avatar.get('isPublic',null) == null && hasProfilePhoto(avatar)))
         && (!exists(password) || get(password).data.get('hash',null) == null);
     }
     function currentPrivateGrant(id) {
@@ -458,6 +460,7 @@ service cloud.firestore {
         && (!('audioUrls' in request.resource.data) || request.resource.data.audioUrls is list)
         && (!('writtenTexts' in request.resource.data) || request.resource.data.writtenTexts is list)
         && (!('isPublic' in request.resource.data) || request.resource.data.isPublic is bool)
+        && (request.resource.data.get('isPublic',false) != true || hasProfilePhoto(request.resource.data))
         && (!('training' in request.resource.data) || request.resource.data.training is map);
 
       allow get, list: if isOwner(resource.data);
@@ -465,6 +468,9 @@ service cloud.firestore {
       allow update: if isOwner(resource.data)
           && !resource.data.get('deleting', false)
           && validGlobalPriceUpdate()
+          // A draft may start empty. Once set, its last photo can only be replaced.
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['avatarImageUrl','imageUrls'])
+              || !hasProfilePhoto(resource.data) || hasProfilePhoto(request.resource.data))
           // avatarAccess changes visibility, epoch and directory revision together.
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
             'isPublic','publicationEpoch','deleting','deletionReceipt','buyerCopiesConfirmed','publishedCircleCount','ghostGallery'])

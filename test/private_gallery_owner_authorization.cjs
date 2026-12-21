@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const script = fs.readFileSync(require.resolve('../web/private-gallery-authorization.js'), 'utf8');
+const posterScript = fs.readFileSync(require.resolve('../web/owner-video-poster.js'), 'utf8');
 const options = {projectId:'demo', appId:'owner-test', storageBucket:'demo.test'};
 const id = 'private', uid = 'owner', version = 'v3', generation = '21';
 const scope = JSON.stringify([options.projectId, uid, 1000, id, version]);
@@ -33,7 +34,11 @@ function ownerFixture() {
     return () => accounts.delete(fn);
   }};
   const document = name => ({
-    collection: collection => ({doc: part => document(name+'/'+collection+'/'+part)}),
+    collection: collection => ({doc: part => document(name+'/'+collection+'/'+part),
+      where: (field,op,value) => ({limit:count=>({get:async options=>{
+        calls.gets.push([name,collection,field,op,value,count,options.source]);
+        return {size:1,docs:[{id:'one',metadata:state.posterMetadata || confirmed,data:()=>state.movie}]};
+      }})})}),
     async get() {
       calls.gets.push(name);
       throw new Error('one-shot document read');
@@ -87,7 +92,7 @@ function ownerFixture() {
     setTimeout(fn,delay) { timers.set(fn,delay); return fn; },
     clearTimeout(id) { timers.delete(id); }
   };
-  vm.runInNewContext(script,{self,firebase:{initializeApp:()=>app},importScripts(){},crypto:webcrypto,TextEncoder,...clock});
+  vm.runInNewContext(posterScript+'\n'+script,{self,URL,firebase:{initializeApp:()=>app},importScripts(){},crypto:webcrypto,TextEncoder,...clock});
   const newGuard = () => self.hauauGalleryAuthorization({scope,options,sdk:'12.0.0'});
   const guard = newGuard();
   const results = [];
@@ -109,6 +114,29 @@ function ownerFixture() {
 
 const navigationVideo = () => ({
   state:'granted',version,confirmedKey:key,generation,media:[{key,type:'video'}],
+});
+
+test('only a confirmed owner video receives its own stored thumbnail', async () => {
+  const sourceUrl = url('videos/one_clip.mp4');
+  const thumbUrl = 'https://storage.googleapis.com/'+options.storageBucket+'/'+path('videos/thumbs/one_uuid.jpg');
+  const videoKey = digest([path('videos/one_clip.mp4')]);
+  for (const mode of ['current','changed','unconfirmed','another upload']) {
+    const {guard,state,emit,calls} = ownerFixture();
+    state.row.training.heroVideoUrl = sourceUrl;
+    state.movie = {url:sourceUrl,thumbUrl};
+    if (mode === 'changed') state.movie.url += '.new';
+    if (mode === 'unconfirmed') state.posterMetadata = {fromCache:true};
+    if (mode === 'another upload') state.movie.thumbUrl = thumbUrl.replace('one_', 'other_');
+    let profile;
+    await guard.resume(videoKey,generation,value=>{profile=value;},false,true);
+    assert.equal(profile,undefined);
+    emit('source',source);
+    emit('member',{});
+    assert.equal(profile.media.find(m=>m.key===videoKey).poster,mode === 'current' ? thumbUrl : undefined);
+    assert.deepEqual(calls.gets,[['avatars/'+id,'videos','url','==',sourceUrl,2,'server']]);
+    emit('member',{blocked:true});
+    assert.equal(profile,null);
+  }
 });
 
 test('only the live owner guard exposes the confirmed path until revocation', async () => {

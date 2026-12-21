@@ -1259,12 +1259,12 @@ test('a verified Home neighbor reuses its initial prefix after reload without mi
     return tx;
   }};
   const media={ArrayBuffer,indexedDB:{open:()=>result(db)},IDBKeyRange:{bound:()=>null}};
-  async function visit(account='member',epoch=7,home=true,mediaVersion='m1'){
+  async function visit(account='member',epoch=7,home=true,mediaVersion='m1',safari=false){
     const items=['D','E','F'].map(id=>({id,isPublic:true,hasFeedVideo:true,publicationEpoch:epoch,mediaVersion,
       feedVideoUrl:'https://example.test/'+id+'.mp4'}));
     const [d,e,f]=items;
     const saved={revision:'12:0',account,selected:e.id,until:Date.now()+60000,active:{cursor:'',page:{items}}};
-    const query='&checkpointVersion=1'+(home?'&home=2':'&protocol=guest-public-v26');
+    const query='&checkpointVersion=1'+(safari?'&home=home-safari-v13':home?'&home=2':'&protocol=guest-public-v26');
     const w=worker(()=>({items,revision:saved.revision}),query,undefined,undefined,media);
     const p=w.open(saved,{explore:true,account,reloadClip:{id:e.id,url:e.feedVideoUrl}});
     await flush();
@@ -1347,6 +1347,16 @@ test('a verified Home neighbor reuses its initial prefix after reload without mi
   const full=await (await visit()).lookup();
   assert.equal(await full.blob.text(),'abcdefgh');
   assert.equal(full.prefix,undefined);
+  const mac=await visit('member',7,true,'long',true);
+  const large=new Blob([new Uint8Array(1048588)],{type:'video/mp4'});
+  const range={bytes:large,offset:0,end:large.size-1,total:2000000,etag:'v2',seconds:5};
+  await mac.lookup();
+  await mac.save(range);
+  const restored=await (await visit('member',7,true,'long',true)).lookup();
+  assert.equal(restored.prefix.seconds,5);
+  assert.equal(restored.prefix.bytes.size,large.size);
+  assert.equal(restored.blob,undefined);
+  assert.equal((await (await visit('member',7,true,'long')).lookup()).prefix,undefined);
 });
 
 test('a fresh worker recovers public video after a rejected Blob write only for the same viewer and revision', async () => {
@@ -1541,4 +1551,79 @@ test('a denied public revision never restores the old card, and a missing revisi
       assert.equal(tab.ready().selected,'current');
     }
   }
+});
+
+test('Safari Home checks the selected public card before SDK startup even with a private neighbour', async () => {
+  const card={...row('A'),hasFeedVideo:true,feedVideoUrl:'https://example.test/a.mp4'};
+  const saved={revision:'12:0',pivot:'pivot',selected:'A',account:'member',until:Date.now()+60000,
+    active:{cursor:'',page:{items:[card,{id:'B',isPublic:false}],checkpointVersion:1}}};
+  let release, rejectModules, imports=0;
+  const pending=new Promise(resolve=>{release=resolve;});
+  const w=worker((_,data)=>{
+    assert.deepEqual(data.checkpointIds,['A']);
+    return pending;
+  },'&home=home-safari-v12&checkpointVersion=1',undefined,undefined,{
+    modules:()=>new Promise((_,reject)=>{rejectModules=reject;}),
+    importScripts:()=>imports++,
+  });
+  const tab=w.open(saved,{account:'member',homeReload:true});
+  await flush();
+  assert.equal(tab.ready(),undefined);
+  release({revision:'12:0',items:[card]});
+  await flush();
+  assert.equal(tab.ready()?.selected,'A');
+  assert.equal(imports,0);
+  rejectModules(Error('no imports'));
+  await flush();
+  assert.equal(w.live,1);
+  await tab.send({type:'close',abandon:true});
+});
+
+test('Mac Safari Home hands off only the live poster before a refreshed page or clip',async()=>{
+  const url='https://example.test/a.mp4';
+  const item={...row('A'),hasFeedVideo:true,feedVideoUrl:url};
+  const card={...item,feedVideoPoster:{source:url,url:'https://example.test/live.jpg'}};
+  for(const changed of [false,true,'revision']){
+    const saved={revision:'12:0',pivot:'pivot',selected:'A',account:'member',until:Date.now()+60000,
+      active:{cursor:'',page:{items:[changed===true?item:card],checkpointVersion:1}}};
+    let confirm,finish;
+    const w=worker((_,request)=>new Promise(resolve=>{
+      if(request.checkpointIds) confirm=resolve;
+      else finish=resolve;
+    }),'&home=home-safari-v14&checkpointVersion=1');
+    const tab=w.open(saved,{account:'member',homeReload:true,reloadClip:{id:'A',url}});
+    await flush();
+    assert.equal(tab.ready(),undefined);
+    confirm({revision:changed==='revision'?'13:0':'12:0',items:[card]});
+    await flush();
+    const first=tab.events.find(event=>event.active);
+    assert.equal(first.pendingVideoClip,true);
+    assert.equal(first.active.page.items[0].feedVideoPoster.url,card.feedVideoPoster.url);
+    if(changed) {
+      assert.equal(tab.ready(),first);
+      finish({items:[card]});
+      await flush();
+    }
+    assert.ok(!tab.ready().pendingVideoClip);
+    await tab.send({type:'close',abandon:true});
+  }
+});
+
+test('Mac Safari Home delivers the first authorized page before blocking SDK imports',async()=>{
+  let resolvePage;
+  const page=new Promise(resolve=>{resolvePage=resolve;});
+  const steps=[];
+  const w=worker(()=>{steps.push('page');return page;},'&home=home-safari-v12',undefined,
+    async()=>({ok:true,json:async()=>({fields:{revision:{timestampValue:'1970-01-01T00:00:12Z'}}})}),
+    {modules:async()=>{throw Error('unsupported');},importScripts(){steps.push('sdk');}});
+  const tab=w.open(null,{account:'member',coldHome:true});
+  await flush();
+  const during=[...steps];
+  resolvePage({items:[row('A')]});
+  await flush();
+  assert.deepEqual(during,['page']);
+  assert.equal(tab.ready()?.selected,'A');
+  assert.equal(w.live,1);
+  assert.equal(w.calls.pages,1);
+  await tab.send({type:'close',abandon:true});
 });

@@ -498,6 +498,8 @@
     }
   }
   function initializeAuth(app, sdk) {
+    const restored = window.hauauHomeModules?.session;
+    if (restored?.app === app) return restored;
     // Match firebase_auth_web's getAuthInstance. getAuth() installs the JS
     // defaults and prevents FlutterFire from initializing this same app.
     return sdk.initializeAuth(app, {
@@ -521,6 +523,13 @@
     unsubscribe?.();
     observedAuth = auth;
     project = app.options.projectId;
+    // Load code alongside session restoration. Never make a media request
+    // until the active non-anonymous account has been confirmed below.
+    const homeFunctions = window.hauauPrepareHomeMedia && /^\d+\.\d+\.\d+$/.test(releaseConfig?.sdk) &&
+      config?.sdk === releaseConfig.sdk
+      ? window.hauauHomeModules?.functions ??
+        import('https://www.gstatic.com/firebasejs/' + config.sdk + '/firebase-functions.js').catch(() => null)
+      : null;
     unsubscribe = sdk.onAuthStateChanged(auth, current => {
       const next = current && auth.currentUser === current ? current : null;
       const owner = accountScope(next, project);
@@ -555,6 +564,10 @@
         else localStorage.removeItem(profileLoginKey(project));
       } catch (_) {}
       window.dispatchEvent(new Event('hauau-avatar-viewer'));
+      // Reuse the resolved default app. FlutterFire owns this auth instance.
+      if (next && !next.isAnonymous && homeFunctions) {
+        window.hauauPrepareHomeMedia?.(app, () => homeFunctions);
+      }
       if (owner && route() === '#/avatar-list' && !validatingOwnerList && navigator.onLine && passwordAccepted()) {
         if (!window.hauauAvatarConnection?.name?.(owner)) window.hauauAvatarConnection?.prepare(config, owner);
       }
@@ -745,7 +758,9 @@
       else window.hauauAvatarConnection?.warm(saved);
     }
     const base = 'https://www.gstatic.com/firebasejs/' + saved.sdk + '/firebase-';
-    const [core, sdk] = await Promise.all([import(base + 'app.js'), import(base + 'auth.js')]);
+    const warm = window.hauauHomeModules;
+    const modules = warm?.sdk === saved.sdk && await warm.auth;
+    const [core, sdk] = modules || await Promise.all([import(base + 'app.js'), import(base + 'auth.js')]);
     if (!releaseConfig && !host?.isConnected && (!isRoot() || firstFrame)) return;
     const app = core.getApps().find(a => a.name === '[DEFAULT]') || core.initializeApp(saved.options);
     if (app.options.projectId !== saved.options.projectId || app.options.appId !== saved.options.appId) return;
