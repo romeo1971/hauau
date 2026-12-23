@@ -3,6 +3,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.storageObjectPath = storageObjectPath;
 exports.referencesDeletedMedia = referencesDeletedMedia;
 exports.releasePrivateRecording = releasePrivateRecording;
+exports.cleanupMediaReplacement = cleanupMediaReplacement;
+exports.reconcileMediaEdits = reconcileMediaEdits;
 exports.cleanupDeletedMedia = cleanupDeletedMedia;
 exports.cleanupDeletedAsset = cleanupDeletedAsset;
 exports.cleanupDeletedObject = cleanupDeletedObject;
@@ -74,13 +76,16 @@ function sourcePaths(data, bucket) {
         paths.push(storageObjectPath(data.storagePath, bucket) || data.storagePath);
     return paths.filter((path) => !!path);
 }
-function ownedPaths(data, bucket) {
+function ownedPaths(data, bucket, includeHistory = true) {
     const urls = [data.thumbUrl];
     if (Array.isArray(data.coverImages)) {
         for (const cover of data.coverImages)
             urls.push(cover === null || cover === void 0 ? void 0 : cover.url, cover === null || cover === void 0 ? void 0 : cover.thumbUrl);
     }
-    return [...sourcePaths(data, bucket), ...urls.map(url => storageObjectPath(url, bucket)).filter((p) => !!p)];
+    // The trim/crop history identifies prior sales and edits. The editor reads
+    // the current url and storagePath, never the bytes behind those identifiers.
+    const source = includeHistory ? data : { url: data.url, storagePath: data.storagePath };
+    return [...sourcePaths(source, bucket), ...urls.map(url => storageObjectPath(url, bucket)).filter((p) => !!p)];
 }
 async function inventory(avatar, tx) {
     const collections = await Promise.all(mediaCollections.map(name => tx.get(avatar.collection(name)
@@ -94,15 +99,15 @@ function sourceBasename(path) {
     return (_a = path === null || path === void 0 ? void 0 : path.split('/').pop()) === null || _a === void 0 ? void 0 : _a.replace(/\.[^.]+$/, '');
 }
 function profilePaths(profile, bucket) {
-    var _a, _b, _c, _d, _e, _f, _g;
-    const urls = [profile.avatarImageUrl, (_a = profile.training) === null || _a === void 0 ? void 0 : _a.heroVideoUrl, (_c = (_b = profile.training) === null || _b === void 0 ? void 0 : _b.voice) === null || _c === void 0 ? void 0 : _c.activeUrl, (_e = (_d = profile.dynamics) === null || _d === void 0 ? void 0 : _d.basic) === null || _e === void 0 ? void 0 : _e.video_url];
-    for (const list of [profile.imageUrls, profile.videoUrls, profile.audioUrls, profile.textFileUrls, (_g = (_f = profile.training) === null || _f === void 0 ? void 0 : _f.voice) === null || _g === void 0 ? void 0 : _g.candidates]) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
+    const urls = [profile.avatarImageUrl, (_a = profile.training) === null || _a === void 0 ? void 0 : _a.heroImageUrl, (_b = profile.training) === null || _b === void 0 ? void 0 : _b.heroVideoUrl, (_d = (_c = profile.training) === null || _c === void 0 ? void 0 : _c.voice) === null || _d === void 0 ? void 0 : _d.activeUrl, (_f = (_e = profile.dynamics) === null || _e === void 0 ? void 0 : _e.basic) === null || _f === void 0 ? void 0 : _f.video_url, (_h = (_g = profile.dynamics) === null || _g === void 0 ? void 0 : _g.basic) === null || _h === void 0 ? void 0 : _h.idleVideoUrl];
+    for (const list of [profile.imageUrls, profile.videoUrls, profile.audioUrls, profile.textFileUrls, (_k = (_j = profile.training) === null || _j === void 0 ? void 0 : _j.voice) === null || _k === void 0 ? void 0 : _k.candidates]) {
         if (Array.isArray(list))
             urls.push(...list);
     }
     return urls.map(url => storageObjectPath(url, bucket)).filter((p) => !!p);
 }
-async function fileReferences(avatar, bucket, tx) {
+async function fileReferences(avatar, bucket, tx, includeHistory = true) {
     var _a;
     const [owners, profile, playlists] = await Promise.all([
         inventory(avatar, tx), tx.get(avatar),
@@ -110,7 +115,7 @@ async function fileReferences(avatar, bucket, tx) {
     ]);
     const paths = new Set(profilePaths((_a = profile.data()) !== null && _a !== void 0 ? _a : {}, bucket));
     for (const owner of owners) {
-        for (const path of ownedPaths(owner.data, bucket))
+        for (const path of ownedPaths(owner.data, bucket, includeHistory))
             paths.add(path);
     }
     for (const playlist of playlists.docs) {
@@ -120,7 +125,7 @@ async function fileReferences(avatar, bucket, tx) {
                 paths.add(path);
         }
     }
-    return { owners, paths };
+    return { owners, paths, profile };
 }
 // Older purchases can rely on the seller's bytes before the buyer opens
 // the library for the first time. The existing group index scopes the check
@@ -129,18 +134,22 @@ async function historicalPurchases(avatar, bucket, sources, tx) {
     var _a;
     const found = new Set();
     const query = avatar.firestore.collectionGroup('purchased_media').where('avatarId', '==', avatar.id)
-        .select('mediaUrl', 'originalUrl', 'delivery.mediaUrl', 'cartOrder', 'deliveryEvidenceVersion')
+        .select('mediaUrl', 'originalUrl', 'delivery.mediaUrl', 'thumbUrl', 'delivery.thumbUrl', 'cartOrder', 'deliveryEvidenceVersion')
         .orderBy(firestore_1.FieldPath.documentId()).limit(75);
     let page = await tx.get(query);
     for (;;) {
         for (const receipt of page.docs) {
-            if (((_a = receipt.ref.parent.parent) === null || _a === void 0 ? void 0 : _a.parent.path) !== 'users' ||
-                receipt.get('cartOrder') || receipt.get('deliveryEvidenceVersion') === 1)
+            if (((_a = receipt.ref.parent.parent) === null || _a === void 0 ? void 0 : _a.parent.path) !== 'users')
                 continue;
-            const source = receipt.get('delivery.mediaUrl') || receipt.get('mediaUrl') || receipt.get('originalUrl');
-            const path = storageObjectPath(source, bucket);
-            if (path && sources.has(path))
-                found.add(path);
+            // Delivery can fall back to the seller's poster even after a successful
+            // copy of the buyer's original.
+            const source = receipt.get('cartOrder') || receipt.get('deliveryEvidenceVersion') === 1
+                ? null : receipt.get('delivery.mediaUrl') || receipt.get('mediaUrl') || receipt.get('originalUrl');
+            for (const url of [source, receipt.get('thumbUrl'), receipt.get('delivery.thumbUrl')]) {
+                const path = storageObjectPath(url, bucket);
+                if (path && sources.has(path))
+                    found.add(path);
+            }
             if (found.size === sources.size)
                 return found;
         }
@@ -287,11 +296,23 @@ async function cleanupFiles(avatar, bucket, removed, cutoff, deletedDocument) {
         if (!deletedDocument && urlPath && (await bucket.file(urlPath).exists())[0])
             return new Set();
         return avatar.firestore.runTransaction(async (tx) => {
-            var _a;
+            var _a, _b;
             const { owners: rows, paths: protectedPaths } = await fileReferences(avatar, bucket.name, tx);
+            // The prefix listing also sees thumbnails a concurrent crop has uploaded
+            // but has not committed. Its reservation owns them until publish or TTL.
+            for (const name of names) {
+                if (!name.startsWith(thumbDir))
+                    continue;
+                const revision = (_a = /_([A-Za-z0-9]{20})\.jpg$/.exec(name)) === null || _a === void 0 ? void 0 : _a[1];
+                if (!revision)
+                    continue;
+                const job = await tx.get(avatar.collection('mediaRevisionJobs').doc(revision));
+                if (job.exists && job.get('state') !== 'published')
+                    protectedPaths.add(name);
+            }
             // Earlier purchases may still deliver the original by path. Check on
             // every release pass, including retries restoring a protected backup.
-            const sources = names.filter(isSource);
+            const sources = names.filter(name => isSource(name) || name.startsWith(thumbDir));
             const deliveries = avatar.firestore.collection('mediaLibraryDeliveries');
             for (const name of sources) {
                 if (!protectedPaths.has(name) && !(await tx.get(deliveries.where('path', '==', name).limit(1))).empty) {
@@ -322,7 +343,7 @@ async function cleanupFiles(avatar, bucket, removed, cutoff, deletedDocument) {
                     if (!other)
                         continue;
                     occupied.add(other);
-                    const stamp = removed.type === 'audio' && ((_a = /^(\d+)_/.exec(other)) === null || _a === void 0 ? void 0 : _a[1]);
+                    const stamp = removed.type === 'audio' && ((_b = /^(\d+)_/.exec(other)) === null || _b === void 0 ? void 0 : _b[1]);
                     if (stamp)
                         occupied.add(stamp);
                 }
@@ -375,60 +396,250 @@ async function cleanupFiles(avatar, bucket, removed, cutoff, deletedDocument) {
                 throw error;
         }
     }
-    async function reconcileRestoredOriginal(name, generation, backup) {
-        if (!isSource(name) && !isVideoSource(name))
-            return;
-        const [meta] = await bucket.file(name).getMetadata();
-        if (!meta.generation || !meta.crc32c || !meta.md5Hash || String(meta.generation) === generation)
-            return;
-        const [saved] = await backup.getMetadata();
-        if (saved.md5Hash !== meta.md5Hash || saved.crc32c !== meta.crc32c || Number(saved.size) !== Number(meta.size))
-            return;
-        // Keep the paid generation immutable. A verified replacement may be
-        // followed by a first download or an avatar deletion without a library row.
-        const purchases = avatar.firestore.collectionGroup('purchased_media').where('avatarId', '==', avatar.id)
-            .orderBy(firestore_1.FieldPath.documentId()).limit(75);
-        let receipts = await purchases.get();
-        while (!receipts.empty) {
-            const matched = (row) => {
-                var _a, _b;
-                return ((_a = row.ref.parent.parent) === null || _a === void 0 ? void 0 : _a.parent.path) === 'users' &&
-                    row.get('avatarId') === avatar.id && !row.get('cartOrder') && !row.get('stagedOrderKey') &&
-                    row.get('delivery.sourceGeneration') &&
-                    String((_b = row.get('restoredSourceGeneration')) !== null && _b !== void 0 ? _b : row.get('delivery.sourceGeneration')) === generation &&
-                    storageObjectPath(row.get('delivery.mediaUrl'), bucket.name) === name;
-            };
-            const candidates = receipts.docs.filter(matched);
-            if (candidates.length)
-                await avatar.firestore.runTransaction(async (tx) => {
-                    for (const row of await tx.getAll(...candidates.map(doc => doc.ref))) {
-                        if (matched(row))
-                            tx.update(row.ref, { restoredSourceGeneration: String(meta.generation) });
-                    }
-                });
-            if (receipts.size < 75)
-                break;
-            receipts = await purchases.startAfter(receipts.docs[receipts.size - 1]).get();
-        }
-        const refs = avatar.firestore.collection('mediaLibraryDeliveries').where('path', '==', name)
-            .orderBy(firestore_1.FieldPath.documentId()).limit(75);
-        let page = await refs.get();
-        while (!page.empty) {
+    await (0, mediaFileRelease_1.releaseMediaFiles)(bucket, [avatar.path, deletedDocument ? 'document' : 'object', removed.type || '', removed.docId, String(cutoff)], versions, releasable, async (name, generation, backup) => {
+        if (isSource(name) || isVideoSource(name))
+            await reconcileRestoredOriginal(avatar, bucket, name, generation, backup);
+    });
+}
+async function reconcileRestoredOriginal(avatar, bucket, name, generation, backup) {
+    const [meta] = await bucket.file(name).getMetadata();
+    if (!meta.generation || !meta.crc32c || !meta.md5Hash || String(meta.generation) === generation)
+        return;
+    const [saved] = await backup.getMetadata();
+    if (saved.md5Hash !== meta.md5Hash || saved.crc32c !== meta.crc32c || Number(saved.size) !== Number(meta.size))
+        return;
+    // Keep the paid generation immutable. A verified replacement may be
+    // followed by a first download or an avatar deletion without a library row.
+    const purchases = avatar.firestore.collectionGroup('purchased_media').where('avatarId', '==', avatar.id)
+        .orderBy(firestore_1.FieldPath.documentId()).limit(75);
+    let receipts = await purchases.get();
+    while (!receipts.empty) {
+        const matched = (row) => {
+            var _a, _b;
+            return ((_a = row.ref.parent.parent) === null || _a === void 0 ? void 0 : _a.parent.path) === 'users' &&
+                row.get('avatarId') === avatar.id && !row.get('cartOrder') && !row.get('stagedOrderKey') &&
+                row.get('delivery.sourceGeneration') &&
+                String((_b = row.get('restoredSourceGeneration')) !== null && _b !== void 0 ? _b : row.get('delivery.sourceGeneration')) === generation &&
+                storageObjectPath(row.get('delivery.mediaUrl'), bucket.name) === name;
+        };
+        const candidates = receipts.docs.filter(matched);
+        if (candidates.length)
             await avatar.firestore.runTransaction(async (tx) => {
-                for (const row of await tx.getAll(...page.docs.map(doc => doc.ref))) {
-                    if (row.get('basis') === 'historical_copy' && row.get('path') === name &&
-                        row.get('generation') === generation && row.get('size') === Number(meta.size) &&
-                        row.get('crc32c') === meta.crc32c && row.get('md5Hash') === meta.md5Hash) {
-                        tx.update(row.ref, { generation: String(meta.generation) });
-                    }
+                for (const row of await tx.getAll(...candidates.map(doc => doc.ref))) {
+                    if (matched(row))
+                        tx.update(row.ref, { restoredSourceGeneration: String(meta.generation) });
                 }
             });
-            if (page.size < 75)
+        if (receipts.size < 75)
+            break;
+        receipts = await purchases.startAfter(receipts.docs[receipts.size - 1]).get();
+    }
+    const refs = avatar.firestore.collection('mediaLibraryDeliveries').where('path', '==', name)
+        .orderBy(firestore_1.FieldPath.documentId()).limit(75);
+    let page = await refs.get();
+    while (!page.empty) {
+        await avatar.firestore.runTransaction(async (tx) => {
+            for (const row of await tx.getAll(...page.docs.map(doc => doc.ref))) {
+                if (row.get('basis') === 'historical_copy' && row.get('path') === name &&
+                    row.get('generation') === generation && row.get('size') === Number(meta.size) &&
+                    row.get('crc32c') === meta.crc32c && row.get('md5Hash') === meta.md5Hash) {
+                    tx.update(row.ref, { generation: String(meta.generation) });
+                }
+            }
+        });
+        if (page.size < 75)
+            return;
+        page = await refs.startAfter(page.docs[page.size - 1]).get();
+    }
+}
+function editFile(file, avatar, cutoff) {
+    var _a, _b, _c;
+    const { name, metadata } = file;
+    if (!metadata.generation || !(Date.parse((_a = metadata.timeCreated) !== null && _a !== void 0 ? _a : '') < cutoff) ||
+        !name.startsWith(avatar.path + '/'))
+        return;
+    const relative = name.slice(avatar.path.length + 1);
+    const tags = (_b = metadata.metadata) !== null && _b !== void 0 ? _b : {};
+    const folder = relative.split('/')[0];
+    const clip = /^videos\/revisions\/([A-Za-z0-9]{20})\/\d+_trimmed\.mp4$/.exec(relative);
+    const crop = /^images\/recrop_([A-Za-z0-9]{20})\.(?:jpg|png)$/.exec(relative);
+    const revision = (_c = clip === null || clip === void 0 ? void 0 : clip[1]) !== null && _c !== void 0 ? _c : crop === null || crop === void 0 ? void 0 : crop[1];
+    if (revision) {
+        if (tags.mediaRevision === revision)
+            return { name, metadata, folder, revision, thumb: false };
+        return;
+    }
+    const poster = /^(?:images|videos|documents)\/thumbs\/([^/]+?)_((?:custom_)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[A-Za-z0-9]{20})\.(jpe?g|png)$/i.exec(relative);
+    if (poster) {
+        const [, documentId, nonce, ext] = poster;
+        if (tags.mediaDocumentId && tags.mediaDocumentId !== documentId)
+            return;
+        if (ext === 'png') {
+            if (folder !== 'documents' || nonce.length !== 20 || !tags.storageOwner || tags.mediaRevision)
                 return;
-            page = await refs.startAfter(page.docs[page.size - 1]).get();
+            return { name, metadata, folder, documentId, thumb: true };
+        }
+        if (nonce.length === 20 && tags.mediaRevision !== nonce)
+            return;
+        return { name, metadata, folder, documentId, thumb: true, revision: nonce.length === 20 ? nonce : undefined };
+    }
+    const id = tags.mediaId;
+    if (typeof id !== 'string' || !/^[\w-]{1,512}$/.test(id) || tags.type !== types[folder] || !tags.ownerUid)
+        return;
+    const base = relative.slice(folder.length + 1);
+    if (!base.includes('/') && (folder === 'videos' && base.startsWith(id + '_') ||
+        folder === 'images' && (base === id || base.startsWith(id + '.')))) {
+        return { name, metadata, folder, documentId: id, thumb: false };
+    }
+    return undefined;
+}
+async function releaseEdits(avatar, bucket, files, event, expected) {
+    const db = avatar.firestore;
+    const available = (names) => db.runTransaction(async (tx) => {
+        const { paths, profile, owners } = await fileReferences(avatar, bucket.name, tx, false);
+        const uid = profile.get('userId');
+        const allowed = new Set();
+        if (!profile.exists || profile.get('deleting') || typeof uid !== 'string' || !uid || uid.includes('/') ||
+            ((expected === null || expected === void 0 ? void 0 : expected.uid) && uid !== expected.uid))
+            return allowed;
+        const checks = names.filter(name => !paths.has(name));
+        if (!checks.length)
+            return allowed;
+        const purchased = await historicalPurchases(avatar, bucket.name, new Set(checks), tx);
+        await Promise.all(checks.map(async (name) => {
+            var _a, _b;
+            if (purchased.has(name))
+                return;
+            const file = files.find(item => item.name === name);
+            // A retry can find only a private backup. A new live reference or
+            // purchase still vetoes release and asks the existing helper to restore.
+            if (!(await tx.get(db.collection('mediaLibraryDeliveries').where('path', '==', name).limit(1))).empty)
+                return;
+            if (!file) {
+                allowed.add(name);
+                return;
+            }
+            const { metadata, folder, documentId, revision, thumb } = file;
+            const tags = (_a = metadata.metadata) !== null && _a !== void 0 ? _a : {};
+            if (thumb && owners.some(row => row.docId === documentId && row.data.thumbUrl &&
+                !storageObjectPath(row.data.thumbUrl, bucket.name)))
+                return;
+            if ((tags.storageOwner && tags.storageOwner !== uid) || (tags.ownerUid && tags.ownerUid !== uid) ||
+                (expected && documentId && documentId !== expected.id))
+                return;
+            if (revision) {
+                const job = await tx.get(avatar.collection('mediaRevisionJobs').doc(revision));
+                if (job.exists && (job.get('ownerUid') !== uid || job.get('state') !== 'published' ||
+                    job.get('collection') !== folder || !Array.isArray(job.get('paths')) || !job.get('paths').includes(name) ||
+                    ((expected || documentId) && job.get('documentId') !== ((_b = expected === null || expected === void 0 ? void 0 : expected.id) !== null && _b !== void 0 ? _b : documentId))))
+                    return;
+            }
+            else if (!thumb && (await tx.get(avatar.collection('galleryUploads').doc(documentId))).exists)
+                return;
+            if (!thumb) {
+                const id = revision !== null && revision !== void 0 ? revision : documentId;
+                const proof = await tx.get(db.collection('users').doc(uid).collection('mediaDeclarations').doc(id));
+                const target = proof.get('target');
+                const prefix = avatar.path + '/' + folder + '/';
+                if (proof.get('rightsUid') !== uid || proof.get('rightsReceipt') !== id || proof.get('accepted') !== true ||
+                    proof.get('source') !== name || typeof target !== 'string' || !target.startsWith(prefix) ||
+                    !target.slice(prefix.length) || target.slice(prefix.length).includes('/') ||
+                    (expected && target !== prefix + expected.id) || (documentId && target !== prefix + documentId))
+                    return;
+                if (revision) {
+                    if (storageObjectPath(proof.get('url'), bucket.name) !== name ||
+                        Date.parse(metadata.timeCreated) > proof.createTime.toMillis())
+                        return;
+                }
+                else {
+                    const checksum = proof.get('checksum');
+                    if (!checksum || (metadata.md5Hash !== checksum && tags.heroSourceMd5 !== checksum))
+                        return;
+                }
+            }
+            allowed.add(name);
+        }));
+        return allowed;
+    }, { readOnly: true });
+    await (0, mediaFileRelease_1.releaseMediaFiles)(bucket, [avatar.path, ...event], files, available, (name, generation, backup) => reconcileRestoredOriginal(avatar, bucket, name, generation, backup));
+}
+// React to the committed pointer change, including the poster-only write made
+// by extractVideoFrameAtPosition. Never remove the input before commit.
+async function cleanupMediaReplacement(before, after, bucket) {
+    const folder = before.ref.parent.id;
+    if (!['images', 'videos', 'documents'].includes(folder) || !after.updateTime)
+        return;
+    const avatar = before.ref.parent.parent;
+    const previous = [before.get('url'), before.get('thumbUrl')].map(url => storageObjectPath(url, bucket.name));
+    const current = [after.get('url'), after.get('thumbUrl')].map(url => storageObjectPath(url, bucket.name));
+    // Only the server may clear the locator of a superseded protected image.
+    if (folder === 'images' && after.get('thumbnailLocator') &&
+        after.get('thumbnailLocator') !== after.get('thumbUrl')) {
+        await avatar.firestore.runTransaction(async (tx) => {
+            var _a;
+            const row = await tx.get(after.ref);
+            if (row.exists && ((_a = row.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(after.createTime)) &&
+                row.get('thumbnailLocator') === after.get('thumbnailLocator') &&
+                row.get('thumbUrl') !== row.get('thumbnailLocator')) {
+                tx.update(row.ref, { thumbnailLocator: firestore_1.FieldValue.delete(), thumbnailSource: firestore_1.FieldValue.delete() });
+            }
+        });
+    }
+    const obsolete = new Set(previous.filter((name) => !!name && name.startsWith(before.ref.parent.path + '/') && !current.includes(name)));
+    if (!obsolete.size)
+        return;
+    const files = [];
+    for (const name of obsolete) {
+        try {
+            const [metadata] = await bucket.file(name).getMetadata();
+            const file = editFile({ name, metadata }, avatar, after.updateTime.toMillis());
+            if (file)
+                files.push(file);
+        }
+        catch (error) {
+            if (Number(error.code) !== 404)
+                throw error;
         }
     }
-    await (0, mediaFileRelease_1.releaseMediaFiles)(bucket, [avatar.path, deletedDocument ? 'document' : 'object', removed.type || '', removed.docId, String(cutoff)], versions, releasable, reconcileRestoredOriginal);
+    await releaseEdits(avatar, bucket, files, ['replace', folder, before.id, String(after.updateTime.seconds),
+        String(after.updateTime.nanoseconds)], { id: before.id, uid: before.get('rightsUid') });
+}
+// Revisit a bounded slice of older objects in the existing maintenance job.
+// Store only a continuation token and the active avatar for crash recovery.
+async function reconcileMediaEdits(db, bucket, now) {
+    var _a, _b;
+    const state = db.collection('maintenance').doc('mediaEdits');
+    const checkpoint = await state.get();
+    const active = checkpoint.get('active');
+    if (active)
+        await releaseEdits(db.collection('avatars').doc(active), bucket, [], ['edit-sweep']);
+    const cutoff = now - 24 * 60 * 60 * 1000;
+    let pageToken = (_a = checkpoint.get('pageToken')) !== null && _a !== void 0 ? _a : undefined;
+    const deadline = Date.now() + 90000;
+    for (let page = 0; page < 16; page++) {
+        const [files, next] = await bucket.getFiles({ prefix: 'avatars/', autoPaginate: false, maxResults: 64, pageToken,
+            matchGlob: 'avatars/*/{videos,images,documents}/**' });
+        const groups = new Map();
+        for (const file of files) {
+            const id = file.name.split('/')[1];
+            if (!id || id === '.' || id === '..')
+                continue;
+            const item = editFile(file, db.collection('avatars').doc(id), cutoff);
+            if (!item)
+                continue;
+            const group = (_b = groups.get(id)) !== null && _b !== void 0 ? _b : [];
+            group.push(item);
+            groups.set(id, group);
+        }
+        for (const [id, group] of groups) {
+            await state.set({ active: id }, { merge: true });
+            await releaseEdits(db.collection('avatars').doc(id), bucket, group, ['edit-sweep']);
+        }
+        pageToken = next === null || next === void 0 ? void 0 : next.pageToken;
+        await state.set({ pageToken: pageToken !== null && pageToken !== void 0 ? pageToken : null });
+        if (!pageToken || Date.now() >= deadline)
+            break;
+    }
 }
 async function currentOwners(avatar, removed, tx) {
     const aliases = ids(removed);

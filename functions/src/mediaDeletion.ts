@@ -1,4 +1,4 @@
-import { Bucket, File } from '@google-cloud/storage';
+import { Bucket, File, FileMetadata } from '@google-cloud/storage';
 import { DocumentData, DocumentReference, DocumentSnapshot, FieldPath, FieldValue, Firestore, QueryDocumentSnapshot, QuerySnapshot, Timestamp, Transaction } from 'firebase-admin/firestore';
 import { releaseMediaFiles } from './mediaFileRelease';
 import { offerPreviewPath } from './mediaPricing';
@@ -68,12 +68,15 @@ function sourcePaths(data: DocumentData, bucket: string) {
   return paths.filter((path): path is string => !!path);
 }
 
-function ownedPaths(data: DocumentData, bucket: string) {
+function ownedPaths(data: DocumentData, bucket: string, includeHistory = true) {
   const urls = [data.thumbUrl];
   if (Array.isArray(data.coverImages)) {
     for (const cover of data.coverImages) urls.push(cover?.url, cover?.thumbUrl);
   }
-  return [...sourcePaths(data, bucket), ...urls.map(url => storageObjectPath(url, bucket)).filter((p): p is string => !!p)];
+  // The trim/crop history identifies prior sales and edits. The editor reads
+  // the current url and storagePath, never the bytes behind those identifiers.
+  const source = includeHistory ? data : {url:data.url, storagePath:data.storagePath};
+  return [...sourcePaths(source, bucket), ...urls.map(url => storageObjectPath(url, bucket)).filter((p): p is string => !!p)];
 }
 
 async function inventory(avatar: DocumentReference, tx: Transaction): Promise<MediaOwner[]> {
@@ -89,22 +92,22 @@ function sourceBasename(path: string | null): string | undefined {
 }
 
 function profilePaths(profile: DocumentData, bucket: string) {
-  const urls = [profile.avatarImageUrl, profile.training?.heroVideoUrl, profile.training?.voice?.activeUrl,
-    profile.dynamics?.basic?.video_url];
+  const urls = [profile.avatarImageUrl, profile.training?.heroImageUrl, profile.training?.heroVideoUrl,
+    profile.training?.voice?.activeUrl, profile.dynamics?.basic?.video_url, profile.dynamics?.basic?.idleVideoUrl];
   for (const list of [profile.imageUrls, profile.videoUrls, profile.audioUrls, profile.textFileUrls, profile.training?.voice?.candidates]) {
     if (Array.isArray(list)) urls.push(...list);
   }
   return urls.map(url => storageObjectPath(url, bucket)).filter((p): p is string => !!p);
 }
 
-async function fileReferences(avatar: DocumentReference, bucket: string, tx: Transaction) {
+async function fileReferences(avatar: DocumentReference, bucket: string, tx: Transaction, includeHistory = true) {
   const [owners, profile, playlists] = await Promise.all([
     inventory(avatar, tx), tx.get(avatar),
     tx.get(avatar.collection('playlists').select('coverImageUrl', 'coverThumbUrl')),
   ]);
   const paths = new Set(profilePaths(profile.data() ?? {}, bucket));
   for (const owner of owners) {
-    for (const path of ownedPaths(owner.data, bucket)) paths.add(path);
+    for (const path of ownedPaths(owner.data, bucket, includeHistory)) paths.add(path);
   }
   for (const playlist of playlists.docs) {
     for (const field of ['coverImageUrl', 'coverThumbUrl']) {
@@ -112,7 +115,7 @@ async function fileReferences(avatar: DocumentReference, bucket: string, tx: Tra
       if (path) paths.add(path);
     }
   }
-  return {owners, paths};
+  return {owners, paths, profile};
 }
 
 // Older purchases can rely on the seller's bytes before the buyer opens
@@ -121,16 +124,20 @@ async function fileReferences(avatar: DocumentReference, bucket: string, tx: Tra
 async function historicalPurchases(avatar: DocumentReference, bucket: string, sources: Set<string>, tx: Transaction) {
   const found = new Set<string>();
   const query = avatar.firestore.collectionGroup('purchased_media').where('avatarId', '==', avatar.id)
-    .select('mediaUrl', 'originalUrl', 'delivery.mediaUrl', 'cartOrder', 'deliveryEvidenceVersion')
+    .select('mediaUrl', 'originalUrl', 'delivery.mediaUrl', 'thumbUrl', 'delivery.thumbUrl', 'cartOrder', 'deliveryEvidenceVersion')
     .orderBy(FieldPath.documentId()).limit(75);
   let page = await tx.get(query);
   for (;;) {
     for (const receipt of page.docs) {
-      if (receipt.ref.parent.parent?.parent.path !== 'users' ||
-          receipt.get('cartOrder') || receipt.get('deliveryEvidenceVersion') === 1) continue;
-      const source = receipt.get('delivery.mediaUrl') || receipt.get('mediaUrl') || receipt.get('originalUrl');
-      const path = storageObjectPath(source, bucket);
-      if (path && sources.has(path)) found.add(path);
+      if (receipt.ref.parent.parent?.parent.path !== 'users') continue;
+      // Delivery can fall back to the seller's poster even after a successful
+      // copy of the buyer's original.
+      const source = receipt.get('cartOrder') || receipt.get('deliveryEvidenceVersion') === 1
+        ? null : receipt.get('delivery.mediaUrl') || receipt.get('mediaUrl') || receipt.get('originalUrl');
+      for (const url of [source, receipt.get('thumbUrl'), receipt.get('delivery.thumbUrl')]) {
+        const path = storageObjectPath(url, bucket);
+        if (path && sources.has(path)) found.add(path);
+      }
       if (found.size === sources.size) return found;
     }
     if (page.size < 75) return found;
@@ -258,9 +265,18 @@ async function cleanupFiles(
     if (!deletedDocument && urlPath && (await bucket.file(urlPath).exists())[0]) return new Set();
     return avatar.firestore.runTransaction(async tx => {
       const {owners: rows, paths: protectedPaths} = await fileReferences(avatar, bucket.name, tx);
+      // The prefix listing also sees thumbnails a concurrent crop has uploaded
+      // but has not committed. Its reservation owns them until publish or TTL.
+      for (const name of names) {
+        if (!name.startsWith(thumbDir)) continue;
+        const revision = /_([A-Za-z0-9]{20})\.jpg$/.exec(name)?.[1];
+        if (!revision) continue;
+        const job = await tx.get(avatar.collection('mediaRevisionJobs').doc(revision));
+        if (job.exists && job.get('state') !== 'published') protectedPaths.add(name);
+      }
       // Earlier purchases may still deliver the original by path. Check on
       // every release pass, including retries restoring a protected backup.
-      const sources = names.filter(isSource);
+      const sources = names.filter(name => isSource(name) || name.startsWith(thumbDir));
       const deliveries = avatar.firestore.collection('mediaLibraryDeliveries');
       for (const name of sources) {
         if (!protectedPaths.has(name) && !(await tx.get(deliveries.where('path','==',name).limit(1))).empty) {
@@ -324,8 +340,13 @@ async function cleanupFiles(
       if (Number((error as {code?: number}).code) !== 404) throw error;
     }
   }
-  async function reconcileRestoredOriginal(name: string, generation: string, backup: File) {
-    if (!isSource(name) && !isVideoSource(name)) return;
+  await releaseMediaFiles(bucket, [avatar.path, deletedDocument ? 'document' : 'object', removed.type || '', removed.docId, String(cutoff)],
+    versions, releasable, async (name, generation, backup) => {
+      if (isSource(name) || isVideoSource(name)) await reconcileRestoredOriginal(avatar, bucket, name, generation, backup);
+    });
+}
+
+async function reconcileRestoredOriginal(avatar: DocumentReference, bucket: Bucket, name: string, generation: string, backup: File) {
     const [meta] = await bucket.file(name).getMetadata();
     if (!meta.generation || !meta.crc32c || !meta.md5Hash || String(meta.generation) === generation) return;
     const [saved] = await backup.getMetadata();
@@ -366,9 +387,171 @@ async function cleanupFiles(
       if (page.size < 75) return;
       page = await refs.startAfter(page.docs[page.size - 1]).get();
     }
+}
+
+// Only app-generated, immutable names qualify for the background pass. An
+// arbitrary object in a media folder is never evidence of a superseded edit.
+type MediaFile = {name: string; metadata: FileMetadata};
+type EditFile = MediaFile & {folder: string; documentId?: string; revision?: string; thumb: boolean};
+function editFile(file: MediaFile, avatar: DocumentReference, cutoff: number): EditFile | undefined {
+  const {name, metadata} = file;
+  if (!metadata.generation || !(Date.parse(metadata.timeCreated ?? '') < cutoff) ||
+      !name.startsWith(avatar.path + '/')) return;
+  const relative = name.slice(avatar.path.length + 1);
+  const tags = metadata.metadata ?? {};
+  const folder = relative.split('/')[0];
+  const clip = /^videos\/revisions\/([A-Za-z0-9]{20})\/\d+_trimmed\.mp4$/.exec(relative);
+  const crop = /^images\/recrop_([A-Za-z0-9]{20})\.(?:jpg|png)$/.exec(relative);
+  const revision = clip?.[1] ?? crop?.[1];
+  if (revision) {
+    if (tags.mediaRevision === revision) return {name, metadata, folder, revision, thumb:false};
+    return;
   }
-  await releaseMediaFiles(bucket, [avatar.path, deletedDocument ? 'document' : 'object', removed.type || '', removed.docId, String(cutoff)],
-    versions, releasable, reconcileRestoredOriginal);
+  const poster = /^(?:images|videos|documents)\/thumbs\/([^/]+?)_((?:custom_)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[A-Za-z0-9]{20})\.(jpe?g|png)$/i.exec(relative);
+  if (poster) {
+    const [, documentId, nonce, ext] = poster;
+    if (tags.mediaDocumentId && tags.mediaDocumentId !== documentId) return;
+    if (ext === 'png') {
+      if (folder !== 'documents' || nonce.length !== 20 || !tags.storageOwner || tags.mediaRevision) return;
+      return {name, metadata, folder, documentId, thumb:true};
+    }
+    if (nonce.length === 20 && tags.mediaRevision !== nonce) return;
+    return {name, metadata, folder, documentId, thumb:true, revision: nonce.length === 20 ? nonce : undefined};
+  }
+  const id = tags.mediaId;
+  if (typeof id !== 'string' || !/^[\w-]{1,512}$/.test(id) || tags.type !== types[folder] || !tags.ownerUid) return;
+  const base = relative.slice(folder.length + 1);
+  if (!base.includes('/') && (folder === 'videos' && base.startsWith(id + '_') ||
+      folder === 'images' && (base === id || base.startsWith(id + '.')))) {
+    return {name, metadata, folder, documentId:id, thumb:false};
+  }
+  return undefined;
+}
+
+async function releaseEdits(avatar: DocumentReference, bucket: Bucket, files: EditFile[], event: string[],
+    expected?: {id:string; uid?:string}) {
+  const db = avatar.firestore;
+  const available = (names: string[]) => db.runTransaction(async tx => {
+    const {paths, profile, owners} = await fileReferences(avatar, bucket.name, tx, false);
+    const uid = profile.get('userId');
+    const allowed = new Set<string>();
+    if (!profile.exists || profile.get('deleting') || typeof uid !== 'string' || !uid || uid.includes('/') ||
+        (expected?.uid && uid !== expected.uid)) return allowed;
+    const checks = names.filter(name => !paths.has(name));
+    if (!checks.length) return allowed;
+    const purchased = await historicalPurchases(avatar, bucket.name, new Set(checks), tx);
+    await Promise.all(checks.map(async name => {
+      if (purchased.has(name)) return;
+      const file = files.find(item => item.name === name);
+      // A retry can find only a private backup. A new live reference or
+      // purchase still vetoes release and asks the existing helper to restore.
+      if (!(await tx.get(db.collection('mediaLibraryDeliveries').where('path','==',name).limit(1))).empty) return;
+      if (!file) { allowed.add(name); return; }
+      const {metadata, folder, documentId, revision, thumb} = file;
+      const tags = metadata.metadata ?? {};
+      if (thumb && owners.some(row => row.docId === documentId && row.data.thumbUrl &&
+          !storageObjectPath(row.data.thumbUrl, bucket.name))) return;
+      if ((tags.storageOwner && tags.storageOwner !== uid) || (tags.ownerUid && tags.ownerUid !== uid) ||
+          (expected && documentId && documentId !== expected.id)) return;
+      if (revision) {
+        const job = await tx.get(avatar.collection('mediaRevisionJobs').doc(revision));
+        if (job.exists && (job.get('ownerUid') !== uid || job.get('state') !== 'published' ||
+            job.get('collection') !== folder || !Array.isArray(job.get('paths')) || !job.get('paths').includes(name) ||
+            ((expected || documentId) && job.get('documentId') !== (expected?.id ?? documentId)))) return;
+      } else if (!thumb && (await tx.get(avatar.collection('galleryUploads').doc(documentId!))).exists) return;
+      if (!thumb) {
+        const id = revision ?? documentId!;
+        const proof = await tx.get(db.collection('users').doc(uid).collection('mediaDeclarations').doc(id));
+        const target = proof.get('target');
+        const prefix = avatar.path + '/' + folder + '/';
+        if (proof.get('rightsUid') !== uid || proof.get('rightsReceipt') !== id || proof.get('accepted') !== true ||
+            proof.get('source') !== name || typeof target !== 'string' || !target.startsWith(prefix) ||
+            !target.slice(prefix.length) || target.slice(prefix.length).includes('/') ||
+            (expected && target !== prefix + expected.id) || (documentId && target !== prefix + documentId)) return;
+        if (revision) {
+          if (storageObjectPath(proof.get('url'), bucket.name) !== name ||
+              Date.parse(metadata.timeCreated!) > proof.createTime!.toMillis()) return;
+        } else {
+          const checksum = proof.get('checksum');
+          if (!checksum || (metadata.md5Hash !== checksum && tags.heroSourceMd5 !== checksum)) return;
+        }
+      }
+      allowed.add(name);
+    }));
+    return allowed;
+  }, {readOnly:true});
+  await releaseMediaFiles(bucket, [avatar.path, ...event], files, available,
+    (name,generation,backup) => reconcileRestoredOriginal(avatar, bucket, name, generation, backup));
+}
+
+// React to the committed pointer change, including the poster-only write made
+// by extractVideoFrameAtPosition. Never remove the input before commit.
+export async function cleanupMediaReplacement(before: DocumentSnapshot, after: DocumentSnapshot, bucket: Bucket) {
+  const folder = before.ref.parent.id;
+  if (!['images','videos','documents'].includes(folder) || !after.updateTime) return;
+  const avatar = before.ref.parent.parent!;
+  const previous = [before.get('url'), before.get('thumbUrl')].map(url => storageObjectPath(url, bucket.name));
+  const current = [after.get('url'), after.get('thumbUrl')].map(url => storageObjectPath(url, bucket.name));
+  // Only the server may clear the locator of a superseded protected image.
+  if (folder === 'images' && after.get('thumbnailLocator') &&
+      after.get('thumbnailLocator') !== after.get('thumbUrl')) {
+    await avatar.firestore.runTransaction(async tx => {
+      const row = await tx.get(after.ref);
+      if (row.exists && row.createTime?.isEqual(after.createTime!) &&
+          row.get('thumbnailLocator') === after.get('thumbnailLocator') &&
+          row.get('thumbUrl') !== row.get('thumbnailLocator')) {
+        tx.update(row.ref, {thumbnailLocator: FieldValue.delete(), thumbnailSource: FieldValue.delete()});
+      }
+    });
+  }
+  const obsolete = new Set(previous.filter((name): name is string =>
+    !!name && name.startsWith(before.ref.parent.path + '/') && !current.includes(name)));
+  if (!obsolete.size) return;
+  const files: EditFile[] = [];
+  for (const name of obsolete) {
+    try {
+      const [metadata] = await bucket.file(name).getMetadata();
+      const file = editFile({name, metadata}, avatar, after.updateTime.toMillis());
+      if (file) files.push(file);
+    } catch (error) {
+      if (Number((error as {code?:number}).code) !== 404) throw error;
+    }
+  }
+  await releaseEdits(avatar, bucket, files, ['replace',folder,before.id,String(after.updateTime.seconds),
+    String(after.updateTime.nanoseconds)], {id:before.id, uid:before.get('rightsUid')});
+}
+
+// Revisit a bounded slice of older objects in the existing maintenance job.
+// Store only a continuation token and the active avatar for crash recovery.
+export async function reconcileMediaEdits(db: Firestore, bucket: Bucket, now: number) {
+  const state = db.collection('maintenance').doc('mediaEdits');
+  const checkpoint = await state.get();
+  const active = checkpoint.get('active');
+  if (active) await releaseEdits(db.collection('avatars').doc(active), bucket, [], ['edit-sweep']);
+  const cutoff = now - 24 * 60 * 60 * 1000;
+  let pageToken: string | undefined = checkpoint.get('pageToken') ?? undefined;
+  const deadline = Date.now() + 90_000;
+  for (let page = 0; page < 16; page++) {
+    const [files, next] = await bucket.getFiles({prefix:'avatars/', autoPaginate:false, maxResults:64, pageToken,
+      matchGlob:'avatars/*/{videos,images,documents}/**'});
+    const groups = new Map<string, EditFile[]>();
+    for (const file of files) {
+      const id = file.name.split('/')[1];
+      if (!id || id === '.' || id === '..') continue;
+      const item = editFile(file, db.collection('avatars').doc(id), cutoff);
+      if (!item) continue;
+      const group = groups.get(id) ?? [];
+      group.push(item);
+      groups.set(id, group);
+    }
+    for (const [id, group] of groups) {
+      await state.set({active:id}, {merge:true});
+      await releaseEdits(db.collection('avatars').doc(id), bucket, group, ['edit-sweep']);
+    }
+    pageToken = next?.pageToken;
+    await state.set({pageToken:pageToken ?? null});
+    if (!pageToken || Date.now() >= deadline) break;
+  }
 }
 
 async function currentOwners(avatar: DocumentReference, removed: MediaOwner, tx: Transaction) {

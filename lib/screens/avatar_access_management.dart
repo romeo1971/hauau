@@ -87,6 +87,10 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
       mounted && identical(AvatarSectionSession.lookup(widget.id), section);
 
   Future<void> moderate(Map<String, dynamic> row, String action) async {
+    if (row['author'] == section.uid &&
+        (action == 'block' || action == 'unblock')) {
+      return;
+    }
     if (action == 'delete' || action == 'block' || action == 'hold') {
       final subject = action == 'block'
           ? row['name']
@@ -174,6 +178,8 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
 
   Widget report(Map<String, dynamic> row, LocalizationService loc) {
     final circle = row['circleId'];
+    final author = row['author'];
+    final ownPost = author == section.uid;
     return ExpansionTile(
       key: PageStorageKey((widget.id, row['kind'], row['circleId'], row['id'])),
       title: Text(row['name'] ?? ''),
@@ -199,11 +205,10 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
                 icon: const Icon(Icons.play_circle_outline),
               ),
             for (final action in [
-              if (row['status'] == 'held')
-                'restore'
-              else if (row['status'] != 'deleted')
-                'hold',
-              if (row['status'] != 'deleted') 'delete',
+              if (row['status'] != 'deleted') ...[
+                row['status'] == 'held' ? 'restore' : 'hold',
+                'delete',
+              ],
             ])
               TextButton(
                 onPressed: pending
@@ -217,11 +222,15 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
                   ),
                 ),
               ),
-            if (row['author'] != null)
+            if (row['status'] != 'deleted' &&
+                !ownPost &&
+                author is String &&
+                author.isNotEmpty)
               StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                key: ValueKey(author),
                 stream: root
                     .collection('avatarMembers')
-                    .doc(row['author'])
+                    .doc(author)
                     .snapshots(),
                 builder: (_, s) {
                   final action = s.data?.data()?['blocked'] == true
@@ -239,6 +248,15 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
               ),
           ],
         ),
+        if (ownPost && row['kind'] == 'video')
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Text(
+              loc.t('access.cannotBlockSelf'),
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
       ],
     );
   }

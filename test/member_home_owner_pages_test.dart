@@ -1,10 +1,166 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/models/avatar_data.dart';
 import 'package:sunriza26/services/member_home_owner_pages.dart';
 import 'package:sunriza26/services/private_favorite_access.dart';
 
 void main() {
+  test(
+    'reload pins the entry, Home tab shuffles all cards, and preloading follows the deck',
+    () async {
+      final stream = StreamController<HomeOwnerPage?>(sync: true);
+      final pages = MemberHomeOwnerPages((_, _) => stream.stream)..start();
+      addTearDown(stream.close);
+      addTearDown(pages.dispose);
+      stream.add((privatePortraits: {'b': null}, next: null));
+      AvatarData card(String id) =>
+          AvatarData.fromMap({'id': id, 'isPublic': id != 'b'});
+      final directory = [card('a'), card('c')];
+      final deck = memberHomeCards(directory, ['b'], [], {'b': card('b')});
+      final random = Random(87);
+      final starts = <String>{}, seconds = <String>{};
+      for (var i = 0; i < 80; i++) {
+        final order = MemberHomeOrder(random: random);
+        final rows = order.arrange(deck, (row) => row.id);
+        starts.add(rows.first.id);
+        expect(order.arrange(deck.reversed, (row) => row.id), rows);
+        final reload = homeEntryFirst(rows, 'a', (row) => row.id);
+        expect(reload.first.id, 'a');
+        seconds.add(reload[1].id);
+        final neighbors = memberHomeNeighborIds(
+          directory,
+          ['b'],
+          [],
+          'a',
+          entry: 'a',
+          order: order,
+        );
+        expect(neighbors, reload.skip(1).map((row) => row.id));
+        expect(
+          pages.firstStepPending(
+            entry: 'a',
+            directory: directory,
+            favorites: [],
+            watching: (id) => id == 'b',
+            access: {},
+            order: order,
+          ),
+          reload[1].id == 'b',
+        );
+        final before = homeEntryFirst(
+          order.arrange(directory, (row) => row.id),
+          'a',
+          (row) => row.id,
+        );
+        order.reached(before, 1);
+        final later = order.arrange([...deck, card('d')], (row) => row.id);
+        expect(later.take(2).map((row) => row.id), ['a', 'c']);
+        expect(later.skip(2).map((row) => row.id).toSet(), {'b', 'd'});
+        expect(order.arrange(directory, (row) => row.id).map((row) => row.id), [
+          'a',
+          'c',
+        ]);
+      }
+      expect(starts, {'a', 'b', 'c'});
+      expect(seconds, {'b', 'c'});
+    },
+  );
+
+  test('a gallery hint can start checks only for the current member login', () {
+    const owner = (project: 'p', uid: 'u', login: 7);
+    String hint(String project, String user, int login, String id) =>
+        jsonEncode({
+          'scope': jsonEncode([project, user, login, id, 'rev']),
+          'generation': 'g',
+          'key': 'k',
+        });
+    expect(privateHomeNeighborHint(hint('p', 'u', 7, 'b'), owner), 'b');
+    for (final raw in [
+      null,
+      '{',
+      '{}',
+      hint('q', 'u', 7, 'b'),
+      hint('p', 'v', 7, 'b'),
+      hint('p', 'u', 8, 'b'),
+      hint('p', 'u', 7, 'bad/id'),
+    ]) {
+      expect(privateHomeNeighborHint(raw, owner), isNull);
+    }
+  });
+
+  test(
+    'the first Home swipe waits for B between A and C only until decided',
+    () async {
+      final source = StreamController<HomeOwnerPage?>(sync: true);
+      final pages = MemberHomeOwnerPages((_, _) => source.stream)..start();
+      addTearDown(source.close);
+      addTearDown(pages.dispose);
+      AvatarData public(String id) =>
+          AvatarData.fromMap({'id': id, 'isPublic': true});
+      final directory = [public('a'), public('c')];
+      final access = <String, String?>{};
+      bool pending({String entry = 'a'}) => pages.firstStepPending(
+        entry: entry,
+        directory: directory,
+        favorites: const ['z'],
+        watching: (id) => pages.privateIds.contains(id) || id == 'z',
+        access: access,
+      );
+      List<String> deck() => memberHomeCards(
+        directory,
+        pages.privateIds,
+        const ['z'],
+        {
+          for (final id in pages.privateIds)
+            if (access[id] == 'granted')
+              id: AvatarData.fromMap({'id': id, 'isPublic': false}),
+        },
+      ).map((row) => row.id).toList();
+
+      expect(deck(), ['a', 'c']);
+      expect(pending(), isTrue);
+      source.add(null);
+      expect(pending(), isTrue);
+      source.add((privatePortraits: {'b': null, 'd': null}, next: null));
+      expect(deck(), ['a', 'c']);
+      expect(pending(), isTrue);
+      expect(pending(entry: 'c'), isFalse);
+      access['b'] = 'granted';
+      expect(pending(), isFalse);
+      expect(deck(), ['a', 'b', 'c']);
+      for (final state in ['denied', 'error']) {
+        access['b'] = state;
+        expect(pending(), isFalse);
+        expect(deck(), ['a', 'c']);
+      }
+      source.add((privatePortraits: {}, next: null));
+      expect(pending(), isFalse);
+    },
+  );
+
+  test('a failed owner query releases the public neighbor', () async {
+    final source = StreamController<HomeOwnerPage?>(sync: true);
+    final pages = MemberHomeOwnerPages((_, _) => source.stream)..start();
+    addTearDown(source.close);
+    addTearDown(pages.dispose);
+    source.addError(StateError('owner query failed'));
+    expect(
+      pages.firstStepPending(
+        entry: 'a',
+        directory: [
+          for (final id in ['a', 'c'])
+            AvatarData.fromMap({'id': id, 'isPublic': true}),
+        ],
+        favorites: const [],
+        watching: (_) => false,
+        access: const {},
+      ),
+      isFalse,
+    );
+  });
+
   test(
     'warming another gallery key leaves one check for the selected file',
     () {

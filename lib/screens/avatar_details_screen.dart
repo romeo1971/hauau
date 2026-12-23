@@ -13,6 +13,7 @@ import '../services/profile_video_export.dart';
 import 'package:crypto/crypto.dart';
 import '../widgets/avatar_profile_fields.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -58,6 +59,7 @@ import '../services/video_trim_service.dart';
 import '../models/media_models.dart';
 import '../models/profile_media.dart';
 import '../widgets/media/media_progress_dialog.dart';
+import '../widgets/media/gallery_video_poster.dart';
 import '../widgets/media/profile_image_crop_dialog.dart';
 import '../theme/app_theme.dart';
 import '../widgets/avatar_bottom_nav_bar.dart';
@@ -149,13 +151,6 @@ class _NamedItem {
   final Widget widget;
   const _NamedItem({required this.name, required this.widget});
 }
-
-typedef _VideoSave = ({
-  String name,
-  ValueNotifier<int?> progress,
-  Future<Uint8List?>? frame,
-  VoidCallback? cancel,
-});
 
 // Only this owner's editor sees the local file. Never put its path in
 // AvatarData, a Firestore change, or the visitor's media list.
@@ -266,7 +261,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // owner's screen. A different file, owner or avatar releases its blob.
   final _clipPreviews = <String, web.ProfileClipPreview>{};
   final _profileDurations = <String, int>{};
-  final _videoSaves = <String, _VideoSave>{};
+  Map<String, ProfileVideoSave> get _videoSaves => _deletions.videoSaves;
   final _videoScroll = ScrollController();
   final _uploads = <String, _ProfileVideoUpload>{};
   final _uploadedTileKeys = <String, String>{};
@@ -275,6 +270,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   int _nextUpload = 0;
   Object? _lastProfileAction;
   final _pendingVideoPosters = <String, Uint8List?>{};
+  String? _showPosterUntilPlay;
+  StreamSubscription<AvatarMediaType>? _videoMetadataChanges;
+  bool _videoMetadataReady = false;
+  int _metadataRequest = 0;
 
   web.ProfileClipPreview _clipPreview(String url) {
     final hit = _clipPreviews[url];
@@ -301,6 +300,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       return true;
     });
     _pendingVideoPosters.removeWhere((url, _) => !urls.contains(url));
+    if (!urls.contains(_showPosterUntilPlay)) _showPosterUntilPlay = null;
     _localFrames.removeWhere((url, _) => !urls.contains(url));
     _uploadedTileKeys.removeWhere((url, _) => !urls.contains(url));
     _profileDurations.removeWhere((url, _) => !urls.contains(url));
@@ -390,7 +390,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   Future<ProfileMediaUpdate> _writeProfileMedia({
     required String avatarId,
     required bool video,
-    OwnerLogin? deletionOwner,
+    OwnerLogin? backgroundOwner,
     required void Function(ProfileMedia) change,
     void Function(Transaction, Map<String, Map<String, dynamic>>)?
     writeDocuments,
@@ -404,9 +404,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     final result = await db.runTransaction((tx) async {
       final data = (await tx.get(ref)).data();
       if (data == null) throw StateError('Avatar');
-      if (deletionOwner != null &&
-          (currentOwnerLogin() != deletionOwner ||
-              data['userId'] != deletionOwner.uid ||
+      if (backgroundOwner != null &&
+          (currentOwnerLogin() != backgroundOwner ||
+              data['userId'] != backgroundOwner.uid ||
               data['deleting'] == true)) {
         throw StateError('Profile changed');
       }
@@ -434,8 +434,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       writeDocuments?.call(tx, sources);
       return update;
     });
-    // A deletion can finish on a different visit to the same avatar.
-    if (deletionOwner == null) _applyProfileMediaUpdate(avatarId, result);
+    // Session-owned writes notify the current editor after commit.
+    if (backgroundOwner == null) _applyProfileMediaUpdate(avatarId, result);
     return result;
   }
 
@@ -525,7 +525,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     });
     if (video) _retainClips(media.urls);
     if (!_guided && video && previousHero != media.hero) {
-      unawaited(_initInlineFromHero());
+      if (_deletions.pendingTrimPoster == null ||
+          _deletions.pendingTrimPoster?.url != media.hero ||
+          _mediaTab != 'videos') {
+        unawaited(_initInlineFromHero());
+      }
       unawaited(_checkHeroVideoDuration());
     }
   }
@@ -701,6 +705,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
       if (update != null) {
         _applyProfileMediaUpdate(data.id, update);
+        if (_deletions.pendingTrimPoster != null && _mediaTab == 'videos') {
+          _resumeTrimPoster();
+          return;
+        }
       } else {
         setState(() {});
       }
@@ -718,6 +726,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // Rect? _cropArea; // ungenutzt
   // Medien-Tab: 'images' oder 'videos'
   String _mediaTab = 'images';
+  String? _tabChosenWhileLoading;
+  bool _openingProfile = kIsWeb;
+  bool _profileStarted = false;
   final _voiceSectionKey = GlobalKey();
   final _voiceController = ExpansibleController();
   bool _openVoiceOnLoad = false;
@@ -1170,54 +1181,107 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     );
   }
 
-  // Lade OriginalFileNames aus Firestore Media-Docs
   Future<void> _loadMediaOriginalNames(
     String avatarId, {
     AvatarSectionSession? visit,
   }) async {
     final login = currentOwnerLogin();
+    final request = ++_metadataRequest;
     final previous = Map.of(_mediaThumbUrls);
-    try {
-      final mediaList = await _mediaSvc.list(avatarId, visit: visit);
-      if (!mounted ||
-          _avatarData?.id != avatarId ||
-          currentOwnerLogin() != login) {
-        return;
-      }
+    bool current() =>
+        mounted &&
+        request == _metadataRequest &&
+        _avatarData?.id == avatarId &&
+        login == currentOwnerLogin() &&
+        (visit == null ||
+            identical(AvatarSectionSession.lookup(avatarId), visit));
 
-      String stripQuery(String u) {
-        final i = u.indexOf('?');
-        return i == -1 ? u : u.substring(0, i);
-      }
-
+    // Apply video metadata as soon as its own query completes. The shared
+    // owner stream can also confirm it before get() returns, or after a retry.
+    void accept(
+      List<AvatarMedia> rows, {
+      required bool videos,
+      bool live = false,
+    }) {
+      if (!current()) return;
+      final profileUrls = videos
+          ? {for (final url in _videoUrls) ProfileMedia.galleryKey(url): url}
+          : const <String, String>{};
       setState(() {
-        for (final media in mediaList) {
-          // originalFileName mit Basis-URL (ohne Token) speichern
-          final baseUrl = stripQuery(media.url);
-          if (media.type == AvatarMediaType.video &&
-              (media.durationMs ?? 0) > 0 &&
-              _videoUrls.contains(media.url)) {
-            _profileDurations[media.url] = media.durationMs!;
+        for (final media in rows) {
+          final url = videos
+              ? profileUrls[ProfileMedia.galleryKey(media.url)]
+              : media.url;
+          if (url == null) continue;
+          final key = ProfileMedia.key(url);
+          if (media.originalFileName?.isNotEmpty == true) {
+            _mediaOriginalNames[key] = media.originalFileName!;
           }
-          if (media.originalFileName != null &&
-              media.originalFileName!.isNotEmpty) {
-            _mediaOriginalNames[baseUrl] = media.originalFileName!;
+          if (videos && (media.durationMs ?? 0) > 0) {
+            _profileDurations[url] = media.durationMs!;
           }
-          // thumbUrl ebenfalls unter Basis-URL (ohne Token) speichern
-          if (media.thumbUrl != null &&
-              media.thumbUrl!.isNotEmpty &&
-              _mediaThumbUrls[baseUrl] == previous[baseUrl]) {
-            _mediaThumbUrls[baseUrl] = media.thumbUrl!;
+          if (media.thumbUrl?.isNotEmpty == true &&
+              !_pendingVideoPosters.containsKey(url) &&
+              (live || _mediaThumbUrls[key] == previous[key])) {
+            _mediaThumbUrls[key] = media.thumbUrl!;
           }
         }
-        _mediaOriginalNamesLoaded = true;
+        if (videos) _videoMetadataReady = true;
       });
-    } catch (e) {
-      if (mounted && _avatarData?.id == avatarId) {
-        setState(() => _mediaOriginalNamesLoaded = true);
+      // Prepare only the starred clip while the owner is still on Photos.
+      if (!kIsWeb ||
+          !videos ||
+          _mediaTab == 'videos' ||
+          visit?.confirmedAvatar == null) {
+        return;
       }
-      debugPrint('❌ Fehler beim Laden der OriginalFileNames: $e');
+      final hero = _visibleHeroVideo();
+      if (hero == null || _pendingVideoPosters.containsKey(hero)) return;
+      final image = _thumbUrlForMedia(hero);
+      if (image == null || ProfileMedia.key(image) == ProfileMedia.key(hero)) {
+        return;
+      }
+      unawaited(
+        precacheImage(
+          GalleryVideoPoster.profile(avatarId, hero, image),
+          context,
+          onError: (_, _) {},
+        ),
+      );
     }
+
+    _videoMetadataChanges?.cancel();
+    _videoMetadataChanges = visit?.galleryChanges.listen((type) {
+      if (type != AvatarMediaType.video ||
+          !current() ||
+          visit.confirmedAvatar == null) {
+        return;
+      }
+      final rows = _mediaSvc.loadedByType(visit, type);
+      if (rows != null) accept(rows, videos: true, live: true);
+    });
+
+    Future<void> load(AvatarMediaType type) async {
+      final video = type == AvatarMediaType.video;
+      try {
+        final rows = await _mediaSvc.listByType(avatarId, type, visit: visit);
+        if (!current()) return;
+        // A server snapshot can overtake the original get() on first open.
+        final latest =
+            video && visit != null && _mediaSvc.hasLiveType(visit, type)
+            ? _mediaSvc.loadedByType(visit, type)
+            : null;
+        accept(latest ?? rows, videos: video);
+      } catch (error) {
+        if (video && current()) setState(() => _videoMetadataReady = true);
+        debugPrint(
+          'Profile metadata unavailable (${type.name}, ${error.runtimeType})',
+        );
+      }
+    }
+
+    await Future.wait(AvatarMediaType.values.map(load));
+    if (current()) setState(() => _mediaOriginalNamesLoaded = true);
   }
 
   /// Gibt – falls vorhanden – die vom Backend generierte Thumbnail-URL
@@ -1332,8 +1396,74 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (kIsWeb && !_guided) {
+      final loc = context.watch<LocalizationService>();
+      web.setSessionStorage(
+        'hauau.details.labels',
+        jsonEncode({
+          'title': loc.t('avatars.details.appbarTitle'),
+          'hint': loc.t('avatars.details.mediaHint'),
+          'loading': loc.t('creatorAd.loading'),
+          'rtl': Directionality.of(context) == TextDirection.rtl,
+        }),
+      );
+    }
+    if (!kIsWeb ||
+        _profileStarted ||
+        _guided ||
+        _avatarData != null ||
+        _tabChosenWhileLoading != null) {
+      return;
+    }
+    final id = switch (ModalRoute.of(context)?.settings.arguments) {
+      AvatarData avatar || {'avatar': AvatarData avatar} => avatar.id,
+      {'avatarId': String id} || String id => id.trim(),
+      _ => null,
+    };
+    if (id != null && id.isNotEmpty) {
+      _mediaTab = AvatarSectionSession.savedProfileMediaTab(id);
+      unawaited(_openProfile());
+    }
+  }
+
+  AppLifecycleListener? _editorLifecycle;
+  bool _checkingSession = false;
+
+  Future<void> _resumeEditor() async {
+    if (!mounted ||
+        _checkingSession ||
+        web.browserIsOffline ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    final avatar = _avatarData;
+    final user = FirebaseAuth.instance.currentUser;
+    if (avatar == null ||
+        user == null ||
+        user.uid != avatar.userId ||
+        AvatarSectionSession.lookup(avatar.id)?.confirmedAvatar == null) {
+      return;
+    }
+    _checkingSession = true;
+    try {
+      // Reuse a valid token. On wake let Firebase renew an expired one
+      // while the editor is still open, before a possible browser reload.
+      await user.getIdToken();
+    } finally {
+      _checkingSession = false;
+    }
+  }
+
+  @override
   void initState() {
     super.initState();
+    if (kIsWeb && !_guided) {
+      _editorLifecycle = AppLifecycleListener(
+        onResume: () => _resumeEditor().ignore(),
+      );
+    }
     final guideAvatar = widget.guideAvatar;
     if (guideAvatar != null) {
       _useOwnVoice = true;
@@ -1413,50 +1543,58 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         });
       }
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted) return;
-      final args = ModalRoute.of(context)?.settings.arguments;
-      final selectedAvatar = switch (args) {
-        AvatarData avatar => avatar,
-        {'avatar': AvatarData avatar} => avatar,
-        _ => null,
-      };
-      String? avatarIdFromArgs;
-      if (selectedAvatar != null) {
-        AvatarSectionSession.open(selectedAvatar);
-        avatarIdFromArgs = selectedAvatar.id;
-      } else if (args is Map && args['avatarId'] is String) {
-        avatarIdFromArgs = (args['avatarId'] as String).trim();
-        _openVoiceOnLoad = args['showVoice'] == true;
-      } else if (args is String) {
-        avatarIdFromArgs = args.trim();
-      }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _openProfile());
+  }
 
-      // Fallback: Browser-Reload (Web) oder verlorene Navigation → letzte Avatar-ID aus SharedPreferences
-      if ((avatarIdFromArgs == null || avatarIdFromArgs.isEmpty) && kIsWeb) {
+  Future<void> _openProfile() async {
+    if (!mounted || _profileStarted) return;
+    _profileStarted = true;
+    final args = ModalRoute.of(context)?.settings.arguments;
+    final selectedAvatar = switch (args) {
+      AvatarData avatar => avatar,
+      {'avatar': AvatarData avatar} => avatar,
+      _ => null,
+    };
+    String? avatarIdFromArgs;
+    if (selectedAvatar != null) {
+      AvatarSectionSession.open(selectedAvatar);
+      avatarIdFromArgs = selectedAvatar.id;
+    } else if (args is Map && args['avatarId'] is String) {
+      avatarIdFromArgs = (args['avatarId'] as String).trim();
+      _openVoiceOnLoad = args['showVoice'] == true;
+    } else if (args is String) {
+      avatarIdFromArgs = args.trim();
+    }
+
+    // Fallback: Browser-Reload (Web) oder verlorene Navigation → letzte Avatar-ID aus SharedPreferences
+    if ((avatarIdFromArgs == null || avatarIdFromArgs.isEmpty) && kIsWeb) {
+      final prefs = await SharedPreferences.getInstance();
+      avatarIdFromArgs = prefs.getString('lastAvatarDetailsId');
+    }
+
+    if (avatarIdFromArgs != null && avatarIdFromArgs.isNotEmpty) {
+      final loading = _fetchLatest(avatarIdFromArgs, fallback: selectedAvatar);
+      // Für spätere Reloads merken
+      try {
         final prefs = await SharedPreferences.getInstance();
-        avatarIdFromArgs = prefs.getString('lastAvatarDetailsId');
-      }
-
-      if (avatarIdFromArgs != null && avatarIdFromArgs.isNotEmpty) {
-        _fetchLatest(avatarIdFromArgs, fallback: selectedAvatar);
-        // Für spätere Reloads merken
-        try {
-          final prefs = await SharedPreferences.getInstance();
-          await prefs.setString('lastAvatarDetailsId', avatarIdFromArgs);
-        } catch (_) {}
-      }
-    });
+        await prefs.setString('lastAvatarDetailsId', avatarIdFromArgs);
+      } catch (_) {}
+      await loading;
+    }
+    if (mounted && _avatarData == null && _openingProfile) {
+      setState(() => _openingProfile = false);
+    }
   }
 
   @override
   void dispose() {
+    _editorLifecycle?.dispose();
+    _stopReload?.call();
     _voiceController.dispose();
+    _videoMetadataChanges?.cancel();
     _deletionChanges?.cancel();
+    _profileScroll.dispose();
     _videoScroll.dispose();
-    for (final saving in _videoSaves.values) {
-      saving.cancel?.call();
-    }
     _retainClips();
     _avatarDocSubscription?.cancel();
     _firstNameController.dispose();
@@ -1912,12 +2050,32 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   Future<void> _fetchLatest(String id, {AvatarData? fallback}) async {
     try {
-      final snapshot = await AvatarSectionSession.avatar(id);
-      if (!mounted || snapshot.data() == null) return;
-      await _applyAvatar(
-        AvatarData.fromMap(snapshot.data()!),
-        snapshot: snapshot,
-      );
+      // The reload path may have verified ownership and decoded the image
+      // before this route is built. Use both in the first build when available.
+      final visit = kIsWeb ? AvatarSectionSession.lookup(id) : null;
+      final DocumentSnapshot<Map<String, dynamic>> snapshot;
+      try {
+        snapshot =
+            visit?.confirmedAvatar ?? await AvatarSectionSession.avatar(id);
+      } on StateError {
+        // The owner listener closes a pending read when the document is
+        // deleted or access is lost. Let _openProfile end the visual handoff.
+        if (visit != null &&
+            !identical(AvatarSectionSession.lookup(id), visit)) {
+          return;
+        }
+        rethrow;
+      }
+      final data = snapshot.data();
+      if (!mounted || data == null) return;
+      if (kIsWeb &&
+          (data['deleting'] == true ||
+              data['userId'] != FirebaseAuth.instance.currentUser?.uid ||
+              (visit != null &&
+                  !identical(AvatarSectionSession.lookup(id), visit)))) {
+        return;
+      }
+      await _applyAvatar(AvatarData.fromMap(data), snapshot: snapshot);
       if (mounted) await _resumeProfileUploads(id);
     } on FirebaseException catch (error) {
       if (mounted && error.code == 'unavailable' && fallback != null) {
@@ -1940,11 +2098,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       if (!_guided) {
         _watchDeletions(data);
         data = _deletions.onReturn(data);
+        _lastVideoWrite = _deletions.confirmedVideoStamp;
       }
       _retainClips();
       _mediaOriginalNames.clear();
       _mediaThumbUrls.clear();
       _mediaOriginalNamesLoaded = false;
+      _videoMetadataReady = false;
       _cloneNotice = null;
     }
     // A text/profile save can return after a media transaction. Its draft
@@ -1969,8 +2129,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       _avatarData = data;
       if (!_guided) {
         if (!sameAvatar) {
-          _mediaTab =
-              AvatarSectionSession.lookup(data.id)?.profileMediaTab ?? 'images';
+          final choice = _tabChosenWhileLoading;
+          final session = AvatarSectionSession.lookup(data.id);
+          _mediaTab = choice ?? session?.profileMediaTab ?? 'images';
+          if (choice != null) {
+            session?.profileMediaTab = choice;
+            _tabChosenWhileLoading = null;
+          }
         }
         final keepDraft =
             sameAvatar &&
@@ -2037,9 +2202,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         final known =
             _mediaSvc.loadedByType(visit, AvatarMediaType.video) ??
             visit.galleryCache.media(AvatarMediaType.video);
+        final profileUrls = {
+          for (final url in _videoUrls) ProfileMedia.galleryKey(url): url,
+        };
         for (final video in known ?? const <AvatarMedia>[]) {
-          if (!_videoUrls.contains(video.url)) continue;
-          final key = ProfileMedia.key(video.url);
+          final url = profileUrls[ProfileMedia.galleryKey(video.url)];
+          if (url == null) continue;
+          final key = ProfileMedia.key(url);
           if (video.thumbUrl?.isNotEmpty == true) {
             _mediaThumbUrls.putIfAbsent(key, () => video.thumbUrl!);
           }
@@ -2169,7 +2338,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     await _checkHeroVideoDuration();
     if (!mounted) return;
     // Hero-Video in Großansicht initialisieren
-    _initInlineFromHero();
+    if (!sameAvatar &&
+        _deletions.pendingTrimPoster != null &&
+        _mediaTab == 'videos') {
+      _resumeTrimPoster();
+    } else {
+      _initInlineFromHero();
+    }
     // Kein Autogenerieren mehr – Generierung erfolgt nur auf Nutzeraktion
   }
 
@@ -2191,13 +2366,30 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // Obsolet: Rundes Avatarbild oben wurde entfernt (Hintergrundbild reicht aus)
 
   // Hero-Media Navigation (außerhalb ScrollView, direkt unter AppBar)
+  void _switchProfileTab(String tab) => setState(() {
+    if (_avatarData == null) _tabChosenWhileLoading = tab;
+    if (_mediaTab != tab) {
+      _lastProfileAction = null;
+      AvatarSectionSession.lookup(_avatarData?.id ?? '')?.profileMediaTab = tab;
+      if (tab == 'images') unawaited(_inlineVideoController?.pause());
+      _selectedRemoteImages.clear();
+      _selectedRemoteVideos.clear();
+      _selectedLocalImages.clear();
+      _selectedLocalVideos.clear();
+    }
+    _mediaTab = tab;
+    if (tab == 'videos' && _deletions.pendingTrimPoster != null) {
+      _resumeTrimPoster();
+    }
+  });
+
   Widget _buildHeroMediaNav() {
     return MediaNavigationBar(
       currentTab: _mediaTab,
       currentViewMode: _heroViewMode,
       imageCount: _visibleImages.length,
       slug: _avatarSlug,
-      onCreateSlug: _createSlugFlow,
+      onCreateSlug: _avatarData == null ? null : _createSlugFlow,
       onShowSlug: _showSlugInfo,
       onCopySlug: () async {
         final s = _avatarSlug;
@@ -2210,19 +2402,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ).showSnackBar(const SnackBar(content: Text('Kopiert')));
         }
       },
-      onTabChanged: (tab) => setState(() {
-        if (_mediaTab != tab) {
-          _lastProfileAction = null;
-          AvatarSectionSession.lookup(_avatarData?.id ?? '')?.profileMediaTab =
-              tab;
-          if (tab == 'images') unawaited(_inlineVideoController?.pause());
-          _selectedRemoteImages.clear();
-          _selectedRemoteVideos.clear();
-          _selectedLocalImages.clear();
-          _selectedLocalVideos.clear();
-        }
-        _mediaTab = tab;
-      }),
+      onTabChanged: _switchProfileTab,
       onUpload: _profileMediaBusy || _avatarData == null
           ? null
           : () => _runProfileAction(
@@ -2248,6 +2428,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   Widget _buildMediaContent() {
     final images = _visibleImages;
     final videos = _visibleVideos;
+    final loadingProfile = _openingProfile && _avatarData == null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -2262,17 +2443,16 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
         SizedBox(
           height: 12,
-          child: _deletions.saving
+          child: _deletions.saving || loadingProfile
               ? const Center(child: LinearProgressIndicator(minHeight: 2))
               : null,
         ),
 
-        // Medienbereich (gelber Rahmen-Bereich) – show/hide
-        if (_mediaTab == 'videos')
-          for (final saving in _videoSaves.values) _videoSavingStatus(saving),
         AbsorbPointer(
           absorbing: _profileMediaBusy,
-          child: _mediaTab == 'images'
+          child: loadingProfile
+              ? const SizedBox(height: DetailsVideoMediaSection.previewHeight)
+              : _mediaTab == 'images'
               ? DetailsImageMediaSection(
                   // View Mode
                   heroViewMode: _heroViewMode,
@@ -2413,7 +2593,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   playNetworkInline: _playNetworkInline,
                   thumbnailForRemote: _thumbnailForRemote,
                   thumbUrlForMedia: _thumbUrlForMedia,
-                  posterMetadataReady: _mediaOriginalNamesLoaded || _guided,
+                  posterMetadataReady: _videoMetadataReady || _guided,
+                  showPosterUntilPlay: _showPosterUntilPlay,
                   toggleVideoAudio: (url) => _runProfileAction(
                     () => _writeProfileMedia(
                       avatarId: _avatarData!.id,
@@ -2437,6 +2618,17 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   onDeleteConfirm: () =>
                       _runProfileAction(_confirmDeleteSelectedImages),
                   onTrashIconTap: (url) {
+                    if (videos.length == 1 &&
+                        videos.single == url &&
+                        _uploads.isEmpty &&
+                        !_deletingVideos) {
+                      unawaited(
+                        _runProfileAction(
+                          () => _confirmDeleteSelectedImages(singleVideo: url),
+                        ),
+                      );
+                      return;
+                    }
                     setState(() {
                       if (_selectedRemoteVideos.contains(url)) {
                         _selectedRemoteVideos.remove(url);
@@ -2449,6 +2641,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   videoControllerForThumb: _videoControllerForThumb,
                   // Original-Dateiname Resolver
                   fileNameFromUrl: _fileNameFromUrl,
+                  posterLabel: context.read<LocalizationService>().t(
+                    'avatars.setup.videoPoster',
+                  ),
+                  onChoosePoster: (url) => _runProfileAction(() {
+                    unawaited(_inlineVideoController?.pause());
+                    return _chooseGuideVideoPoster(url);
+                  }),
                   onTrimVideo: (url) => _runProfileAction(() {
                     final upload = _uploads[url];
                     return upload == null
@@ -2471,6 +2670,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ),
           child: Column(
             children: [
+              // Reserve the collapsed Avatar Info row and its spacing.
+              if (loadingProfile) const SizedBox(height: 50 + 12),
               if (_avatarData case final avatar?) ...[
                 AvatarProfileFields(
                   key: ValueKey((avatar.userId, avatar.id)),
@@ -5275,7 +5476,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<void> _playNetworkInline(String url) async {
-    if (url == _visibleHeroVideo()) await _initInlineFromHero(play: true);
+    if (url != _visibleHeroVideo()) return;
+    if (_showPosterUntilPlay == url) {
+      setState(() => _showPosterUntilPlay = null);
+    }
+    await _initInlineFromHero(play: true);
   }
 
   // Lokales Video im großen Player abspielen
@@ -5855,6 +6060,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         _avatarData?.userId == login.uid &&
         currentOwnerLogin() == login;
     if (!current()) return;
+    unawaited(VideoTrimService.resumeSourceCleanup(login));
     try {
       final recovery = GalleryUploadRecovery(
         avatarId: avatarId,
@@ -6045,10 +6251,26 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         break;
       }
       try {
+        MediaRights? trimRights;
         final clip = await showDialog<ProfileVideoClip>(
           context: context,
           barrierDismissible: false,
-          builder: (_) => ProfileVideoClipDialog.picked(file, setup: _guided),
+          builder: (_) => ProfileVideoClipDialog.picked(
+            file,
+            setup: _guided,
+            authorizeTrim: (dialog) async {
+              if (!current()) return null;
+              if (trimRights != null) return trimRights;
+              final rights = await MediaRights.ask(
+                dialog,
+                file.name,
+                paid: false,
+                forUpload: true,
+              );
+              if (!current() || !dialog.mounted) return null;
+              return trimRights = rights;
+            },
+          ),
         );
         if (clip == null) continue;
         if (!await _canContinueProfileAction() || !current() || !mounted) break;
@@ -6056,8 +6278,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         if (!ProfileVideoExport.acceptsDuration(durationMs)) {
           throw const FormatException('Hero video');
         }
-        // Only local work can overlap consent. Reserve and upload strictly
-        // after acceptance, and only for the selected range.
+        // A server cut already obtained consent for this source. Only the
+        // resulting MP4 enters the profile upload and recovery queue.
         final bytes = clip.bytes;
         final digest = bytes == null
             ? null
@@ -6088,16 +6310,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         }
         final MediaRights? rights;
         try {
-          rights = await MediaRights.ask(
-            context,
-            clip.name!,
-            paid: false,
-            forUpload: true,
-            // The outgoing modal barrier must not swallow a tap on the new tile.
-            animationStyle: _guided
-                ? null
-                : const AnimationStyle(reverseDuration: Duration.zero),
-          );
+          rights =
+              trimRights ??
+              await MediaRights.ask(
+                context,
+                clip.name!,
+                paid: false,
+                forUpload: true,
+                // The outgoing modal barrier must not swallow a tap on the new tile.
+                animationStyle: _guided
+                    ? null
+                    : const AnimationStyle(reverseDuration: Duration.zero),
+              );
         } catch (_) {
           local?.close();
           rethrow;
@@ -6132,10 +6356,27 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             );
           }
         } else {
+          final action = _foregroundProfileAction;
           pending.add(
             _enqueueVideo(local, save).then<void>(
-              (_) {
+              (_) async {
                 saved++;
+                if (accepted.length != 1 || local.editing) return;
+                final media = await local.published.future;
+                if (media == null ||
+                    !current() ||
+                    !_videoCurrent(media.url) ||
+                    _mediaTab != 'videos' ||
+                    !identical(_lastProfileAction, action) ||
+                    _profileMediaBusy) {
+                  return;
+                }
+                await _runProfileAction(
+                  () => _chooseGuideVideoPoster(
+                    media.url,
+                    bytes: convertHero ? null : bytes,
+                  ),
+                );
               },
               onError: (Object error) {
                 failed.add('${file.name} ($error)');
@@ -6282,65 +6523,129 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
   }
 
-  Widget _videoSavingStatus(_VideoSave saving) {
-    final loc = context.read<LocalizationService>();
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        children: [
-          if (saving.frame != null)
-            FutureBuilder<Uint8List?>(
-              future: saving.frame,
-              builder: (_, snapshot) => snapshot.data == null
-                  ? const SizedBox.shrink()
-                  : Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: Image.memory(
-                        snapshot.data!,
-                        width: 36,
-                        height: 64,
-                        fit: BoxFit.cover,
+  Widget _videoSavingStatus(
+    BuildContext dialogContext,
+    ProfileVideoSave saving,
+  ) {
+    final loc = dialogContext.watch<LocalizationService>();
+    return Dialog(
+      insetPadding: const EdgeInsets.all(14),
+      child: SingleChildScrollView(
+        primary: false,
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+        child: ValueListenableBuilder<int?>(
+          valueListenable: saving.progress,
+          builder: (_, percent, preview) {
+            // The upload can finish before Firestore confirms the new clip.
+            final value = percent?.clamp(0, 99);
+            final title = loc.t(
+              percent == null || percent < 60
+                  ? 'avatars.details.trimmingVideo'
+                  : 'avatars.details.savingData',
+            );
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    ?preview,
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  title,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              if (value != null)
+                                Padding(
+                                  padding: const EdgeInsetsDirectional.only(
+                                    start: 8,
+                                  ),
+                                  child: Text(
+                                    '$value %',
+                                    style: const TextStyle(
+                                      color: AppColors.lightBlue,
+                                      fontSize: 21,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          if (_videoSaves.length > 1)
+                            Text(
+                              saving.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          const SizedBox(height: 8),
+                          LinearProgressIndicator(
+                            value: value == null ? null : value / 100,
+                            semanticsLabel: title,
+                            minHeight: 8,
+                            borderRadius: BorderRadius.circular(4),
+                            backgroundColor: Colors.white24,
+                            color: AppColors.magenta,
+                          ),
+                        ],
                       ),
                     ),
-            ),
-          Expanded(
-            child: ValueListenableBuilder<int?>(
-              valueListenable: saving.progress,
-              builder: (_, percent, _) => Column(
-                children: [
-                  Text(
-                    percent == null
-                        ? loc.t('avatars.details.cropImage')
-                        : percent == 100
-                        ? loc.t('avatars.details.savingData')
-                        : loc.t(
-                            'avatars.details.fileSavingMessage',
-                            params: {'name': saving.name},
+                  ],
+                ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Text(
+                          loc.t('avatars.details.posterAfterTrim'),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
                           ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  LinearProgressIndicator(
-                    value: percent != null && percent > 0 && percent < 100
-                        ? percent / 100
-                        : null,
-                  ),
-                ],
-              ),
-            ),
-          ),
-          if (saving.cancel != null)
-            ValueListenableBuilder<int?>(
-              valueListenable: saving.progress,
-              builder: (_, value, _) => value == 100
-                  ? const SizedBox.shrink()
-                  : IconButton(
-                      onPressed: saving.cancel,
-                      icon: const Icon(Icons.close),
-                      tooltip: loc.t('buttons.cancel'),
+                        ),
+                      ),
                     ),
-            ),
-        ],
+                    if (percent != 100)
+                      TextButton(
+                        onPressed: saving.cancel,
+                        style: TextButton.styleFrom(
+                          foregroundColor: AppColors.lightBlue,
+                        ),
+                        child: Text(loc.t('buttons.cancel')),
+                      ),
+                  ],
+                ),
+              ],
+            );
+          },
+          child: saving.frame == null
+              ? null
+              : FutureBuilder<Uint8List?>(
+                  future: saving.frame,
+                  builder: (_, snapshot) => snapshot.data == null
+                      ? const SizedBox.shrink()
+                      : Padding(
+                          padding: const EdgeInsetsDirectional.only(end: 10),
+                          child: Image.memory(
+                            snapshot.data!,
+                            width: 36,
+                            height: 64,
+                            fit: BoxFit.cover,
+                          ),
+                        ),
+                ),
+        ),
       ),
     );
   }
@@ -7750,7 +8055,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
   }
 
-  Future<void> _confirmDeleteSelectedImages() async {
+  Future<void> _confirmDeleteSelectedImages({String? singleVideo}) async {
     final avatarId = _avatarData!.id;
     final login = currentOwnerLogin();
     if (login == null || _avatarData?.userId != login.uid) return;
@@ -7762,7 +8067,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     // A listener can update the list while the confirmation is visible.
     final video = _mediaTab == 'videos';
     final images = video ? <String>[] : List.of(_selectedRemoteImages);
-    final videos = video ? List.of(_selectedRemoteVideos) : <String>[];
+    final videos = singleVideo != null
+        ? [singleVideo]
+        : video
+        ? List.of(_selectedRemoteVideos)
+        : <String>[];
     final localImages = video ? <String>{} : Set.of(_selectedLocalImages);
     final localVideos = video ? Set.of(_selectedLocalVideos) : <String>{};
     final visibleHero = _visibleHeroVideo();
@@ -7934,6 +8243,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
     // The dialog owns the foreground action only through confirmation.
     // The session keeps the selected URLs hidden across tab/route changes.
+    if (_deletions.isClosed) _watchDeletions(_avatarData!);
     final deletion = _deletions.run(
       video: video,
       urls: selected,
@@ -7948,7 +8258,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         return _writeProfileMedia(
           avatarId: avatarId,
           video: video,
-          deletionOwner: login,
+          backgroundOwner: login,
           originals: documents.values.expand((docs) => docs),
           invalidateDynamics: deletingHero,
           confirmedDynamicsUrl: confirmedDynamics,
@@ -7972,7 +8282,15 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     unawaited(
       deletion.then<void>(
         (saved) {
-          if (!saved || currentOwnerLogin() != login) return;
+          if (currentOwnerLogin() != login) return;
+          if (!saved) {
+            if (messenger.mounted) {
+              messenger.showSnackBar(
+                buildErrorSnackBar(loc.t('avatars.details.deleteFailed')),
+              );
+            }
+            return;
+          }
           if (current()) _recentlyTrimmedVideoUrls.removeAll(videos);
           if (messenger.mounted) {
             messenger.showSnackBar(buildSuccessSnackBar(message));
@@ -8062,7 +8380,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         ? ((ModalRoute.of(context)?.settings.arguments as Map)['embed'] == true)
         : false);
 
-    return Scaffold(
+    final editor = Scaffold(
       appBar: AppBar(
         title: Text(
           context.watch<LocalizationService>().t('avatars.details.appbarTitle'),
@@ -8108,11 +8426,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         ),
         child: Column(
           children: [
-            // Hero-Media Navigation (außerhalb des ScrollView-Paddings)
             _buildHeroMediaNav(),
             // Scrollable Content
             Expanded(
               child: SingleChildScrollView(
+                controller: kIsWeb && !isEmbed ? _profileScroll : null,
                 padding: const EdgeInsets.all(16.0),
                 child: Form(
                   key: _formKey,
@@ -8144,6 +8462,254 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             )
           : null,
     );
+    if (!kIsWeb || isEmbed) return editor;
+    _prepareReload(backgroundImage);
+    return NotificationListener<ScrollEndNotification>(
+      onNotification: (event) {
+        if (event.depth == 0 &&
+            event.metrics.axis == Axis.vertical &&
+            _handedOver) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted ||
+                !_profileScroll.hasClients ||
+                !_canCaptureProfile()) {
+              return;
+            }
+            final offset = _profileScroll.offset;
+            if (offset != _profileOffset) {
+              setState(() => _profileOffset = offset);
+            }
+          });
+        }
+        return false;
+      },
+      child: RepaintBoundary(key: _profileFrame, child: editor),
+    );
+  }
+
+  final _profileScroll = ScrollController();
+  late double _profileOffset = web.detailsStartScroll;
+  final _profileFrame = GlobalKey();
+  VoidCallback? _stopReload;
+  (Object, double)? _frameVersion;
+  int _frameRequest = 0;
+  bool _handedOver = false;
+
+  // Inspect the content only when taking a new image. A tap or wheel event
+  // alone says nothing about whether an editor is open or contains a draft.
+  bool _canCaptureProfile() {
+    var safe = true;
+    void inspect(Element element) {
+      if (!safe) return;
+      final widget = element.widget;
+      if (widget is Expansible) {
+        safe = !widget.controller.isExpanded;
+        return;
+      }
+      if (widget is EditableText) {
+        safe = false;
+        return;
+      }
+      element.visitChildElements(inspect);
+    }
+
+    _profileFrame.currentContext?.visitChildElements(inspect);
+    return safe;
+  }
+
+  void _prepareReload(String? background) {
+    final avatar = _avatarData;
+    if (avatar == null) {
+      if (!_openingProfile) web.finishDetailsStart();
+      return;
+    }
+    final id = avatar.id;
+    final video = _mediaTab == 'videos' ? _visibleHeroVideo() : null;
+    final poster = video == null ? null : _thumbUrlForMedia(video);
+    final size = MediaQuery.sizeOf(context);
+    final locale = Localizations.localeOf(context);
+    final version = (
+      id,
+      _mediaTab,
+      _profileMediaBusy,
+      _pendingVideoPosters.isNotEmpty,
+      _deletions.saving,
+      _isDirty,
+      background,
+      video,
+      poster,
+      _avatarSlug,
+      _videoMetadataReady,
+      size,
+      locale,
+      avatar.updatedAt,
+      Object.hashAll(_mediaOriginalNames.values),
+      Object.hashAll(_visibleVideos),
+      Object.hashAll(_mediaThumbUrls.values),
+      Object.hashAll(_visibleImages),
+    );
+    final offset = _profileOffset;
+    final frame = (version, offset);
+    if (_frameVersion == frame) return;
+    _frameVersion = frame;
+    final request = ++_frameRequest;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      bool current() => mounted && _frameRequest == request;
+      if (!current()) return;
+      final binding = WidgetsBinding.instance;
+      await binding.waitUntilFirstFrameRasterized;
+      if (!current()) return;
+      if (!_handedOver && _profileOffset > 0 && _profileScroll.hasClients) {
+        final position = _profileScroll.position;
+        final target = _profileOffset.clamp(0.0, position.maxScrollExtent);
+        if (position.pixels != target) position.jumpTo(target);
+      }
+      final login = currentOwnerLogin();
+      final visit = AvatarSectionSession.lookup(id);
+      bool eligible() =>
+          mounted &&
+          _frameVersion?.$1 == version &&
+          !_isDirty &&
+          !_profileMediaBusy &&
+          !_deletions.saving &&
+          !_openVoiceOnLoad &&
+          _pendingVideoPosters.isEmpty &&
+          ModalRoute.of(context)?.isCurrent == true &&
+          visit?.confirmedAvatar != null &&
+          currentOwnerLogin() == login;
+      // A new server-confirmed owner can reuse the same pixels while the
+      // image streams decode. Include selection, filenames and poster versions.
+      final revision = sha256
+          .convert(
+            utf8.encode(
+              jsonEncode([
+                login?.project,
+                login?.uid,
+                login?.login,
+                id,
+                _mediaTab,
+                _profileOffset,
+                background,
+                _avatarSlug,
+                locale.toString(),
+                video,
+                for (final url
+                    in (_mediaTab == 'videos'
+                        ? _visibleVideos
+                        : _visibleImages))
+                  [
+                    url,
+                    _thumbUrlForMedia(url),
+                    _mediaOriginalNames[ProfileMedia.key(url)],
+                  ],
+              ]),
+            ),
+          )
+          .toString();
+      void retain(String encoded) {
+        if (login == null || login.login == null || !eligible()) return;
+        // Keep the last safe view during encoding of a new scroll position.
+        _stopReload?.call();
+        _stopReload = web.onDetailsLeave(() {
+          if (!eligible() ||
+              web.browserIsOffline ||
+              Uri.base.fragment.split('?').first != '/avatar-details') {
+            return;
+          }
+          web.setSessionStorage(
+            'hauau.details.once',
+            jsonEncode({
+              'time': DateTime.now().millisecondsSinceEpoch,
+              'account': jsonEncode({
+                'project': login.project,
+                'uid': login.uid,
+                'login': login.login,
+              }),
+              'id': id,
+              'route': Uri.base.fragment,
+              'tab': _mediaTab,
+              'width': size.width,
+              'height': size.height,
+              'scroll': offset,
+              'png': encoded,
+              'revision': revision,
+              'updatedAt': avatar.updatedAt.millisecondsSinceEpoch,
+            }),
+          );
+        });
+      }
+
+      final reused = eligible() ? web.detailsFrame(revision) : null;
+      if (reused != null) retain(reused);
+      // Join the same image streams as the editor. Do not fetch extra media.
+      final images = <ImageProvider>{
+        if (background != null) NetworkImage(background),
+        if (video != null && poster != null && video != poster)
+          GalleryVideoPoster.profile(id, video, poster),
+        if (_mediaTab == 'images')
+          for (final url in _visibleImages.take(2)) NetworkImage(url),
+      };
+      var decoded = true;
+      await Future.wait(
+        images.map(
+          (image) =>
+              precacheImage(image, context, onError: (_, _) => decoded = false),
+        ),
+      ).timeout(
+        const Duration(seconds: 2),
+        onTimeout: () {
+          decoded = false;
+          return [];
+        },
+      );
+      if (!current()) return;
+      await binding.endOfFrame;
+      if (!current()) return;
+      // Keep the previous frame available for another reload until its
+      // successor has registered the pagehide callback, including PNG encoding.
+      try {
+        if (!decoded || (video != null && poster == null)) {
+          return;
+        }
+        if (login == null ||
+            login.login == null ||
+            !eligible() ||
+            reused != null ||
+            !_canCaptureProfile()) {
+          return;
+        }
+        final boundary = _profileFrame.currentContext?.findRenderObject();
+        if (boundary is! RenderRepaintBoundary || boundary.size.height > 1500) {
+          return;
+        }
+        try {
+          final image = await boundary.toImage(pixelRatio: 1.5);
+          try {
+            final bytes = await image.toByteData(
+              format: ui.ImageByteFormat.png,
+            );
+            if (bytes == null || bytes.lengthInBytes > 1500000 || !eligible()) {
+              return;
+            }
+            final encoded = base64Encode(bytes.buffer.asUint8List());
+            retain(encoded);
+          } finally {
+            image.dispose();
+          }
+        } catch (_) {
+          // Some renderers cannot export a platform view.
+        }
+      } finally {
+        if (current() && !_handedOver) {
+          _handedOver = true;
+          web.finishDetailsStart(
+            onTab: (tab) {
+              if (mounted && _mediaTab != tab) _switchProfileTab(tab);
+            },
+          );
+        }
+      }
+    });
   }
 
   Future<List<QueryDocumentSnapshot<Map<String, dynamic>>>> _profileMediaDocs(
@@ -9515,7 +10081,23 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // Zusätzliche Initialisierung erfolgt in _applyAvatar(), wo wir den Listener starten.
 
   void _syncProfileVideos(String avatarId, Map<String, dynamic> data) {
+    // A listener can still be delivering the pre-delete or pre-trim snapshot.
+    // Reject it before it can cancel an edit or repopulate either tile.
+    final stamp = switch (data['updatedAt']) {
+      int value => value,
+      Timestamp value => value.millisecondsSinceEpoch,
+      _ => null,
+    };
+    if (stamp != null && stamp < (_lastVideoWrite ?? 0)) return;
     final media = ProfileMedia.fromAvatar(data, video: true);
+    // Another editor can publish a replacement while FFmpeg is still
+    // processing this source. Never stop our own pending transaction.
+    for (final entry in _videoSaves.entries) {
+      if (entry.value.progress.value != 100 &&
+          !media.urls.contains(entry.key)) {
+        entry.value.cancel();
+      }
+    }
     if (listEquals(_videoUrls, media.urls) &&
         _getHeroVideoUrl() == media.hero &&
         mapEquals(_videoAudioEnabled, media.audio)) {
@@ -9526,7 +10108,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       media: media,
       training: {if (media.hero != null) 'heroVideoUrl': media.hero},
       resetDynamics: false,
-      fields: {'training.heroVideoUrl': media.hero},
+      fields: {
+        'training.heroVideoUrl': media.hero,
+        if (stamp != null) 'updatedAt': stamp,
+      },
     ));
   }
 
@@ -9586,6 +10171,79 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     await _editHeroVideo(url);
   }
 
+  void _resumeTrimPoster() {
+    final session = _deletions;
+    final poster = session.pendingTrimPoster;
+    if (poster == null) return;
+    final url = poster.url;
+    if (!_videoCurrent(url)) {
+      session.pendingTrimPoster = null;
+      unawaited(_initInlineFromHero());
+      return;
+    }
+    final action = _lastProfileAction;
+    // Do not mount another web video surface during the route transition.
+    final animation = ModalRoute.of(context)?.animation;
+    if (animation != null && animation.status == AnimationStatus.forward) {
+      void onStatus(AnimationStatus status) {
+        animation.removeStatusListener(onStatus);
+        if (status == AnimationStatus.completed &&
+            mounted &&
+            identical(session, _deletions) &&
+            identical(action, _lastProfileAction)) {
+          _resumeTrimPoster();
+        }
+      }
+
+      animation.addStatusListener(onStatus);
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted ||
+          !identical(session, _deletions) ||
+          session.pendingTrimPoster?.url != url ||
+          !_videoCurrent(url) ||
+          ModalRoute.isCurrentOf(context) != true) {
+        return;
+      }
+      session.pendingTrimPoster = null;
+      if (_mediaTab == 'videos' &&
+          identical(action, _lastProfileAction) &&
+          !_profileMediaBusy) {
+        await _runProfileAction(
+          () => _chooseGuideVideoPoster(url, bytes: poster.bytes),
+        );
+      }
+      if (mounted && identical(session, _deletions)) {
+        await _initInlineFromHero();
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  int? _savedPosterPosition(AvatarSectionSession? visit, String url) {
+    final poster = _thumbUrlForMedia(url);
+    if (visit == null || poster == null) return null;
+    final cached = visit.galleryCache.posterPosition(url, poster);
+    if (cached != null) return cached;
+    final rows =
+        _mediaSvc.loadedByType(visit, AvatarMediaType.video) ??
+        visit.galleryCache.media(AvatarMediaType.video);
+    if (rows == null) return null;
+    for (final row in rows) {
+      if (row.posterPositionMs == null ||
+          row.thumbUrl != poster ||
+          ProfileMedia.galleryKey(row.url) != ProfileMedia.galleryKey(url)) {
+        continue;
+      }
+      final pair = jsonEncode([row.url, poster]);
+      if (sha256.convert(utf8.encode(pair)).toString() == row.posterRevision) {
+        return row.posterPositionMs;
+      }
+    }
+    return null;
+  }
+
   Future<void> _chooseGuideVideoPoster(String url, {Uint8List? bytes}) async {
     if (!await _canContinueProfileAction() ||
         !mounted ||
@@ -9604,6 +10262,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       'avatars.details.videoLoadFailed',
     );
     final previous = _guidePoster;
+    final visit = AvatarSectionSession.lookup(id);
+    int? selectionMs;
     final previewUrl = kIsWeb && bytes != null
         ? cache.remember(
             url,
@@ -9622,12 +10282,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         previewUrl: previewUrl,
         previewCache: cache,
         avatarId: id,
-        resolveMediaId: () async {
+        resolveVideo: () async {
           final docs = await _profileMediaDocs(id, url, video: true);
-          if (docs.isEmpty) throw StateError(loadError);
-          return docs.single.id;
+          if (docs.isEmpty ||
+              !FirebaseStorageService.sameObject(
+                docs.single.data()['url'] as String?,
+                url,
+              )) {
+            throw StateError(loadError);
+          }
+          return docs.single;
         },
-        initialPositionMs: draft?.posterMs,
+        initialPositionMs: draft?.posterMs ?? _savedPosterPosition(visit, url),
         onPositionChanged: (ms) {
           if (draft == null || _getHeroVideoUrl() != url) return;
           draft.posterMs = ms;
@@ -9635,11 +10301,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         },
         onSelected: (position, frame) {
           if (!current()) return;
+          selectionMs = position.inMilliseconds;
           draft?.edit(null, ProfileMedia.key(url));
           setState(() {
             _foregroundProfileAction = null;
             if (!_guided) {
               _pendingVideoPosters[url] = frame;
+              if (_visibleHeroVideo() == url) _showPosterUntilPlay = url;
               return;
             }
             _guidePoster = (
@@ -9651,9 +10319,24 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           });
         },
         onComplete: (posterUrl) {
+          if (login == currentOwnerLogin() &&
+              visit?.confirmedAvatar != null &&
+              selectionMs != null) {
+            visit!.galleryCache.confirmPoster(url, posterUrl, selectionMs!);
+          }
           if (!current()) return;
           setState(() {
             _mediaThumbUrls[ProfileMedia.key(url)] = posterUrl;
+            // Keep the accepted selection visible while the published JPEG
+            // decodes. The initial upload frame is obsolete at this point.
+            if (!_guided) {
+              final frame = _pendingVideoPosters[url];
+              if (frame == null) {
+                _localFrames.remove(url);
+              } else {
+                _localFrames[url] = frame;
+              }
+            }
             if (_guided) {
               _guidePoster = (
                 videoUrl: url,
@@ -9776,7 +10459,24 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         .doc();
     String? confirmedDynamics;
     final foreground = editAction ?? _foregroundProfileAction;
+    final guided = _guided;
+    final editorRoute = ModalRoute.of(context);
+    final session = _deletions;
+    ProfileVideoSave? saving;
+    bool ownsCut() =>
+        login != null &&
+        currentOwnerLogin() == login &&
+        (guided
+            ? current()
+            : saving != null &&
+                  identical(
+                    session.videoSaves[url]?.progress,
+                    saving?.progress,
+                  ) &&
+                  !session.pending(url, video: true));
     final local = web.ProfileClipPreview();
+    final frame = Completer<Uint8List?>();
+    Uint8List? encoded;
     final String? result;
     try {
       result = await VideoTrimService.showTrimDialogAndTrim(
@@ -9787,30 +10487,35 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         // replacing the selected slot (or a star tap) can change Dynamics.
         heroVideo: true,
         selectedSeconds: RangeValues(clip.startMs / 1000, clip.endMs / 1000),
-        preparedClip: clip.bytes,
-        onStarted: _guided
+        onEncoded: (bytes) {
+          if (!kIsWeb || !ownsCut()) return;
+          encoded = bytes;
+          if (!guided) {
+            frame.complete(
+              web.readVideoPoster(local.remember(url, bytes, 'video/mp4')),
+            );
+          }
+        },
+        progressBuilder: guided
+            ? null
+            : (ctx) => _videoSavingStatus(ctx, saving!),
+        onStarted: guided
             ? null
             : (operation) {
-                if (!current() || _videoSaves.containsKey(url)) {
+                final save = (
+                  name: _fileNameFromUrl(url),
+                  progress: operation.progress,
+                  frame: kIsWeb ? frame.future : null,
+                  cancel: operation.cancel,
+                );
+                if (!current() || !session.startTrim(url, save)) {
                   operation.cancel();
                   return;
                 }
-                final frame = kIsWeb && clip.bytes != null
-                    ? web.readVideoPoster(
-                        local.remember(url, clip.bytes!, 'video/mp4'),
-                      )
-                    : null;
-                setState(() {
-                  _videoSaves[url] = (
-                    name: _fileNameFromUrl(url),
-                    progress: operation.progress,
-                    frame: frame,
-                    cancel: operation.cancel,
-                  );
-                  if (identical(_foregroundProfileAction, foreground)) {
-                    _foregroundProfileAction = null;
-                  }
-                });
+                saving = save;
+                if (identical(_foregroundProfileAction, foreground)) {
+                  setState(() => _foregroundProfileAction = null);
+                }
               },
         beforeTrim: () async {
           if (!changesHero) return current();
@@ -9819,7 +10524,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         },
         documentId: docs.isEmpty ? fallback.id : docs.single.id,
         persistResult: (replacement, durationMs, job) async {
-          if (!current()) throw StateError('Profile video changed');
+          if (!ownsCut()) throw StateError('Profile video changed');
           Map<String, dynamic> fields(Map<String, dynamic> row) =>
               MediaService.trimmedVideoFields(
                 row,
@@ -9828,11 +10533,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 storagePath: FirebaseStorageService.pathFromUrl(replacement),
                 durationMs: durationMs,
               );
-          await _writeProfileMedia(
+          final update = await _writeProfileMedia(
             avatarId: id,
             video: true,
+            backgroundOwner: guided ? null : login,
             change: (media) {
-              if (hero != media.isHero(url) ||
+              if (!ownsCut() ||
+                  hero != media.isHero(url) ||
                   (selectAfterTrim && selected != media.hero)) {
                 throw StateError('Hero selection changed');
               }
@@ -9848,6 +10555,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               for (final doc in docs) {
                 tx.update(doc.reference, {
                   ...fields(current[doc.id]!),
+                  // A separate JPEG can show a frame outside the new cut.
+                  if (current[doc.id]!['thumbUrl'] != null)
+                    'thumbUrl': FieldValue.delete(),
                   ...evidence,
                 });
               }
@@ -9870,20 +10580,69 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               }
             },
           );
-          if (mounted && _videoUrls.contains(replacement)) {
+          if (!guided && currentOwnerLogin() == login) {
+            session.confirmTrim(
+              update,
+              offerPoster:
+                  mounted &&
+                      identical(session, _deletions) &&
+                      _mediaTab == 'videos' &&
+                      editorRoute?.isActive == true &&
+                      editorRoute?.animation?.status != AnimationStatus.reverse
+                  ? null
+                  : (url: replacement, bytes: encoded),
+            );
+          }
+          if (mounted &&
+              currentOwnerLogin() == login &&
+              _avatarData?.id == id &&
+              _videoUrls.contains(replacement)) {
             _profileDurations[replacement] = durationMs;
+            if (encoded != null &&
+                (_clipPreviews.length < 2 || !_profileMediaBusy || _guided)) {
+              _clipPreview(
+                replacement,
+              ).remember(replacement, encoded!, 'video/mp4');
+            }
           }
         },
       );
     } finally {
+      if (!frame.isCompleted) frame.complete(null);
       local.dispose();
-      if (mounted && _videoSaves.containsKey(url)) {
-        setState(() => _videoSaves.remove(url));
+      if (saving case final save?) session.finishTrim(url, save);
+    }
+    if (result == null) {
+      // Only offer the confirmed cut of this exact document and source.
+      // A discarded local encode must never supply its frames.
+      bool canResume() =>
+          mounted &&
+          !guided &&
+          saving != null &&
+          identical(session, _deletions) &&
+          id == _avatarData?.id &&
+          login == currentOwnerLogin() &&
+          !_videoUrls.contains(url) &&
+          identical(_lastProfileAction, foreground) &&
+          !_profileMediaBusy &&
+          _mediaTab == 'videos' &&
+          editorRoute?.isCurrent == true;
+      if (docs.length == 1 && canResume()) {
+        final row = (await docs.single.reference.get(
+          const GetOptions(source: Source.server),
+        )).data();
+        final replacement = row?['url'];
+        if (canResume() &&
+            row?['trimSourceUrl'] == url &&
+            replacement is String &&
+            _videoCurrent(replacement)) {
+          await _runProfileAction(() => _chooseGuideVideoPoster(replacement));
+        }
       }
+      return;
     }
     final newUrl = result;
-    if (newUrl == null ||
-        !_videoCurrent(newUrl) ||
+    if (!_videoCurrent(newUrl) ||
         login != currentOwnerLogin() ||
         id != _avatarData?.id) {
       return;
@@ -9900,13 +10659,17 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
     unawaited(_watchVideoThumb(id, newUrl));
     if (!_guided) {
-      if (!identical(_lastProfileAction, foreground) ||
+      // Changing tabs clears the action. If the owner has returned to
+      // videos without starting a different edit, still offer the frame.
+      if (_mediaTab != 'videos' ||
+          (_lastProfileAction != null &&
+              !identical(_lastProfileAction, foreground)) ||
           _foregroundProfileAction != null) {
         return;
       }
       _foregroundProfileAction = foreground;
     }
-    await _chooseGuideVideoPoster(newUrl, bytes: clip.bytes);
+    await _chooseGuideVideoPoster(newUrl, bytes: encoded);
   }
 }
 

@@ -37,6 +37,7 @@ exports.ghostCreditOverview = exports.zeroGhostAmounts = void 0;
 exports.ghostWallet = ghostWallet;
 exports.syncGhostWallet = syncGhostWallet;
 exports.prepareGhostEntry = prepareGhostEntry;
+const firestore_1 = require("firebase-admin/firestore");
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const mediaPricing_1 = require("./mediaPricing");
@@ -48,7 +49,7 @@ function ghostWallet(uid) {
 }
 const pageSize = 80;
 function nextPage(collection, after) {
-    const query = collection.orderBy(admin.firestore.FieldPath.documentId()).limit(pageSize);
+    const query = collection.orderBy(firestore_1.FieldPath.documentId()).limit(pageSize);
     return after ? query.startAfter(after) : query;
 }
 function nextCursor(page) {
@@ -91,7 +92,7 @@ async function syncGhostWallet(uid) {
                         invalid = true;
                 }
                 for (const [avatarId, points] of amounts) {
-                    tx.set(totals.doc(avatarId), { amount: admin.firestore.FieldValue.increment(points) }, { merge: true });
+                    tx.set(totals.doc(avatarId), { amount: firestore_1.FieldValue.increment(points) }, { merge: true });
                 }
                 const cursor = nextCursor(page);
                 tx.set(state, { phase: cursor ? 'scan' : 'check', cursor, sum, invalid });
@@ -104,7 +105,7 @@ async function syncGhostWallet(uid) {
                     tx.update(state, { phase: 'review' });
                     return 'review';
                 }
-                tx.update(root, { legacyBalance: original, balance: admin.firestore.FieldValue.delete() });
+                tx.update(root, { legacyBalance: original, balance: firestore_1.FieldValue.delete() });
                 tx.update(state, { phase: 'apply', cursor: null });
                 return 'more';
             }
@@ -113,7 +114,7 @@ async function syncGhostWallet(uid) {
                 const amount = row.get('amount');
                 if (amount > 0) {
                     tx.set(root.collection('avatars').doc(row.id), {
-                        balance: admin.firestore.FieldValue.increment(amount),
+                        balance: firestore_1.FieldValue.increment(amount),
                     }, { merge: true });
                 }
             }
@@ -158,7 +159,7 @@ async function prepareGhostEntry(tx, uid, key, points, reason, source) {
             tx.set(wallet, { balance: next }, { merge: true });
         tx.create(receipt, {
             ...source, avatarScoped: true, reason, points, ...exports.zeroGhostAmounts,
-            at: admin.firestore.FieldValue.serverTimestamp(),
+            at: firestore_1.FieldValue.serverTimestamp(),
         });
     };
 }

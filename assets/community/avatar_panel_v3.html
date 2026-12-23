@@ -1051,6 +1051,9 @@
       border-bottom: 1px solid rgba(255,255,255,0.12);
       transform: rotate(45deg);
     }
+    #overlayShare .sheet.sheet-share h3[aria-busy="true"] {
+      display: block; margin: 0 0 8px; font-size: 13px; color: white; text-align: center;
+    }
     #overlayShare .sheet.sheet-share h3 {
       display: none;
     }
@@ -1816,11 +1819,14 @@ function updateShare(){
   shareOverlay.hidden=state.panel!=='share';
   shareOverlay.setAttribute('aria-hidden',String(shareOverlay.hidden));
   if(!shareOverlay.hidden){
-    document.getElementById('shareSheetTitle').textContent=tr('shareListing');
+    document.getElementById('shareSheetTitle').textContent=state.sharePending?tr('commentsLoading'):tr('shareListing');
+    document.getElementById("shareSheetTitle").setAttribute("aria-busy",String(!!state.sharePending));
     shareActions.replaceChildren();
     for(const [id,label] of [['whatsapp','WhatsApp'],['messages','SMS'],['mail',tr('mail')],['copy',tr('copy')],['system',tr('shareListing')]]){
       const el=document.createElement('button');el.type='button';el.className='share-copy-btn';
       el.innerHTML='<span class="share-tile-icon share-tile-icon-'+id+'">'+shareIcons[id]+'</span><span class="share-tile-label">'+esc(label)+'</span>';
+      el.disabled=!!state.sharePending;
+      if(el.disabled)el.style.opacity='0.55';
       el.onclick=()=>rpc(id==='copy'?'copyLink':id==='system'?'systemShare':'shareTarget',{target:id}).catch(()=>{});
       shareActions.append(el);
     }

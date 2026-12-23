@@ -220,7 +220,7 @@ void main() {
   }
 
   testWidgets(
-    'feed sound uses the current player until a swipe, photo switch or app pause',
+    'feed sound resumes on the current player after a swipe, photo switch or app pause',
     (tester) async {
       final old = VideoPlayerPlatform.instance;
       final platform = _Clip();
@@ -279,21 +279,23 @@ void main() {
       expect(find.byType(IconButton), findsNothing);
       await swipe.cancel();
       await tester.pumpAndSettle();
-      await tester.tap(unmute);
-      await tester.pump();
+      expect(platform.volumes[1], 1);
+      expect(find.byTooltip('hero.mute'), findsOneWidget);
       update(() => photos = true);
       await tester.pump();
       expect(platform.volumes[1], 0);
       expect(find.byType(IconButton), findsNothing);
       update(() => photos = false);
       await tester.pump();
-      await tester.tap(unmute);
-      await tester.pump();
+      expect(find.byTooltip('hero.mute'), findsOneWidget);
       expect(platform.volumes[1], 1);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await tester.pump();
       expect(platform.volumes[1], 0);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(platform.volumes[1], 1);
+      await tester.tap(find.byTooltip('hero.mute'));
       await tester.pump();
       expect(unmute, findsOneWidget);
       expect(platform.creates, 1);

@@ -410,6 +410,9 @@ class MediaService {
           storagePath: storagePath,
           durationMs: durationMs,
         ),
+        // A poster chosen after the trim dialog opened belongs to a newer edit.
+        if (media.thumbUrl != null && row['thumbUrl'] == media.thumbUrl)
+          'thumbUrl': FieldValue.delete(),
       });
       return true;
     });

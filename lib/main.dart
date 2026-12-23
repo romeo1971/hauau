@@ -16,6 +16,7 @@ import 'config/public_client_settings.dart';
 import 'auth_gate.dart';
 import 'widgets/password_gate.dart';
 import 'widgets/account_session_view.dart';
+import 'widgets/media/gallery_video_poster.dart';
 import 'widgets/deferred_route.dart';
 import 'widgets/playlist_route.dart';
 import 'widgets/responsive_content_wrapper.dart';
@@ -82,6 +83,8 @@ Future<void> bootstrapHauauApp({
   required FirebaseOptions firebaseOptions,
 }) async {
   WidgetsFlutterBinding.ensureInitialized();
+  final detailsEntry =
+      kIsWeb && Uri.base.fragment.split('?').first == '/avatar-details';
   final favoritesEntry =
       kIsWeb && Uri.base.fragment.split('?').first == '/favorites';
   final localization = favoritesEntry ? LocalizationService() : null;
@@ -141,7 +144,14 @@ Future<void> bootstrapHauauApp({
           ? web.getSessionStorage('last_playlist_avatar')
           : initial.queryParameters['avatarId'];
       if (id != null && id.isNotEmpty && !id.contains('/')) {
-        AvatarSectionSession.forCurrentOwner(id);
+        final visit = AvatarSectionSession.forCurrentOwner(id);
+        if (initial.path == '/avatar-details' &&
+            visit != null &&
+            visit.profileMediaTab == 'videos') {
+          // The editor already owns the visual handoff. Poster preparation
+          // must never hold back Flutter's first frame.
+          GalleryVideoPoster.prepareProfile(visit).ignore();
+        }
       }
     }
   }
@@ -149,7 +159,13 @@ Future<void> bootstrapHauauApp({
   if (!kIsWeb) await GoogleSignIn.instance.initialize();
 
   // Firebase Auth Sprache auf Gerätesprache setzen
-  await FirebaseAuth.instance.setLanguageCode(null);
+  final authLanguage = FirebaseAuth.instance.setLanguageCode(null);
+  if (detailsEntry) {
+    // The device language is independent of mounting the owner editor.
+    authLanguage.ignore();
+  } else {
+    await authLanguage;
+  }
 
   // Debug: Base-URL ausgeben immer
   // debugPrint('BASE=${EnvService.memoryApiBaseUrl()}');

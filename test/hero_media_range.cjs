@@ -140,6 +140,170 @@ test('only supported desktop engines can prepare a unique guest reload', async (
   self.navigator={userAgent:'Mozilla/5.0 (Macintosh) Gecko/20100101 Firefox/145.0'};
   assert.equal(navigate(),undefined);
   assert.deepEqual(messages,[]);
+
+  // The active Home page may have a public photo and no video URL.
+  self.navigator={userAgentData:{platform:'macOS',mobile:false,brands:[{brand:'Chromium'}]}};
+  handlers.message({source:clients[0],data:{type:'hero-watch',owner:'guest//home/1/A',
+    bucket:'demo',context:'visit',homeReload:true}});
+  assert.equal(navigate({isReloadNavigation:false}),undefined);
+  assert.equal(await navigate(),'original document');
+  assert.deepEqual(messages,['home-reload']);
+  clients.push({id:'another',frameType:'top-level'});
+  assert.equal(await navigate(),'original document');
+  assert.deepEqual(messages,['home-reload']);
+  handlers.message({source:clients[0],data:{type:'hero-watch'}});
+  assert.equal(navigate(),undefined);
+});
+
+function homePhotoReload() {
+  const handlers={},scope='https://demo.test/',messages=[];
+  const client={id:'active',url:scope+'#/home',frameType:'top-level',focused:false,visibilityState:'visible',
+    postMessage(data,[port]){messages.push([data.type,data.context,data.restore]);port.postMessage(null);port.close();}};
+  const windows=[client];
+  const self={registration:{scope},clients:{matchAll:async()=>windows},
+    navigator:{userAgentData:{mobile:false,platform:'macOS',brands:[{brand:'Chromium'}]}},
+    addEventListener:(name,fn)=>{handlers[name]=fn;}};
+  const source=fs.readFileSync(require.resolve('../web/hero-media-worker.js'),'utf8');
+  const startWorker=()=>vm.runInNewContext(source,{
+    self,URL,Blob,MessageChannel,AbortController,setTimeout,clearTimeout,fetch:async()=> 'document'
+  });
+  startWorker();
+  function reload(replacesClientId,real=true){
+    let response;
+    handlers.fetch({request:{mode:'navigate',url:scope,isReloadNavigation:real,destination:'document'},
+      replacesClientId,respondWith:p=>{response=p;}});
+    return response;
+  }
+  return {scope,client,windows,messages,handlers,self,startWorker,reload};
+}
+
+test('after sleep only the exact outgoing visible Home tab can recover a Mac Chromium photo check',async()=>{
+  const {scope,client,windows,messages,reload}=homePhotoReload();
+  client.focused=true;
+  await reload('');
+  await reload('active',false);
+  await reload('other');
+  client.focused=false;
+  client.visibilityState='hidden';
+  await reload('active');
+  client.visibilityState='visible';
+  windows.push({...client,id:'other'});
+  await reload('active');
+  windows.pop();
+  client.url=scope+'#/avatar-list';
+  await reload('active');
+  assert.deepEqual(messages,[]);
+  client.url=scope+'#/home';
+  assert.equal(await reload('active'),'document');
+  assert.deepEqual(messages,[['home-reload',undefined,true]],'a visible embedded view can lack keyboard focus after a window switch');
+  messages.length=0;
+  client.focused=true;
+  assert.equal(await reload('active'),'document');
+  assert.deepEqual(messages,[['home-reload',undefined,true]]);
+});
+
+test('a branded Mac Chromium window keeps its Home photo preflight after losing focus',async()=>{
+  for(const brand of ['Google Chrome','Opera']){
+    const {scope,client,messages,self,handlers,windows,reload}=homePhotoReload();
+    self.navigator.userAgentData.brands.push({brand});
+    await reload('active');
+    await reload('');
+    await reload('other');
+    assert.deepEqual(messages,[['home-reload',undefined,true]]);
+    client.url=scope+'#/explore';
+    client.focused=true;
+    await reload('active');
+    assert.deepEqual(messages.at(-1),['guest-reload',undefined,true]);
+    client.url=scope+'#/home';
+    client.focused=false;
+    messages.length=0;
+    const watch={type:'hero-watch',bucket:'demo',owner:'guest//home/1/A',homeReload:true,context:'visit'};
+    handlers.message({source:client,data:watch});
+    await reload('active');
+    await reload('');
+    await reload('other');
+    await reload('active',false);
+    windows.push({...client,id:'other'});
+    await reload('active');
+    windows.pop();
+    client.visibilityState='hidden';
+    await reload('active');
+    client.visibilityState='visible';
+    handlers.message({source:client,data:{...watch,url:'https://firebasestorage.googleapis.com/v0/b/demo/o/hero'}});
+    await reload('active');
+    assert.deepEqual(messages,Array(2).fill(['home-reload','visit',false]));
+  }
+});
+
+test('a registered visible Mac Home photo survives repeated reloads without keyboard focus',async()=>{
+  const {client,messages,handlers,reload}=homePhotoReload();
+  const watch={type:'hero-watch',bucket:'demo',owner:'guest//home/1/A',homeReload:true,context:'visit'};
+  handlers.message({source:client,data:watch});
+  for (const id of ['active','',undefined,'active']) {
+    assert.equal(await reload(id),'document');
+  }
+  assert.deepEqual(messages,Array(4).fill(['home-reload','visit',false]));
+  messages.length=0;
+  await reload('other');
+  client.visibilityState='hidden';
+  await reload('active');
+  client.visibilityState='visible';
+  const url='https://firebasestorage.googleapis.com/v0/b/demo/o/hero';
+  handlers.message({source:client,data:{...watch,url}});
+  await reload('active');
+  handlers.message({source:client,data:{...watch,url,owner:'guest//1/A',homeReload:false}});
+  await reload('active');
+  assert.deepEqual(messages,[],'no other tab, hidden view, video or guest inherits the photo exception');
+});
+
+test('after worker sleep a real reload can reidentify its visible Home photo without a replacement id',async()=>{
+  const {scope,client,messages,handlers,self,startWorker,reload}=homePhotoReload();
+  const events={};
+  const location={hash:'#/home',href:scope+'#/home'};
+  const controller={scriptURL:scope+'hero-media-worker.js',postMessage:data=>handlers.message({source:client,data})};
+  const document={baseURI:scope,hidden:false,addEventListener:(type,fn)=>{events[type]=fn;},
+    getElementById:()=>({textContent:'{"options":{"storageBucket":"demo"}}'})};
+  const listen=(type,fn)=>{events[type]=fn;};
+  const window={addEventListener:listen,navigation:{addEventListener:listen}};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../web/hero-media-start.js'),'utf8'),{
+    window,document,URL,location,avatarPlayback:{macChromium:true},publicAvatarVisit:()=>'',
+    navigator:{...self.navigator,onLine:true,serviceWorker:{controller,register:async()=>null,addEventListener(){}}},
+    performance:{getEntriesByType:()=>[{type:'navigate'}]}
+  });
+  const owner='guest//home/1/A';
+  window.hauauHeroMedia.watch(owner,null,()=>{},false,false,false,null,null,'visit');
+  startWorker();
+  const nav={navigationType:'reload',destination:{url:location.href}};
+  events.navigate?.({...nav,navigationType:'push'});
+  events.navigate?.({...nav,defaultPrevented:true});
+  events.navigate?.({...nav,destination:{url:scope+'#/avatar-list'}});
+  document.hidden=true;
+  events.visibilitychange?.();
+  events.navigate?.(nav);
+  document.hidden=false;
+  window.privateHomeAvatar=()=>'protected';
+  events.visibilitychange?.();
+  window.privateHomeAvatar=()=>null;
+  location.hash='#/avatar-list';
+  events.visibilitychange?.();
+  location.hash='#/home';
+  assert.equal(reload(),undefined,'no guessing after a restart');
+  events.navigate?.(nav);
+  assert.equal(await reload(),'document');
+  assert.deepEqual(messages,[['home-reload','visit',false]]);
+  startWorker();
+  events.visibilitychange();
+  assert.equal(await reload(),'document');
+  // Changing windows can leave the embedded page visible throughout.
+  startWorker();
+  events.focus?.();
+  assert.equal(await reload(),'document');
+  assert.deepEqual(messages,Array(3).fill(['home-reload','visit',false]));
+  window.hauauHeroMedia.watch(owner,null);
+  events.visibilitychange();
+  events.focus();
+  events.navigate?.(nav);
+  assert.equal(reload(),undefined,'a released selection cannot be revived');
 });
 
 function galleryHandoff() {

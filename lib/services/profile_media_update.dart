@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart' show ValueListenable, VoidCallback;
 
 import '../models/avatar_data.dart';
 import '../models/profile_media.dart';
@@ -34,6 +36,13 @@ typedef ProfileMediaUpdate = ({
   Map<String, dynamic> fields,
 });
 
+typedef ProfileVideoSave = ({
+  String name,
+  ValueListenable<int?> progress,
+  Future<Uint8List?>? frame,
+  VoidCallback cancel,
+});
+
 /// Scoped to an owner's avatar session. Pending removals only filter the
 /// editor. A failed operation reveals the latest data, never an old snapshot.
 class ProfileMediaDeletions {
@@ -43,7 +52,42 @@ class ProfileMediaDeletions {
   final _changes = StreamController<ProfileMediaUpdate?>.broadcast(sync: true);
   Stream<ProfileMediaUpdate?> get changes => _changes.stream;
   bool get saving => _pending.isNotEmpty;
+  bool get isClosed => _changes.isClosed;
+  int? get confirmedVideoStamp => _confirmed[true]?.stamp;
+  // A cut belongs to this owner and avatar, even between editor visits.
+  final videoSaves = <String, ProfileVideoSave>{};
+  ({String url, Uint8List? bytes})? pendingTrimPoster;
+
+  bool startTrim(String url, ProfileVideoSave save) {
+    if (_changes.isClosed || videoSaves.containsKey(url)) return false;
+    videoSaves[url] = save;
+    _changes.add(null);
+    return true;
+  }
+
+  void finishTrim(String url, ProfileVideoSave save) {
+    if (!identical(videoSaves[url]?.progress, save.progress)) return;
+    videoSaves.remove(url);
+    if (!_changes.isClosed) _changes.add(null);
+  }
+
+  void confirmTrim(
+    ProfileMediaUpdate update, {
+    ({String url, Uint8List? bytes})? offerPoster,
+  }) {
+    if (_changes.isClosed) return;
+    record(update, background: true);
+    if (_confirmed[true]?.stamp != update.fields['updatedAt']) return;
+    pendingTrimPoster = offerPoster;
+    _changes.add(update);
+  }
+
   void close() {
+    for (final save in videoSaves.values) {
+      save.cancel();
+    }
+    videoSaves.clear();
+    pendingTrimPoster = null;
     _confirmed.clear();
     unawaited(_changes.close());
   }
@@ -74,10 +118,10 @@ class ProfileMediaDeletions {
     );
   }
 
-  void record(ProfileMediaUpdate update, {bool deletion = false}) {
+  void record(ProfileMediaUpdate update, {bool background = false}) {
     final video = update.media.video;
     final stamp = update.fields['updatedAt'];
-    if ((!deletion && !_confirmed.containsKey(video)) ||
+    if ((!background && !_confirmed.containsKey(video)) ||
         stamp is! int ||
         _changes.isClosed ||
         stamp < (_confirmed[video]?.stamp ?? 0)) {
@@ -148,7 +192,7 @@ class ProfileMediaDeletions {
     try {
       if (previous != null) await previous;
       result = await commit();
-      record(result, deletion: true);
+      record(result, background: true);
       return true;
     } finally {
       _pending.removeAll(keys);

@@ -80,7 +80,9 @@
         pendingReload:!!plan.target}));
     } else sessionStorage.removeItem(key);
     await report(reason);
-    if (reason==='manual') return;
+    // Cleanup is restricted to the isolated test scope, never the app root.
+    if (reason==='manual' || location.port !== '8080' ||
+        !/^\/safari-check-[\w-]+\/$/.test(location.pathname)) return;
     const reg = await navigator.serviceWorker?.getRegistration(location.href);
     if (reg && reg.scope === location.origin + location.pathname) await reg.unregister();
   }

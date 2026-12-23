@@ -261,22 +261,25 @@ class _CommunityActionsState extends State<CommunityActions> {
     }
   }
 
+  bool get _shareReady =>
+      _panel == 'share' && (!_signed || _outgoingToken != null);
+
   Future<void> _openSharePanel() async {
-    if (_expanded ||
-        widget.privateChat ||
-        (_signed && _data == null) ||
-        !_writing.add('shareLink')) {
+    if (_expanded || !_current || ModalRoute.isCurrentOf(context) == false) {
       return;
     }
+    _showPanel('share');
+    if (_panel != 'share' || _shareReady || !_writing.add('shareLink')) return;
+    final id = widget.avatarId;
     try {
-      if (_signed) {
-        _outgoingToken ??= await GhostAvatarShare.link(
-          widget.avatarId,
-          _viewer!.uid,
-        );
+      final token = await GhostAvatarShare.link(id, _viewer!.uid);
+      if (_current && widget.avatarId == id) {
+        setState(() => _outgoingToken = token);
       }
-      if (mounted && _current && ModalRoute.isCurrentOf(context) != false) {
-        _showPanel('share');
+    } catch (_) {
+      if (_current && widget.avatarId == id && _panel == 'share') {
+        _history?.remove();
+        rethrow;
       }
     } finally {
       _writing.remove('shareLink');
@@ -898,9 +901,9 @@ class _CommunityActionsState extends State<CommunityActions> {
         case 'share':
           await _openSharePanel();
         case 'systemShare':
-          if (_panel == 'share') await _share(context);
+          if (_shareReady) await _share(context);
         case 'copyLink':
-          if (_panel == 'share') {
+          if (_shareReady) {
             await Clipboard.setData(ClipboardData(text: _shareUrl));
             if (mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
@@ -911,7 +914,7 @@ class _CommunityActionsState extends State<CommunityActions> {
             }
           }
         case 'shareTarget':
-          if (_panel == 'share') {
+          if (_shareReady) {
             final text = '${widget.heading}\n$_shareUrl';
             final link = switch (m['target']) {
               'whatsapp' => Uri.parse(
@@ -1182,6 +1185,7 @@ class _CommunityActionsState extends State<CommunityActions> {
         'publicationEpoch': widget.publicationEpoch,
       'previewOnly': _data == null,
       'panel': _panel,
+      'sharePending': _panel == 'share' && !_shareReady,
       'bio': widget.bio,
       'open': _open,
       'privateChat': widget.privateChat,

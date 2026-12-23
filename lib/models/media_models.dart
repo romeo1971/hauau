@@ -85,6 +85,8 @@ class AvatarMedia {
       !saleSuspended;
 
   final int? durationMs;
+  final int? posterPositionMs;
+  final String? posterRevision;
   final bool explicitContent;
 
   /// Calendar date of the release, independent of upload time and time zone.
@@ -128,6 +130,8 @@ class AvatarMedia {
     this.rightsReceipt,
     this.saleSuspended = false,
     this.durationMs,
+    this.posterPositionMs,
+    this.posterRevision,
     this.explicitContent = false,
     this.releaseDate,
     this.aspectRatio,
@@ -160,6 +164,8 @@ class AvatarMedia {
     rightsReceipt: rightsReceipt,
     saleSuspended: saleSuspended,
     durationMs: durationMs,
+    posterPositionMs: posterPositionMs,
+    posterRevision: posterRevision,
     explicitContent: explicitContent,
     releaseDate: releaseDate,
     aspectRatio: aspectRatio,
@@ -329,6 +335,12 @@ class AvatarMedia {
       saleSuspended: map['saleSuspended'] == true,
       rightsAt: map['rightsAt'] as Timestamp?,
       durationMs: toMillisNullable(map['durationMs']),
+      posterPositionMs: map['posterPositionMs'] is int
+          ? map['posterPositionMs'] as int
+          : null,
+      posterRevision: map['posterRevision'] is String
+          ? map['posterRevision'] as String
+          : null,
       explicitContent: map['explicitContent'] == true,
       releaseDate: map['releaseDate'] is String
           ? map['releaseDate'] as String
@@ -380,6 +392,8 @@ class AvatarMedia {
       if (rightsReceipt != null) 'rightsReceipt': rightsReceipt,
       if (saleSuspended) 'saleSuspended': true,
       'durationMs': durationMs,
+      'posterPositionMs': ?posterPositionMs,
+      'posterRevision': ?posterRevision,
       if (explicitContent) 'explicitContent': true,
       if (releaseDate != null) 'releaseDate': releaseDate,
       if (aspectRatio != null) 'aspectRatio': aspectRatio,

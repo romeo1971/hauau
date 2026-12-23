@@ -34,6 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ghostAvatarShare = void 0;
+const firestore_1 = require("firebase-admin/firestore");
 const node_crypto_1 = require("node:crypto");
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
@@ -74,7 +75,7 @@ exports.ghostAvatarShare = (0, https_1.onCall)({ region: 'us-central1' }, async 
                 tx.create(links.doc(share), { avatarId, sender: member });
             }
             if (!knownDevice.exists)
-                tx.create(device, { createdAt: admin.firestore.FieldValue.serverTimestamp() });
+                tx.create(device, { createdAt: firestore_1.FieldValue.serverTimestamp() });
             return { token: share };
         }
         const link = await tx.get(links.doc(token));

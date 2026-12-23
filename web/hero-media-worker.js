@@ -327,7 +327,8 @@ self.addEventListener('message', event => {
       forget(source.id);
       return;
     }
-  } else if (!edition || !data.neighbors?.length) {
+  } else if (!edition || (!data.neighbors?.length &&
+      !(data.homeReload === true && data.owner.startsWith('guest//home/')))) {
     forget(source.id);
     return;
   }
@@ -364,7 +365,7 @@ self.addEventListener('message', event => {
   // Reclaim its readers and partial blobs when the next document registers.
   if (!previous && watched.size > 1 && event.waitUntil) {
     for (const [id,entry] of watched) {
-      if (id === source.id || !entry.localRanges) continue;
+      if (id === source.id || (!entry.localRanges && !entry.homeReload)) continue;
       event.waitUntil(self.clients.get(id).then(client => {
         if (!client && watched.get(id) === entry) forget(id);
       }).catch(() => {}));
@@ -839,23 +840,46 @@ async function streamHero(event, hero) {
   return response;
 }
 
-// Only an explicitly registered Home reader can answer a Home reload.
+// Home always has its own reload checks, even after an idle worker restart.
 function guestReloadOwner(owner) {
   return owner?.startsWith('guest//') && !owner.startsWith('guest//home/');
 }
 
-// A reload request can lack an outgoing clientId. Only a single,
-// focused guest window can be identified without guessing between tabs.
-async function prepareGuestReload(signal,requireReload,registeredClient) {
+// A reload request can lack an outgoing clientId. Never guess between tabs.
+async function prepareGuestReload(signal,requireReload,{registeredClient,restoreHome,macReload}) {
   const windows = (await self.clients.matchAll({type:'window',includeUncontrolled:true}))
     .filter(client => client.frameType === 'top-level');
   if (signal.aborted || windows.length !== 1) return;
   const [client] = windows;
-  if (registeredClient && registeredClient !== client.id) return;
+  if ((registeredClient && registeredClient !== client.id) ||
+      (restoreHome && restoreHome !== client.id)) return;
   const hero = watched.get(client.id);
+  // Mac webviews can advertise both Chromium and a browser brand. Preserve
+  // the regular Explore path and identify only this window's Home photo.
+  if (macReload && !requireReload) {
+    if (hero?.homeReload && !hero.url) {
+      if (watched.size !== 1 || (macReload.id && macReload.id !== client.id)) return;
+      registeredClient = client.id;
+    } else if (!hero && !watched.size && macReload.id === client.id &&
+        new URL(client.url).hash === '#/home') {
+      restoreHome = client.id;
+    }
+  }
   if (registeredClient && !hero) return;
-  if (!client.focused || client.visibilityState !== 'visible') return;
-  if (hero) {
+  if (client.visibilityState !== 'visible') return;
+  // After a window switch an embedded Home view can be visible while the
+  // host has keyboard focus. Only ask its own document to verify the photo.
+  // The page and the shared worker still check login, selection and publication.
+  const homePhoto = hero ? registeredClient && hero.homeReload && !hero.url : restoreHome;
+  if (!client.focused && !homePhoto) return;
+  if (restoreHome) {
+    // The browser identified the exact document being replaced. Ask it
+    // to prove its current photo and run the usual live publication check.
+    const page = new URL(client.url);
+    if (requireReload || page.origin !== scriptScope.origin ||
+        page.pathname !== scriptScope.pathname || page.hash !== '#/home' ||
+        (hero && !hero.homeReload)) return;
+  } else if (hero) {
     if ((!guestReloadOwner(hero.owner) && !(hero.homeReload && !requireReload)) || !hero.context) return;
   } else {
     // Chrome can stop an idle worker while a tab plays its local Blob.
@@ -870,7 +894,7 @@ async function prepareGuestReload(signal,requireReload,registeredClient) {
       channel.port1.onmessage = resolve;
       signal.onabort = resolve;
     });
-    client.postMessage({type:hero?.homeReload ? 'home-reload' : 'guest-reload',
+    client.postMessage({type:hero?.homeReload || restoreHome ? 'home-reload' : 'guest-reload',
       context:hero?.context, restore:!hero, requireReload}, [channel.port2]);
     await done;
   } finally {
@@ -879,27 +903,32 @@ async function prepareGuestReload(signal,requireReload,registeredClient) {
   }
 }
 
-function desktopReload(request) {
+function desktopReload(request,replacesClientId) {
   const {userAgentData:ua,userAgent} = self.navigator || {};
   if (ua?.mobile === false && ua.brands.some(item=>item.brand === 'Google Chrome' || item.brand === 'Opera')) {
-    return request.isReloadNavigation === true ? {} : null;
+    if (request.isReloadNavigation !== true) return null;
+    return ua.platform === 'macOS' && ua.brands.some(item=>item.brand === 'Chromium')
+      ? {macReload:{id:replacesClientId}} : {};
   }
   // Embedded Chromium on macOS need not advertise a Chrome brand.
-  // Never speculate there without an active, unambiguous guest video.
+  // An idle worker loses its registrations. Never guess the outgoing tab.
   if (ua?.mobile === false && ua.platform === 'macOS' &&
       ua.brands.some(item => item.brand === 'Chromium')) {
-    if (request.isReloadNavigation !== true || watched.size !== 1) return null;
+    if (request.isReloadNavigation !== true) return null;
+    if (!watched.size && replacesClientId) return {restoreHome:replacesClientId};
+    if (watched.size !== 1) return null;
     const [id,hero] = watched.entries().next().value;
-    return hero.url && hero.context && (guestReloadOwner(hero.owner) || hero.homeReload) ? {registeredClient:id} : null;
+    if (hero.homeReload && !hero.url && replacesClientId && replacesClientId !== id) return null;
+    return hero.context && ((hero.url && guestReloadOwner(hero.owner)) || hero.homeReload) ? {registeredClient:id} : null;
   }
   return desktopSafari(userAgent) ? {} : null;
 }
-async function reloadGuest(request,registeredClient) {
+async function reloadGuest(request,reload) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(),500);
   try {
     const [response] = await Promise.all([
-      fetch(request), prepareGuestReload(controller.signal, !request.isReloadNavigation,registeredClient).catch(() => {})
+      fetch(request), prepareGuestReload(controller.signal, !request.isReloadNavigation,reload).catch(() => {})
     ]);
     return response;
   } finally {
@@ -915,11 +944,11 @@ self.addEventListener('fetch', event => {
   }
   if (event.request.mode === 'navigate' && event.request.destination === 'document' &&
       url.origin === scriptScope.origin && url.pathname === scriptScope.pathname) {
-    const reload = desktopReload(event.request);
+    const reload = desktopReload(event.request,event.replacesClientId);
     if (!reload) return;
     // Load the actual new document immediately. Keep the existing player
     // running during the same publication check the next page would make.
-    event.respondWith(reloadGuest(event.request,reload.registeredClient));
+    event.respondWith(reloadGuest(event.request,reload));
     return;
   }
   if (url.origin === scriptScope.origin && url.pathname === paintPath) {

@@ -9,6 +9,9 @@ import 'package:http/http.dart' as http;
 
 import '../../web/web_helpers.dart' as web;
 import '../../services/avatar_section_session.dart';
+import '../../services/media_service.dart';
+import '../../models/media_models.dart';
+import '../../models/profile_media.dart';
 
 /// Keys both the stored poster and the fallback frame in Flutter's image cache.
 typedef GalleryVideoPosterKey = ({
@@ -38,6 +41,78 @@ class GalleryVideoPoster extends ImageProvider<GalleryVideoPosterKey> {
        );
 
   final GalleryVideoPosterKey source;
+
+  factory GalleryVideoPoster.profile(
+    String avatarId,
+    String url,
+    String? poster,
+  ) => GalleryVideoPoster(
+    avatarId: avatarId,
+    mediaId: url,
+    videoUrl: url,
+    thumbnailUrl: poster,
+  );
+
+  // Start decoding while the profile route is still loading. Reuse its live
+  // owner check and the exact ImageCache key used by both profile tiles.
+  static Future<void> prepareProfile(AvatarSectionSession visit) async {
+    const budget = Duration(milliseconds: 450);
+    final elapsed = Stopwatch()..start();
+    final id = visit.avatarId;
+    if (!visit.hasLiveOwner) {
+      await AvatarSectionSession.avatar(id).timeout(budget);
+    }
+    final fields = visit.gallerySettings;
+    if (fields == null || !identical(AvatarSectionSession.lookup(id), visit)) {
+      return;
+    }
+    final hero = ProfileMedia.fromAvatar(fields, video: true).hero;
+    if (hero == null) return;
+    final service = MediaService();
+    const type = AvatarMediaType.video;
+    String? selected(List<AvatarMedia>? rows) => rows
+        ?.where(
+          (row) =>
+              ProfileMedia.galleryKey(row.url) == ProfileMedia.galleryKey(hero),
+        )
+        .firstOrNull
+        ?.thumbUrl;
+    // On a cold start share the editor's existing video query. The selected
+    // image does not depend on audio, documents or photo metadata.
+    var poster = selected(
+      service.loadedByType(visit, type) ?? visit.galleryCache.media(type),
+    );
+    if (poster == null || poster.isEmpty) {
+      final rows = await service
+          .listByType(id, type, visit: visit)
+          .timeout(budget - elapsed.elapsed);
+      if (visit.confirmedAvatar == null) return;
+      poster = selected(rows);
+    }
+    if (poster == null ||
+        poster.isEmpty ||
+        ProfileMedia.key(poster) == ProfileMedia.key(hero)) {
+      return;
+    }
+    final image = GalleryVideoPoster.profile(id, hero, poster);
+    final stream = image.resolve(ImageConfiguration.empty);
+    final ready = Completer<void>();
+    final listener = ImageStreamListener(
+      (info, _) {
+        info.dispose();
+        if (!ready.isCompleted) ready.complete();
+      },
+      onError: (_, _) {
+        if (!ready.isCompleted) ready.complete();
+      },
+    );
+    stream.addListener(listener);
+    try {
+      await ready.future.timeout(budget - elapsed.elapsed);
+    } finally {
+      stream.removeListener(listener);
+    }
+  }
 
   static Future<String?> refreshStorageUrl(String url) async {
     try {

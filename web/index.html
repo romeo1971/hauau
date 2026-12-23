@@ -396,6 +396,10 @@
       const snap = navigator.vendor === 'Apple Computer, Inc.' && CSS.supports('scroll-snap-type','y mandatory');
       if (!snap && !('onscrollend' in document.documentElement)) return;
       const inputs = new WeakMap();
+      // Blink can report scrollend between decreasing trackpad packets.
+      // Keep the last released pixel sample across the startup/Flutter swap.
+      const blink = !snap && navigator.vendor === 'Google Inc.';
+      let released;
       // The leading wheel can be the only cancelable packet in a WebKit
       // gesture. Remember that capability across the startup/Flutter handoff.
       let sawWheelStart = false;
@@ -441,6 +445,7 @@
           area.addEventListener('wheel',routeWheel,{...options,passive:false});
         }
         let position, start, wheelTime, pending = 0, returning = false, canStart = false;
+        let lastPixel;
         let nativePixels = 0, reversal;
         const center = () => {
           if (!area.clientHeight) return;
@@ -472,7 +477,10 @@
           wheelTime = undefined;
           pending = 0;
           area.removeAttribute('data-tracking');
-          if (began !== undefined) release(time == null ? null : time - began <= 210);
+          if (began !== undefined) {
+            if (blink) released = time == null ? null : lastPixel;
+            release(time == null ? null : time - began <= 210);
+          }
         }
         function interrupt() {
           returning = false;
@@ -493,9 +501,28 @@
           if (position === undefined) center();
           if (event.momentum === true) {
             snapBack(event.timeStamp);
+            if (blink) released = null;
             return;
           }
           let dy = event.deltaY;
+          if (blink) {
+            const previous = released;
+            released = null;
+            // Embedded Chromium may use the same wheelDeltaY for every
+            // packet. Only the pixel deltas reflect the falling magnitude.
+            lastPixel = event.deltaMode === 0
+              ? {time:event.timeStamp,dy,tail:false} : null;
+            // Same packet gap as Home's wheel recognizer. Never delay a
+            // step, suppress an opposite stroke or merge two equal starts.
+            if (previous && lastPixel && start === undefined && !pending &&
+                event.timeStamp >= previous.time && event.timeStamp - previous.time < 90 &&
+                dy * previous.dy > 0 && (Math.abs(dy) < Math.abs(previous.dy) ||
+                  (previous.tail && dy === previous.dy))) {
+              lastPixel.tail = true;
+              released = lastPixel;
+              return;
+            }
+          }
           if (reversal) {
             if (dy * reversal.delta > 0) {
               // The native scroll arrived before its direct reverse packet.
@@ -944,14 +971,26 @@
         window.hauauCommunityDocument = () => panelRequest ??= fetch(panelUrl)
           .then(response => response.ok ? response.text() : null).catch(() => null);
       }
-      if (config && (avatarStartup || pendingHome)) {
+      if (config && (avatarStartup || pendingHome || initialRoute === '#/avatar-details')) {
         const main = document.createElement('link');
         main.rel = 'preload';
         main.as = 'script';
         main.href = 'main.dart.js?v=' + (config.entryVersion || config.build.slice('release-'.length));
         document.head.append(main);
         if (avatarStartup) window.hauauCommunityDocument();
-        for (const service of ['app','auth','firestore','functions','storage','database']) {
+        // FlutterFire loads the pipelines bundle even for standard queries.
+        const details = initialRoute === '#/avatar-details';
+        if (details && startupMemberLogin()) {
+          for (const origin of ['https://securetoken.googleapis.com','https://identitytoolkit.googleapis.com','https://firestore.googleapis.com']) {
+            const link = document.createElement('link');
+            link.rel = 'preconnect';
+            link.crossOrigin = 'anonymous';
+            link.href = origin;
+            document.head.append(link);
+          }
+        }
+        const firestore = details ? 'firestore-pipelines' : 'firestore';
+        for (const service of ['app','auth',firestore,'functions','storage','database']) {
           const module = document.createElement('link');
           module.rel = 'modulepreload';
           module.href = 'https://www.gstatic.com/firebasejs/' + config.sdk + '/firebase-' + service + '.js';
@@ -1232,6 +1271,12 @@
 
   <style>
       html.hauau-image-scroll { overscroll-behavior-x: none; }
+      #details-start { position:fixed; inset:0; max-width:430px; margin:auto; z-index:10; background:black; color:white; pointer-events:none; }
+      #details-start header { height:56px; text-align:center; font:700 20px/56px 'Plus Jakarta Sans',sans-serif; }
+      #details-start div { height:35px; display:flex; align-items:end; background:#212121; }
+      #details-start p, #details-start span { display:block; margin:16px; color:#d5d5d5; font:12px/17px 'Plus Jakarta Sans',sans-serif; }
+      #details-start span { text-align:center; margin-top:60px; }
+      #details-start progress { width:100%; height:4px; accent-color:#ff2ec8; border:none; }
       #section-start { position:fixed; inset:0; z-index:10; color:white; font:16px 'Plus Jakarta Sans',sans-serif; }
       #section-start main { max-width:430px; height:100%; background:black; margin:auto; }
       #section-start header { height:56px; display:grid; grid-template-columns:56px 1fr 56px; align-items:center; text-align:center; font-size:20px; }
@@ -1508,10 +1553,10 @@
   </style>
   <link rel="stylesheet" href="guest-landing.css">
   <title>hauau - HOW•ARE•U</title>
-  <link rel="preload" href="avatar-list-start.js?navigation=80" as="script">
+  <link rel="preload" href="avatar-list-start.js?navigation=81" as="script">
   <script src="owner-avatar-connection.js?v=11" defer></script>
   <script src="private-chat-start.js?v=9" defer></script>
-  <script src="avatar-list-start.js?navigation=80" defer blocking="render"></script>
+  <script src="avatar-list-start.js?navigation=81" defer blocking="render"></script>
   <script>
     if (!warmFavoriteReload()?.favorites && !ownerListHandoff) document.currentScript.previousElementSibling.removeAttribute('blocking');
   </script>
@@ -1524,6 +1569,190 @@
   
 </head>
 <body>
+  <script>
+    // Bridge consecutive reloads of the same owner editor until Flutter takes over.
+    if (initialRoute === '#/avatar-details') {
+      const startup = document.createElement('div');
+      startup.id = 'details-start';
+      startup.setAttribute('role','status');
+      startup.innerHTML = '<header>hauau</header><div><progress></progress></div><p></p><span></span>';
+      try {
+        const labels = JSON.parse(sessionStorage.getItem('hauau.details.labels'));
+        if (labels?.title) {
+          startup.dir = labels.rtl ? 'rtl' : 'ltr';
+          startup.firstChild.textContent = labels.title;
+          startup.querySelector('p').textContent = labels.hint || '';
+          startup.lastChild.textContent = labels.loading || '';
+        }
+      } catch (_) {}
+      try {
+        const key = 'hauau.details.once';
+        const raw = sessionStorage.getItem(key);
+        sessionStorage.removeItem(key);
+        const frame = JSON.parse(raw);
+        const account = startupMemberLogin();
+        const id = new URLSearchParams(location.hash.split('?')[1]).get('avatarId');
+        const age = Date.now() - frame?.time;
+        if (account && id && navigator.onLine && age >= 0 && age < 3000 &&
+            performance.getEntriesByType('navigation')[0]?.type === 'reload' &&
+            frame.account === account && frame.id === id && frame.route === location.hash.slice(1) &&
+            Math.min(frame.width,430) === Math.min(innerWidth,430) && frame.height === innerHeight) {
+          const {project,uid,login} = JSON.parse(account);
+          const tabKey = 'profile.tab.' + JSON.stringify([project,uid,'login:'+login,id]);
+          const sameTab = () => (sessionStorage.getItem(tabKey) || 'images') === frame.tab;
+          if (sameTab()) {
+            const image = new Image();
+            image.style.cssText = 'display:block;width:100%;height:100%;pointer-events:auto';
+            image.src = 'data:image/png;base64,' + frame.png;
+            image.draggable = false;
+            if (frame.revision) startup.dataset.revision = frame.revision;
+            if (Number.isFinite(frame.scroll) && frame.scroll > 0) {
+              startup.dataset.scroll = String(frame.scroll);
+            }
+            startup.replaceChildren(image);
+            image.onclick = event => {
+              if (event.offsetY >= 56 && event.offsetY < 91 && event.offsetX < 104) {
+                startup.dataset.tab = event.offsetX < 52 ? 'images' : 'videos';
+                image.style.opacity = '.85';
+              }
+            };
+            const events = new AbortController();
+            const {signal} = events;
+            const releaseFrame = () => {
+              events.abort();
+              startup.remove();
+            };
+            const invalidate = () => {
+              if (!navigator.onLine || startupMemberLogin() !== account) releaseFrame();
+            };
+            image.onerror = releaseFrame;
+            // Three seconds bounds transfer to another document, not how long
+            // this visible editor may paint its already accepted, read-only
+            // frame. Only live confirmation can renew the transfer timestamp.
+            const removed = new MutationObserver(() => {
+              if (!startup.isConnected) events.abort();
+            });
+            removed.observe(document.body, {childList:true});
+            signal.addEventListener('abort', () => removed.disconnect(), {once:true});
+            let editorOwnsReload = false;
+            let port;
+            const config = JSON.parse(document.getElementById('hauau-firebase-release').textContent);
+            if (frame.series && frame.updatedAt > 0 && typeof SharedWorker === 'function') {
+              try {
+                const url = new URL('details-reload-worker.js', document.baseURI);
+                url.searchParams.set('sdk', config.sdk);
+                url.searchParams.set('build', config.build);
+                const worker = new SharedWorker(url, {name:frame.series, extendedLifetime:true});
+                port = worker.port;
+                port.onmessage = ({data}) => {
+                  if (!startup.isConnected || signal.aborted) return;
+                  if (data !== true || !navigator.onLine || startupMemberLogin() !== account) {
+                    releaseFrame();
+                    return;
+                  }
+                  frame.time = Date.now();
+                };
+                port.postMessage({options:config.options, uid, login, id,
+                  updatedAt:frame.updatedAt, revision:frame.revision});
+                signal.addEventListener('abort', () => {
+                  port?.postMessage('stop');
+                  port?.close();
+                }, {once:true});
+              } catch (_) { /* No renewal without a live owner confirmation. */ }
+            }
+            window.addEventListener('pagehide', event => {
+              port?.postMessage('leave');
+              port?.close();
+              port = null;
+              if (editorOwnsReload || event.persisted || !startup.isConnected || !navigator.onLine ||
+                  location.hash.slice(1) !== frame.route || startupMemberLogin() !== account ||
+                  (startup.dataset.tab && startup.dataset.tab !== frame.tab)) return;
+              const elapsed = Date.now() - frame.time;
+              if (elapsed < 0 || elapsed >= 3000) return;
+              try {
+                frame.series ??= crypto.randomUUID();
+                if (sameTab() && !sessionStorage.getItem(key)) sessionStorage.setItem(key, JSON.stringify(frame));
+              } catch (_) {}
+            }, {once:true,signal});
+            window.addEventListener('pageshow', event => {
+              if (event.persisted) releaseFrame();
+            }, {signal});
+            startup.addEventListener('details-ready', () => {
+              editorOwnsReload = true;
+            }, {once:true,signal});
+            window.addEventListener('storage', invalidate, {signal});
+            window.addEventListener('hauau-avatar-viewer', () => {
+              const viewer = window.hauauAvatarViewer?.();
+              if (viewer !== undefined && viewer !== account) releaseFrame();
+            }, {signal});
+            window.addEventListener('hashchange', releaseFrame, {once:true,signal});
+            document.addEventListener('visibilitychange', () => {
+              if (document.hidden) releaseFrame();
+            }, {signal});
+            window.addEventListener('offline', releaseFrame, {signal});
+            window.addEventListener('resize', releaseFrame, {signal});
+            window.addEventListener('flutter-first-frame', () => {
+              const auth = feedAuth();
+              auth?.authStateReady?.().then(() => {
+                const user = auth.currentUser;
+                if (user?.uid !== uid || Date.parse(user.metadata.lastSignInTime) !== login) releaseFrame();
+              }).catch(releaseFrame);
+            }, {once:true,signal});
+
+          }
+        }
+      } catch (_) {}
+      document.body.append(startup);
+      // Capture only anonymous durations, including an interrupted boot.
+      const timings = {};
+      const lifecycle = new AbortController();
+      const {signal} = lifecycle;
+      function mark(step) {
+        timings[step] = Math.round(performance.now());
+        try {
+          sessionStorage.setItem('hauau.details.timing', JSON.stringify(timings));
+        } catch (_) {}
+      }
+      mark('html');
+      let resources;
+      try {
+        resources = new PerformanceObserver(list => {
+          for (const entry of list.getEntries()) {
+            const url = new URL(entry.name);
+            const step = url.hostname === 'securetoken.googleapis.com' ? 'token' :
+              url.hostname === 'identitytoolkit.googleapis.com' && url.pathname.endsWith('/accounts:lookup') ? 'account' :
+              url.pathname.endsWith('/firebase-firestore-pipelines.js') ? 'firestoreModule' :
+              url.pathname.endsWith('/main.dart.js') ? 'entry' : null;
+            if (step) {
+              timings[step+'Ms'] = Math.round(entry.duration);
+              mark(step);
+            }
+          }
+        });
+        resources.observe({type:'resource',buffered:true});
+      } catch (_) {}
+      window.addEventListener('hauau-firebase-ready', () => mark('firebase'), {signal});
+      function stop() {
+        lifecycle.abort();
+        resources?.disconnect();
+      }
+      window.addEventListener('flutter-first-frame', () => {
+        mark('frame');
+        console.info('Datenwelt ms', JSON.stringify(timings));
+        stop();
+        // Only the neutral placeholder needs a fallback. The editor removes
+        // the retained frame after painting its images or rejecting access.
+        if (startup.isConnected && !startup.querySelector('img')) {
+          setTimeout(() => startup.remove(), 2500);
+        }
+      }, {once:true,signal});
+      window.addEventListener('hashchange', () => {
+        stop();
+        startup.remove();
+      }, {once:true,signal});
+      window.addEventListener('pagehide', stop, {once:true,signal});
+    }
+  </script>
   <script>if (earlyHomeSwipe) window.dispatchEvent(new Event('hauau-home-body'));</script>
   <template id="guest-landing-template">
     <div class="hauau-guest-page">

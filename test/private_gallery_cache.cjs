@@ -691,6 +691,74 @@ test('a private reload merges live and retained field confirmations and captures
   }
 });
 
+test('Home keeps only its own live photo check across a swipe back and releases it on exit', async () => {
+  const script=fs.readFileSync(require.resolve('../web/private-gallery-start.js'),'utf8');
+  const account=JSON.stringify({project:'p',uid:'u',login:7});
+  const scope=JSON.stringify(['p','u',7,'b','v']);
+  const file={scope,key:'photo',generation:'g',video:false};
+  const marker={...file,name:'worker',homeFile:file};
+  for(const action of ['back','exit','offline','account','source','denied','video','other viewer','Safari']){
+    const calls=[],events={};
+    let viewer=account,selected=null,reply;
+    const storage=new Map([
+      ['hauau.privateGallery.connection.v1',JSON.stringify({...marker,homeFile:{...file,video:action==='video'}})],
+      ['hauau.privateGallery.ownerScope.v1',JSON.stringify(scope)]
+    ]);
+    const location={hash:'#/home',origin:'https://demo.test'};
+    const navigator={onLine:true};
+    const window={addEventListener:(name,fn)=>events[name]=fn,
+      hauauAvatarViewer:()=>viewer,memberHomeLogin:()=>location.hash==='#/home'?viewer:'',
+      privateHomeAvatar:()=>selected,
+      hauauPrivateGalleryConnection:{owns:s=>s===scope,
+        resume(s,name,key,g,fn,neighbor,owner,home,photo){
+          reply=fn;
+          calls.push(home && photo ? 'follow':'once');
+          return true;
+        },
+        end:keep=>calls.push(keep?'keep':'end'),leaveHome:()=>calls.push('leave'),
+        trackHome:()=>calls.push('track')}};
+    vm.runInNewContext(script,{window,location,navigator,URL,SharedWorker:class {},
+      document:{getElementById:()=>({textContent:'{"options":{"projectId":"p"}}'})},
+      sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},localStorage:{},
+      avatarPlayback:{macChromium:action!=='Safari',desktopSafari:action==='Safari'},
+      performance:{getEntriesByType:()=>[{type:'reload'}]},setTimeout,clearTimeout});
+    const start=window.hauauPrivateGalleryStart;
+    const response={url:'blob:private',sourceRevision:'src',profile:{state:'granted',version:'v',
+      isOwner:action!=='other viewer',generation:'g',confirmedKey:file.key,media:[{type:'image',key:file.key}]}};
+    const pending=start.takeNeighbor(account,'b','v','src');
+    const single=action==='video'||action==='Safari';
+    if(!single){
+      let answered=false;
+      pending.then(()=>{answered=true;});
+      reply({homeWaiting:true});
+      reply({...response,homeCheck:'checking'});
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(answered,false,'a pending file check does not authorize the neighbor');
+    }
+    reply(action==='denied'?{stop:true}:{...response,sourceRevision:action==='source'?'different':'src'});
+    const valid=!['denied','source'].includes(action);
+    assert.equal(!!await pending,valid,action);
+    assert.equal(selected,null);
+    const keep=!single && valid && action!=='other viewer';
+    assert.deepEqual(calls,[single?'once':'follow',keep?'keep':'end'],action);
+    if(!keep) continue;
+    if(action==='back'){
+      selected='b';
+      start.rememberOwner(scope);
+      start.selectHomePreview(file,{});
+      selected=null;
+      start.dismiss('b',true);
+      assert.deepEqual(calls,['follow','keep','track','keep']);
+    }
+    if(action==='account') viewer='another';
+    else if(action==='offline') navigator.onLine=false;
+    else location.hash='#/avatar-list';
+    events[action==='offline'?'offline':action==='account'?'hauau-avatar-viewer':'hashchange']();
+    assert.equal(calls.at(-1),'leave',action);
+    assert.equal(await start.takeNeighbor(account,'b','v','src'),'');
+  }
+});
+
 test('public Home checks its private worker during reload and hands the exact live grant to Flutter once', async () => {
   const script = fs.readFileSync(require.resolve('../web/private-gallery-start.js'), 'utf8');
   const viewer = JSON.stringify({project:'demo',uid:'owner',login:7});
@@ -699,6 +767,7 @@ test('public Home checks its private worker during reload and hands the exact li
   const profile = {state:'granted',isOwner:true,media:[{key:'clip',type:'video'}],
     version:'v1',confirmedKey:'clip',generation:'g1'};
   for (const [hash,safari,change] of [
+    ['#/home',false,'normalize'],['#/home',false,'normalizeLogin'],
     ...['none','revision','source','blocked','account','file','route'].map(change=>['#/home',false,change]),
     ['',true,'none'],['#/',true,'none'],['',true,'route'],['',true,'account'],
     ['',true,'login'],['',true,'private'],['',false,'skip'],['#/explore',true,'skip']
@@ -719,7 +788,7 @@ test('public Home checks its private worker during reload and hands the exact li
     const storage = {getItem:key=>key==='hauau.privateGallery.connection.v1'?JSON.stringify(hint):null,
       removeItem(){},setItem(){throw Error('warm check must not write');}};
     const location = {hash,origin:'https://demo.test'};
-    vm.runInNewContext(script,{window,URL,location,avatarPlayback:{desktopSafari:safari},
+    vm.runInNewContext(script,{window,URL,location,avatarPlayback:{desktopSafari:safari,macChromium:change.startsWith('normalize')},
       document:{getElementById:()=>({textContent:'{"options":{"projectId":"demo"}}'})},
       performance:{getEntriesByType:()=>[{type:'reload'}]},navigator:{onLine:true},SharedWorker:class {},
       localStorage:storage,sessionStorage:storage,setTimeout,clearTimeout});
@@ -728,6 +797,8 @@ test('public Home checks its private worker during reload and hands the exact li
     const take = window.hauauPrivateGalleryStart.takeNeighbor;
     assert.equal(await take(viewer,'other','v1','src'),'');
     const pending = take(viewer,'private','v1','src');
+    if(change.startsWith('normalize')) location.hash='';
+    if(change==='normalizeLogin') login='';
     if (change==='account') account = null;
     if (change==='login') login = '';
     if (change==='private') selected = 'other';
@@ -736,7 +807,7 @@ test('public Home checks its private worker during reload and hands the exact li
       version:change==='revision'?'v2':'v1',generation:change==='file'?'g2':'g1'},
       url:'blob:private',sourceRevision:change==='source'?'new':'src'});
     const result = await pending;
-    if (change==='none') assert.deepEqual(JSON.parse(result),profile);
+    if (change==='none' || change==='normalize') assert.deepEqual(JSON.parse(result),profile);
     else assert.equal(result,'');
     assert.equal(await take(viewer,'private','v1','src'),'');
     assert.equal(releases,1);

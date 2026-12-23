@@ -178,13 +178,25 @@ class _AppDrawerState extends State<AppDrawer> {
               padding: EdgeInsets.zero,
               children: [
                 if (signedIn) ...[
-                  _buildDrawerItem(
-                    context,
-                    icon: Icons.bolt,
-                    title: 'Firebase Test',
-                    onTap: () => navigate('/firebase-test'),
-                  ),
-                  const Divider(color: Colors.grey),
+                  if (owner != null && isPrincipalAdminEmail(user.email))
+                    FutureBuilder<bool>(
+                      key: ValueKey(('firebase-test', owner)),
+                      future: _role ??= serverAdminRole(),
+                      builder: (context, role) =>
+                          role.data == true && currentOwnerLogin() == owner
+                          ? Column(
+                              children: [
+                                _buildDrawerItem(
+                                  context,
+                                  icon: Icons.bolt,
+                                  title: 'Firebase Test',
+                                  onTap: () => navigate('/firebase-test'),
+                                ),
+                                const Divider(color: Colors.grey),
+                              ],
+                            )
+                          : const SizedBox.shrink(),
+                    ),
                   _buildDrawerItem(
                     context,
                     icon: Icons.person,

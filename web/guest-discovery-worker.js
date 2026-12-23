@@ -646,7 +646,7 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
   const firstGuest = coldExplore && discovery && !account && !saved?.active;
   // A private neighbour must not block a public Home checkpoint on synchronous
   // SDK imports. Only the server-confirmed public projection can start playback.
-  const macHome = safariWindow || homeProtocol === 'home-safari-v12' || homeProtocol === 'home-reload-v11';
+  const macHome = safariWindow || ['home-safari-v12','home-reload-v11','home-reload-v12'].includes(homeProtocol);
   let firstPage;
   const safariHomeCheck = macHome && !target && account && saved?.account === account &&
     saved.pivot && candidate?.isPublic === true && checkpointPage();
@@ -957,16 +957,18 @@ function connect(port) {
       if (data.type === 'guestReload') {
         const {ticket,id,reply} = data;
         try {
+          const photoOnly = homeProtocol === 'home-reload-v12' && data.photoOnly === true;
           const eligible = discovery && account === null ||
-            (homeProtocol === 'home-reload-v11' && !target && account && account === data.account);
+            (['home-reload-v11','home-reload-v12'].includes(homeProtocol) && !target && account && account === data.account);
           if (!eligible || !port.opened || !verifyRows || !ticket ||
               !revision || version !== data.version || selected !== id ||
-              !activePage()?.page.items.some(row=>row.id === id && row.isPublic === true && row.feedVideoUrl)) return;
+              !activePage()?.page.items.some(row=>row.id === id && row.isPublic === true &&
+                (photoOnly ? !row.hasFeedVideo && !row.feedVideoUrl && (row.avatarImageUrl || row.imageUrls?.[0]) : row.feedVideoUrl))) return;
           const started = Date.now();
           if (revisionCheck) revisionCheck.restart();
           else checkUntilLive?.();
           if (!revisionCheck?.attempt) return;
-          const check = reloadCheck = {ticket,id,version,started};
+          const check = reloadCheck = {ticket,id,version,started,photoOnly};
           // A failed attempt can wait for a later retry. Do not retain the
           // navigation port across retries or authorize from a failed read.
           await revisionCheck.attempt;
@@ -998,7 +1000,7 @@ function connect(port) {
           return closePort(port,{abandon:true});
         }
         port.opened = true;
-        port.homePoster = ['home-safari-v14','home-safari-v15','home-reload-v11'].includes(homeProtocol) &&
+        port.homePoster = ['home-safari-v14','home-safari-v15','home-reload-v11','home-reload-v12'].includes(homeProtocol) &&
           data.homeReload && !!account && !data.photoAvatar;
         if (memberHome && data.homeReload && account && data.saved?.account === account &&
             data.saved.revision && data.saved.selected) {
@@ -1011,10 +1013,16 @@ function connect(port) {
         const verified = check?.confirmed && data.ticket === check.ticket &&
           data.navigationStart <= check.started && check.started - data.navigationStart < 500 &&
           Date.now() - check.confirmed < 500 &&
-          version === check.version && selected === check.id && data.reloadClip?.id === selected &&
+          version === check.version && selected === check.id &&
           data.saved?.revision === revision && data.saved.selected === selected &&
           data.saved.until > Date.now() && activePage()?.page.items.some(row =>
-            row.id === selected && row.isPublic === true && row.feedVideoUrl === data.reloadClip.url);
+            row.id === selected && row.isPublic === true && (check.photoOnly ?
+              data.photoAvatar === selected && !data.reloadClip && !row.hasFeedVideo && !row.feedVideoUrl &&
+              data.saved.account === account && data.saved.media?.account === account &&
+              data.saved.media.id === selected && data.saved.media.revision === revision &&
+              data.saved.media.photos === true && !!data.saved.media.photo &&
+              (row.avatarImageUrl === data.saved.media.photo || row.imageUrls?.includes(data.saved.media.photo)) :
+              data.reloadClip?.id === selected && row.feedVideoUrl === data.reloadClip.url));
         if (version && !verified) {
           // A swipe may cross the centre before Select. Resolve its identity
           // against this worker's rows, then verify the destination page

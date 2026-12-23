@@ -1627,3 +1627,42 @@ test('Mac Safari Home delivers the first authorized page before blocking SDK imp
   assert.equal(w.calls.pages,1);
   await tab.send({type:'close',abandon:true});
 });
+
+test('Home photo reload uses only its own public revision check once',async()=>{
+  for (const change of ['none','ticket','photo','account','revoked','selection','revision']) {
+    const card=row('A');
+    const saved={revision:'12:0',pivot:'pivot',selected:'A',account:'member',until:Date.now()+60000,
+      active:{cursor:'',page:{items:[card]}},
+      media:{account:'member',id:'A',photos:true,photo:card.avatarImageUrl,revision:'12:0'}};
+    let checks=0;
+    const w=worker((_,data)=>{
+      if(!data.checkpointIds) return {items:[row('B')]};
+      checks++;
+      return {revision:'12:0',items:checks===1 || (checks===2 && change!=='revoked') ? [card] : [row('B')]};
+    },'&home=home-reload-v12&checkpointVersion=1');
+    const opts={account:'member',homeReload:true,photoAvatar:'A'};
+    const first=w.open(saved,opts);
+    await flush();
+    w.revision(12);
+    await flush();
+    const navigationStart=Date.now();
+    await first.send({type:'guestReload',ticket:'one',id:'A',account:'member',photoOnly:true,
+      version:first.ready().version,reply:{postMessage(){},close(){}}});
+    const opening={...opts,navigationStart,ticket:change==='ticket'?'other':'one'};
+    if(change==='photo')saved.media.photo='other';
+    if(change==='account')saved.media.account='other';
+    if(change==='selection')opening.photoAvatar='B';
+    if(change==='revision')saved.media.revision='old';
+    const next=w.open(saved,opening);
+    await flush();
+    if(change==='none'){
+      assert.equal(checks,2);
+      assert.equal(next.ready()?.selected,'A');
+      const repeat=w.open(saved,opening);
+      await flush();
+      assert.ok(!repeat.events.some(e=>e.selected==='A'));
+    }else assert.ok(!next.events.some(e=>e.selected==='A'),change);
+    await first.send({type:'close',abandon:true});
+    await next.send({type:'close',abandon:true});
+  }
+});

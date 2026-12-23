@@ -3,6 +3,7 @@ import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import '../models/media_models.dart';
+import '../models/profile_media.dart';
 import '../models/playlist_models.dart';
 import '../web/web_helpers.dart' as web;
 
@@ -14,7 +15,6 @@ class GallerySessionCache {
   final String _prefix;
   final String avatarId;
   final int? login;
-  static const _maxAge = Duration(minutes: 30);
 
   Object? _read(String part) {
     if (!kIsWeb || login == null) return null;
@@ -23,9 +23,10 @@ class GallerySessionCache {
     if (raw == null) return null;
     try {
       final saved = jsonDecode(raw) as Map;
-      final age =
-          DateTime.now().millisecondsSinceEpoch - (saved['saved'] as int);
-      if (saved['login'] == login && age >= 0 && age < _maxAge.inMilliseconds) {
+      // A quiet tab does not invalidate this login's last confirmed view.
+      if (saved['login'] == login &&
+          saved['saved'] is int &&
+          saved['saved'] <= DateTime.now().millisecondsSinceEpoch) {
         return saved['data'];
       }
     } catch (_) {
@@ -35,16 +36,15 @@ class GallerySessionCache {
     return null;
   }
 
-  void _write(String part, Object data) {
+  void _write(String part, Object data, {bool keepAge = false}) {
     if (!kIsWeb || login == null) return;
     final key = '$_prefix.$part';
-    web.removeSessionStorage(key);
     try {
-      final json = jsonEncode({
-        'login': login,
-        'saved': DateTime.now().millisecondsSinceEpoch,
-        'data': data,
-      });
+      final saved = keepAge
+          ? jsonDecode(web.getSessionStorage(key)!)['saved']
+          : DateTime.now().millisecondsSinceEpoch;
+      web.removeSessionStorage(key);
+      final json = jsonEncode({'login': login, 'saved': saved, 'data': data});
       if (json.length <= 512 * 1024) web.setSessionStorage(key, json);
     } catch (_) {
       // Live Firestore reads also work when browser storage is unavailable.
@@ -75,9 +75,11 @@ class GallerySessionCache {
     try {
       return rows.map((raw) {
         final data = raw as Map<String, dynamic>;
-        final stamp = data['mediaCreatedAt'] as List?;
-        if (stamp != null) {
-          data['mediaCreatedAt'] = Timestamp(stamp[0] as int, stamp[1] as int);
+        for (final field in const ['mediaCreatedAt', 'rightsAt']) {
+          final stamp = data[field] as List?;
+          if (stamp != null) {
+            data[field] = Timestamp(stamp[0] as int, stamp[1] as int);
+          }
         }
         final row = AvatarMedia.fromMap(
           data,
@@ -103,10 +105,53 @@ class GallerySessionCache {
             'documentId': media.documentId,
             if (media.mediaCreatedAt case final stamp?)
               'mediaCreatedAt': [stamp.seconds, stamp.nanoseconds],
+            if (media.rightsAt case final stamp?)
+              'rightsAt': [stamp.seconds, stamp.nanoseconds],
           },
         )
         .toList(),
   );
+
+  // Bind the slider to the confirmed image revision. A new cut or poster
+  // cannot reuse the previous position, even for the same document ID.
+  int? posterPosition(String url, String? poster) {
+    if (poster == null) return null;
+    final positions = _read('posterPositions');
+    final saved = positions is Map
+        ? positions[ProfileMedia.galleryKey(url)]
+        : null;
+    return saved is List &&
+            saved.length == 2 &&
+            saved.first == ProfileMedia.galleryKey(poster) &&
+            saved.last is int
+        ? saved.last as int
+        : null;
+  }
+
+  void confirmPoster(String url, String poster, int ms) {
+    if (!kIsWeb || login == null) return;
+    final source = ProfileMedia.galleryKey(url);
+    final positions = _read('posterPositions');
+    _write('posterPositions', {
+      if (positions is Map) ...positions,
+      source: [ProfileMedia.galleryKey(poster), ms],
+    });
+    // The HTTP acknowledgement can precede the Firestore listener. Bridge
+    // that gap for this row only, without extending the age of other rows.
+    final rows = _read('video');
+    if (rows is! List) return;
+    for (final row in rows) {
+      if (row is! Map ||
+          row['url'] is! String ||
+          ProfileMedia.galleryKey(row['url'] as String) != source) {
+        continue;
+      }
+      if (row['thumbUrl'] == poster) return;
+      row['thumbUrl'] = poster;
+      _write('video', rows, keepAge: true);
+      return;
+    }
+  }
 
   void forget(AvatarMediaType type) =>
       web.removeSessionStorage('$_prefix.${type.name}');
@@ -166,6 +211,7 @@ class GallerySessionCache {
     web.removeSessionStorage('$_prefix.playlists');
     web.removeSessionStorage('$_prefix.playlistOrigin');
     web.removeSessionStorage('$_prefix.settings');
+    web.removeSessionStorage('$_prefix.posterPositions');
     for (final type in AvatarMediaType.values) {
       web.removeSessionStorage('$_prefix.sizes.${type.name}');
       forget(type);

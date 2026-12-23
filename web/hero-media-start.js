@@ -6,12 +6,17 @@
   const control = () => workers?.controller?.scriptURL === script.href ? workers.controller : null;
   let current, ticket, fenceWorker, expecting, entry, leave, mediaReload, waitingFavorites = false, waitingOwnerRows = false;
   let homePaintDeadline, releasePublicHome, returningGuestVideo = false, publicHomeViewer;
+  let homePhoto;
   const localRanges = () => navigator.vendor === 'Apple Computer, Inc.' && !!control();
   // Keep the partial response separate from full files. Only a restarted
   // worker serving this same authorized window may need a second handoff.
   const prefixes = new Map();
   function watch(owner, url, receive, resuming = false, reuseCached = false, warmGuestResume = false, cached, upcoming, context, prefix) {
-    if (!url && !upcoming && current?.owner !== owner) return;
+    // A public photo has no video URL. Keep only the visit context for
+    // the same pre-navigation publication check as a Home video.
+    const homePhoto = !url && context && owner?.startsWith('guest//home/') &&
+      typeof avatarPlayback !== 'undefined' && avatarPlayback.macChromium;
+    if (!homePhoto && !url && !upcoming && current?.owner !== owner) return;
     // WebKit can issue thousands of small local reads per loop of a blob: URL.
     // Use the existing range handler for a confirmed public Storage response.
     const file = cached && localRanges() && cached.size > 0 && cached.size <= 50 * 1024 * 1024 &&
@@ -31,7 +36,7 @@
       if (current?.context !== context || !owner?.startsWith('guest//home/') ||
           (source === url ? file : !neighbors.includes(source))) prefixes.delete(source);
     }
-    current = url || neighbors.length ? {owner, url, receive, resuming, reuseCached, warmGuestResume, file, neighbors, context} : null;
+    current = url || neighbors.length || homePhoto ? {homePhoto, owner, url, receive, resuming, reuseCached, warmGuestResume, file, neighbors, context} : null;
     const opening = !file && prefix && context && url && localRanges() && owner?.startsWith('guest//home/');
     if (opening) prefixes.set(url,prefix);
     if (changed || opening) tellWorker(!!opening);
@@ -46,7 +51,7 @@
       bucket:config.options.storageBucket, resuming:current?.resuming, reuseCached:current?.reuseCached,
       warmGuestResume:current?.warmGuestResume};
     if ((url || current?.neighbors.length) && localRanges()) message.localRanges = true;
-    if (url && current.context && current.owner?.startsWith('guest//home/') &&
+    if ((url || current?.homePhoto) && current.context && current.owner?.startsWith('guest//home/') &&
         typeof avatarPlayback !== 'undefined' && avatarPlayback.macChromium) {
       message.homeReload = true;
     }
@@ -73,6 +78,10 @@
     releasePublicHome = null;
   }
   function releasePaint() {
+    if (homePhoto) {
+      avatarPlayback.discardPhoto(homePhoto);
+      homePhoto = null;
+    }
     startFlutter();
     delete window.hauauHeroMedia.homeConfirmed;
     if (homePaintDeadline !== undefined) {
@@ -120,6 +129,14 @@
     releasePaint();
   }
   window.hauauHeroMedia = {watch, localRanges, preview:url=>!!current?.neighbors.includes(url) && localRanges(), reveal,
+    takeHomePhoto(login,id,revision,url) {
+      const photo = homePhoto;
+      homePhoto = null;
+      if (!photo) return;
+      if (login === publicHomeViewer && photo.id === id && photo.revision === revision &&
+          photo.url === url && !window.privateHomeAvatar?.()) return photo;
+      avatarPlayback.discardPhoto(photo);
+    },
     homeNeighbor(url,context,blob,until,ready) {
       const worker = control();
       const eligible = () => worker && control() === worker && current?.context === context &&
@@ -192,6 +209,21 @@
     attachFence();
     if (current) tellWorker(true);
   });
+  if (typeof avatarPlayback !== 'undefined' && avatarPlayback.macChromium) {
+    // An idle worker can lose its in-memory watch without a controllerchange.
+    // Re-send only the current photo visit, never image bytes or a grant.
+    const announcePhoto = () => {
+      if (current?.homePhoto && !document.hidden && location.hash === '#/home' &&
+          !window.privateHomeAvatar?.()) tellWorker();
+    };
+    document.addEventListener?.('visibilitychange',announcePhoto);
+    // Returning from another window need not change document.visibilityState.
+    window.addEventListener?.('focus',announcePhoto);
+    window.navigation?.addEventListener?.('navigate',event => {
+      if (event.navigationType === 'reload' && !event.defaultPrevented &&
+          event.destination.url === location.href) announcePhoto();
+    });
+  }
   workers?.addEventListener('message', ({source, data}) => {
     if (source && source === control() && data?.type === 'hero-restore') {
       if (current) tellWorker(true);
@@ -239,6 +271,13 @@
           if (video || photo) {
             if (avatarPlayback.macChromium) document.documentElement.classList.add('hauau-home-media-reload');
             publicHomeViewer = viewer;
+            // Read the same full-size photo while the rest of the document
+            // parses. It stays detached until the public row is confirmed.
+            if (photo && avatarPlayback.macChromium && control() && avatarPlayback.matchesHomePhoto?.(id,viewer,saved) &&
+                (!['hauau.de','www.hauau.de'].includes(location.hostname) ||
+                  localStorage.getItem('flutter.web_password_verified') === 'true')) {
+              homePhoto = avatarPlayback.preparePhoto(media.id,saved.revision,media.photo);
+            }
           }
         }
         return !!saved;

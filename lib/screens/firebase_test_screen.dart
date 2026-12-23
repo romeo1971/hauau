@@ -2,6 +2,9 @@
 /// Stand: 04.09.2025
 library;
 
+import '../services/admin_navigation.dart';
+import '../services/auth_service.dart';
+import '../services/owner_start_session.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -16,11 +19,37 @@ class FirebaseTestScreen extends StatefulWidget {
 }
 
 class _FirebaseTestScreenState extends State<FirebaseTestScreen> {
+  final _owner = currentOwnerLogin();
+  late final _users = FirebaseAuth.instance.userChanges();
+  late final _role = serverAdminRole();
+
+  bool get _eligible {
+    final user = FirebaseAuth.instance.currentUser;
+    return _owner != null &&
+        currentOwnerLogin() == _owner &&
+        user != null &&
+        !user.isAnonymous &&
+        user.emailVerified &&
+        isPrincipalAdminEmail(user.email);
+  }
+
+  @override
+  Widget build(BuildContext context) => StreamBuilder<User?>(
+    stream: _users,
+    builder: (context, _) => !_eligible
+        ? const Scaffold(body: SafeArea(child: BackButton()))
+        : FutureBuilder<bool>(
+            future: _role,
+            builder: (context, role) => role.data == true && _eligible
+                ? _screen(context)
+                : const Scaffold(body: SafeArea(child: BackButton())),
+          ),
+  );
+
   final List<String> _testResults = [];
   bool _isRunning = false;
 
-  @override
-  Widget build(BuildContext context) {
+  Widget _screen(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(

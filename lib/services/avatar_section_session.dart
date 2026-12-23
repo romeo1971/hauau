@@ -205,18 +205,31 @@ class AvatarSectionSession {
   }
 
   String get _galleryViewKey => 'gallery.view.${jsonEncode(_previewScope)}';
-  String get _profileTabKey => 'profile.tab.${jsonEncode(_previewScope)}';
+  static String _profileTabKeyFor(String id, OwnerLogin owner) =>
+      'profile.tab.${jsonEncode([owner.project, owner.uid, 'login:${owner.login}', id])}';
 
-  String get profileMediaTab =>
-      _login != null && web.getSessionStorage(_profileTabKey) == 'videos'
-      ? 'videos'
-      : 'images';
+  // Only restore the tab preference before the owner snapshot is confirmed.
+  static String savedProfileMediaTab(String id) =>
+      _readProfileTab(id, currentOwnerLogin());
+
+  static String _readProfileTab(String id, OwnerLogin? owner) {
+    return owner != null &&
+            web.getSessionStorage(_profileTabKeyFor(id, owner)) == 'videos'
+        ? 'videos'
+        : 'images';
+  }
+
+  String get profileMediaTab => _readProfileTab(avatarId, _login);
 
   set profileMediaTab(String tab) {
-    if (_login != null) web.setSessionStorage(_profileTabKey, tab);
+    if (_login != null) {
+      web.setSessionStorage(_profileTabKeyFor(avatarId, _login), tab);
+    }
   }
 
   Map<String, dynamic>? get avatarFields => _avatar?.data();
+  DocumentSnapshot<Map<String, dynamic>>? get confirmedAvatar =>
+      hasLiveOwner && _ownsPreviews ? _avatar : null;
   bool get hasLiveOwner =>
       _avatar != null &&
       !_avatar!.metadata.isFromCache &&
@@ -234,7 +247,9 @@ class AvatarSectionSession {
   Future<T?> preview<T extends Object>(
     List<String> source,
     Future<T?> Function() fetch, {
-    Duration maxAge = const Duration(days: 1),
+    // Media keys include the source revision. Only mutable, unversioned
+    // results such as the number of audio covers need an explicit lifetime.
+    Duration? maxAge,
   }) async {
     if (!kIsWeb) return fetch();
     if (!identical(lookup(avatarId), this)) return null;
@@ -276,7 +291,9 @@ class AvatarSectionSession {
     unawaited(_galleryChanges.close());
     unawaited(_gallerySettingsChanges.close());
     if (!keepStoredPreviews) {
-      web.removeSessionStorage(_profileTabKey);
+      if (_login != null) {
+        web.removeSessionStorage(_profileTabKeyFor(avatarId, _login));
+      }
       unawaited(preview_store.clearScope(_previewScope));
     }
     if (identical(_sessions[avatarId], this)) _sessions.remove(avatarId);

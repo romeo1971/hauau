@@ -77,6 +77,21 @@
   function wasOwner(scope) {
     return read(sessionStorage,ownerMarker) === scope || read(sessionStorage,portraitMarker)?.scope === scope;
   }
+  // Keep the worker's live guard for one owner photo while swiping on
+  // Home. This is not a selection or a grant; only the worker can publish.
+  let neighborPhoto;
+  function sameMemberHome(scope) {
+    if (typeof avatarPlayback === 'undefined' || !avatarPlayback.macChromium ||
+        !navigator.onLine || !window.hauauPrivateGalleryConnection.owns?.(scope)) return false;
+    const [project,uid,login] = JSON.parse(scope);
+    const account = JSON.stringify({project,uid,login});
+    return !!uid && !!login && project === config.options.projectId &&
+      window.memberHomeLogin?.() === account && window.hauauAvatarViewer?.() === account;
+  }
+  function releaseNeighborPhoto() {
+    if (neighborPhoto) window.hauauPrivateGalleryConnection.leaveHome?.(neighborPhoto);
+    neighborPhoto = null;
+  }
   window.addEventListener('hauau-private-gallery-connected',() => {
     if (visibleOwner && current(visibleOwner)) window.hauauPrivateGalleryConnection.warmOwner?.(visibleOwner);
     if (selectedPreview) trackHome(selectedPreview);
@@ -651,6 +666,7 @@
           if (ready && globalThis.location && current(scope)) { selectedPreview = homeFile; trackHome(homeFile,url); }
         }
         if (video && (el.paused || el.ended)) el.play().catch(() => {});
+        if (video) window.hauauHeroSound?.privateMounted?.();
       }
     }
     el.addEventListener('error',onError,{signal:listeners.signal});
@@ -950,7 +966,14 @@
       // Only its own route may dismiss the Home startup surface.
       if (homeOnly && !['','#','#/','#/home'].includes(location.hash.split('?')[0])) return;
       if (selectedPreview && JSON.parse(selectedPreview.scope)[3] === id) {
-        window.hauauPrivateGalleryConnection.leaveHome?.(selectedPreview.scope);
+        const {scope,video} = selectedPreview;
+        if (homeOnly && !saved && video === false && wasOwner(scope) &&
+            sameMemberHome(scope) && route() === null) {
+          neighborPhoto = scope;
+        } else {
+          if (neighborPhoto === scope) neighborPhoto = null;
+          window.hauauPrivateGalleryConnection.leaveHome?.(scope);
+        }
         selectedPreview = null;
       }
       if (saved && JSON.parse(saved.scope)[3] === id) stop();
@@ -974,14 +997,16 @@
   function releaseOwner() {
     const scope = visibleOwner;
     visibleOwner = null;
-    if (scope && window.hauauPrivateGalleryConnection.owns?.(scope)) window.hauauPrivateGalleryConnection.end();
+    if (scope && window.hauauPrivateGalleryConnection.owns?.(scope)) window.hauauPrivateGalleryConnection.end(scope === neighborPhoto);
   }
   function leaveStart() {
+    releaseNeighborPhoto();
     if (!saved) return releaseOwner();
     saveVideo(early);
     stop();
   }
   function invalidate() {
+    if (neighborPhoto && !sameMemberHome(neighborPhoto)) releaseNeighborPhoto();
     if (selectedPreview && !current(selectedPreview.scope)) {
       window.hauauPrivateGalleryConnection.leaveHome?.(selectedPreview.scope);
       selectedPreview = null;
@@ -1191,24 +1216,35 @@
         performance.getEntriesByType('navigation')[0]?.type !== 'reload') return;
     const [project,uid,login,id,version] = JSON.parse(hint.scope);
     const account = JSON.stringify({project,uid,login});
-    // Safari can reload signed-in Home at / before Flutter normalizes the hash.
-    // Recheck the same Home session after the worker's asynchronous grant.
-    const safari = typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari;
-    const onHome = () => safari ? window.memberHomeLogin?.() === account : location.hash === '#/home';
+    // Flutter can temporarily replace #/home with / while the check is
+    // running. Only follow those aliases for the same signed-in Home.
+    const homeAliases = typeof avatarPlayback !== 'undefined' &&
+      (avatarPlayback.desktopSafari || avatarPlayback.macChromium);
+    const onHome = () => homeAliases ? window.memberHomeLogin?.() === account : location.hash === '#/home';
     if (project !== config.options.projectId || !uid || !login || !onHome() || route() !== null) return;
     const connection = window.hauauPrivateGalleryConnection;
+    const last = hint.homeFile;
+    const ownerPhoto = !!(typeof avatarPlayback !== 'undefined' && avatarPlayback.macChromium &&
+      last?.video === false && last.scope === hint.scope && last.key === hint.key &&
+      last.generation === hint.generation && wasOwner(hint.scope));
     let accept, result, ended = false, timer;
     const ready = new Promise(resolve => { accept = resolve; });
-    function end() {
+    function end(keepPhoto = false) {
       if (ended) return;
       ended = true;
       result = null;
       clearTimeout(timer);
       accept();
-      if (connection.owns(hint.scope)) connection.end();
+      if (connection.owns(hint.scope)) {
+        if (keepPhoto) neighborPhoto = hint.scope;
+        connection.end(keepPhoto);
+      }
     }
     const started = connection.resume(hint.scope,hint.name,hint.key,hint.generation,data => {
       if (ended) return;
+      // Flutter must receive a fresh version check even if the worker has
+      // a continuous guard for this file. Never hand off its interim reply.
+      if (ownerPhoto && !data.stop && (data.homeWaiting || data.homeCheck === 'checking')) return;
       if (data.stop || !data.profile || !data.url || data.sourceRevision === undefined) {
         result = null;
         return end();
@@ -1217,19 +1253,20 @@
       clearTimeout(timer);
       timer = setTimeout(end,10000);
       accept();
-    },true,wasOwner(hint.scope));
+    },true,wasOwner(hint.scope),ownerPhoto,ownerPhoto);
     if (!started) return;
     if (!result && !ended) timer = setTimeout(end,2000);
     window.hauauPrivateGalleryStart.takeNeighbor = async (viewer,avatar,revision,source) => {
       if (ended || avatar !== id || viewer !== account || revision !== version) return '';
       await ready;
-      const selected = safari ? route() : null;
+      const selected = homeAliases ? route() : null;
       const valid = !ended && navigator.onLine && onHome() && (!selected || selected === id) &&
         window.hauauAvatarViewer?.() === account && connection.owns(hint.scope) &&
         result?.sourceRevision === source && result.profile.confirmedKey === hint.key &&
         result.profile.generation === hint.generation && result.profile.version === revision;
       const response = valid ? JSON.stringify(result.profile) : '';
-      end();
+      end(valid && ownerPhoto && result.profile.state === 'granted' && result.profile.isOwner === true &&
+        sameMemberHome(hint.scope) && result.profile.media?.some(item => item.type === 'image' && item.key === hint.key));
       return response;
     };
   } catch (_) { /* A missing worker follows the foreground access path. */ }

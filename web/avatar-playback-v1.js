@@ -38,6 +38,9 @@ const avatarPlayback = (() => {
             if (!(old?.until <= Date.now())) continue;
             const progress=old.progressId && progressKey(name,old.progressId);
             if (progress && JSON.parse(storage.getItem(progress))?.until > Date.now()) continue;
+            // A previous release put a deadline on the member's Home photo.
+            if (canonical && old.account && name===key(project,'/home',old.account) &&
+                login(project)===old.account && matchesHomePhoto('/home',old.account,old)) continue;
             if (storage.getItem(name)!==raw) continue;
             storage.removeItem(name);
             if (progress) storage.removeItem(progress);
@@ -239,6 +242,55 @@ const avatarPlayback = (() => {
     early = null;
     return {worker,port,dedicated,primed:true,ack,queued,video};
   }
+  // Decode the original offscreen. Only the directory reader may put it on
+  // the card, after it has verified the current public edition.
+  function preparePhoto(id,revision,url) {
+    const entry = {id,revision,url};
+    entry.ready = (async () => {
+      try {
+        const response = await fetch(url,{cache:'force-cache',signal:AbortSignal.timeout(6000)});
+        if (!response.ok) throw Error('Photo unavailable');
+        const bytes = await response.blob();
+        if (entry.discarded) return;
+        entry.source = URL.createObjectURL(bytes);
+      } catch (_) {
+        if (entry.discarded) return;
+        entry.source = url;
+      }
+      const image = entry.image = new Image();
+      image.alt = '';
+      image.decoding = 'sync';
+      image.src = entry.source;
+      image.decode().catch(() => {});
+      entry.onReady?.();
+    })();
+    return entry;
+  }
+  function discardPhoto(entry) {
+    if (!entry || entry.discarded) return;
+    entry.discarded = true;
+    entry.onReady = null;
+    if (entry.source?.startsWith('blob:')) URL.revokeObjectURL(entry.source);
+    entry.image = null;
+  }
+  function matchesHomePhoto(scope, account, entry) {
+    const media = entry.media;
+    if (scope !== '/home' || !account || entry.account !== account ||
+        typeof media?.photos !== 'boolean' || media.video || !media.id ||
+        !media.photo || media.account !== account || !entry.revision ||
+        media.revision !== entry.revision || media.id !== entry.selected) return false;
+    const items = entry.active?.page?.items;
+    const row = Array.isArray(items) && items.find(item => item?.id === media.id);
+    return row?.isPublic === true && !row.hasFeedVideo && !row.feedVideoUrl &&
+      (row.avatarImageUrl === media.photo ||
+        (Array.isArray(row.imageUrls) && row.imageUrls.includes(media.photo)));
+  }
+  // Keep the selection, never an access decision. Flutter can report its
+  // video preference even for a photo-only card written by an older build.
+  function homePhotoMode(scope, account, entry) {
+    if (!matchesHomePhoto(scope,account,entry)) return entry;
+    return {...entry,until:Number.MAX_SAFE_INTEGER,media:{...entry.media,photos:true}};
+  }
   function read(binding, scope, account) {
     const project = binding.options.projectId, name = key(project,scope,account);
     if (early?.project === project && !scope && account === null && early.saved.until > Date.now()) return early.saved;
@@ -258,7 +310,10 @@ const avatarPlayback = (() => {
         } catch (_) { /* The full checkpoint can still stand alone. */ }
         delete entry.progressId;
       }
-      if (entry.account === account && entry.until > Date.now()) return entry;
+      if (entry.account === account && Number.isFinite(entry.until)) {
+        const saved = homePhotoMode(scope,account,entry);
+        if (saved.until > Date.now()) return saved;
+      }
       expired = true;
       storage.removeItem(name);
       if (progressId) storage.removeItem(progressKey(name,progressId));
@@ -343,7 +398,8 @@ const avatarPlayback = (() => {
       media.id === selected && media.video && media.revision === revision &&
       active?.page?.items?.some(row => row.id === selected && row.isPublic === true &&
         row.hasFeedVideo && row.feedVideoUrl === media.video);
-    const data = {...checkpoint, account, until:video ? Number.MAX_SAFE_INTEGER : Date.now()+lifetime};
+    const data = homePhotoMode(scope,account,
+      {...checkpoint, account, until:video ? Number.MAX_SAFE_INTEGER : Date.now()+lifetime});
     // A public startup picture can cross tabs for the same member login.
     // Never propagate an administrator's tab-local choice of user view.
     if (scope === '/home' && typeof navigator !== 'undefined' &&
@@ -374,5 +430,6 @@ const avatarPlayback = (() => {
       // discard the only tab-local image when just the durable store is full.
     }
   }
-  return {login,key,read,write,removeLegacyGuest,lifetime,guestProtocol,firefoxDesktop,desktopSafari,macChromium,takeReloadTicket,primeGuest,takeGuest,workerCheckpoint,startGuestClip};
+  return {login,key,read,write,removeLegacyGuest,lifetime,guestProtocol,firefoxDesktop,desktopSafari,macChromium,takeReloadTicket,primeGuest,takeGuest,workerCheckpoint,startGuestClip,
+    matchesHomePhoto,preparePhoto,discardPhoto};
 })();

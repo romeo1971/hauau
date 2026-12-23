@@ -3,13 +3,31 @@ import {FieldValue} from 'firebase-admin/firestore';
 import {HttpsError,onCall} from 'firebase-functions/v2/https';
 import {onDocumentWritten} from 'firebase-functions/v2/firestore';
 import {assertCanParticipate,changeMemberBlock,memberRef} from './avatarAccess';
-import {fanPostAccess} from './circles';
 import {discussionScope} from './avatarCommunity';
 import {commentName} from './commentNames';
 import {mediaKey,validMediaId} from './mediaPricing';
 import {accountDeletionPending} from './stripeAccountOwner';
 
 const denied=()=>new HttpsError('permission-denied','Moderation unavailable.');
+
+// Firestore does not delete subcollections with their parent. Most reports
+// fit in the moderation transaction. Larger sets drain on the delete event.
+async function removeReporters(tx:FirebaseFirestore.Transaction, ticket:FirebaseFirestore.DocumentReference) {
+  const page=await tx.get(ticket.collection('reporters').select().limit(200));
+  for(const marker of page.docs)tx.delete(marker.ref);
+  return page.size===200;
+}
+
+export async function finishReportDeletion(ticket:FirebaseFirestore.DocumentReference) {
+  let more=true;
+  while(more){
+    more=await ticket.firestore.runTransaction(async tx=>{
+      // A retry of an old event must never touch a new report.
+      if((await tx.get(ticket)).exists)return false;
+      return removeReporters(tx,ticket);
+    });
+  }
+}
 export function legacyDigestMatches(uid:string,avatar:string,id:string,row:FirebaseFirestore.DocumentData,digest:string,replyIds:string[]) {
   const parent=row.parentCommentId || '';
   return (parent?['',parent,...replyIds]:['']).some(reply=>mediaKey([uid,avatar,id,row.comment,parent,reply])===digest);
@@ -54,7 +72,7 @@ export const moderateAvatar=onCall({region:'us-central1'},async({auth,data})=>{
       let circleTitle:string|null=null,postTitle:string|null=null;
       if(circleId){
         const index=kind==='text'?data.index:comment.get('index'),revision=kind==='text'?data.revision:comment.get('revision');
-        const post=await fanPostAccess(tx,avatar,uid,circleId,index,revision);
+        const post=await (await import('./circles')).fanPostAccess(tx,avatar,uid,circleId,index,revision);
         postTitle=post.title;
         circleTitle=(await tx.get(ref.collection('circles').doc(circleId))).get('title')??null;
       }
@@ -81,7 +99,13 @@ export const moderateAvatar=onCall({region:'us-central1'},async({auth,data})=>{
         index:kind==='text'?data.index??null:comment.get('index')??null,status:report.get('status')??'open',at:FieldValue.serverTimestamp()},{merge:true});
       return;
     }
-    if(avatar.get('userId')!==uid||!report.exists||await accountDeletionPending(tx,uid))throw denied();
+    if(avatar.get('userId')!==uid||await accountDeletionPending(tx,uid))throw denied();
+    if(!report.exists){
+      if(action==='delete' && !comment.exists)return;
+      throw denied();
+    }
+    const status=report.get('status');
+    if(status==='deleted' && (action!=='delete' || comment.exists))throw denied();
     const archived=feed.collection('heldComments').doc(id);
     if(action==='block'||action==='unblock'){
       const author=report.get('author');
@@ -90,7 +114,6 @@ export const moderateAvatar=onCall({region:'us-central1'},async({auth,data})=>{
       tx.set(memberRef(avatar,author),{moderated:true,name:report.get('name')||author},{merge:true});
       return;
     }
-    const status=report.get('status');
     if(action==='restore' && status==='held'){
       if(kind==='text'){
         const held=await tx.get(archived);
@@ -110,15 +133,27 @@ export const moderateAvatar=onCall({region:'us-central1'},async({auth,data})=>{
       tx.update(ticket,{status:'restored'});return;
     }
     if(action!=='hold'&&action!=='delete')throw denied();
-    if(status==='deleted'||(status==='held'&&action==='hold'))return;
+    if(status==='held'&&action==='hold')return;
+    const receipt=kind==='text' && action==='delete'
+      ? await tx.get(feed.collection('receipts').doc(id)) : undefined;
+    if(action==='delete')await removeReporters(tx,ticket);
     if(kind==='text'){
       if(comment.exists){
         if(action==='hold')tx.set(archived,comment.data()!);
         tx.delete(target);tx.set(feed,{comments:FieldValue.increment(-1)},{merge:true});
       }
-      if(action==='delete')tx.delete(archived);
+      if(action==='delete'){
+        tx.delete(archived);
+        tx.delete(feed.collection('authorChecks').doc(id));
+        // Keep only the retry digest so a delayed send cannot recreate the text.
+        if(receipt?.exists){
+          const digest=receipt.get('digest');
+          tx.set(receipt.ref,digest?{digest}:{deleted:true});
+        }
+      }
     }else if(comment.exists)await removeFanActivity(tx,ref,comment,action==='hold');
-    tx.update(ticket,{status:action==='hold'?'held':'deleted',...(action==='delete'&&{excerpt:FieldValue.delete()})});
+    if(action==='delete')tx.delete(ticket);
+    else tx.update(ticket,{status:'held'});
   });
   return {ok:true};
 });

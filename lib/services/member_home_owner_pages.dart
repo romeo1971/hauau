@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
 import '../models/avatar_data.dart';
@@ -7,6 +9,79 @@ import 'owner_start_session.dart';
 import 'feed_hero_lookahead.dart';
 
 typedef HomeOwnerPage = ({Map<String, String?> privatePortraits, String? next});
+
+/// One permutation for the visible feed, pending grants and preloading.
+/// A row joining later cannot change the relative order of existing rows.
+class MemberHomeOrder {
+  MemberHomeOrder({Random? random})
+    : _seed = (random ?? Random()).nextInt(1 << 30);
+
+  final int _seed;
+  final _visited = <String, int>{};
+
+  // On a slow grant or a subsequent directory page, keep new rows ahead
+  // of the user instead of inserting them behind the completed swipe.
+  void reached(List<AvatarData> rows, int index) {
+    if (index < 0 ||
+        index >= rows.length ||
+        _visited.containsKey(rows[index].id)) {
+      return;
+    }
+    // The usual forward step adds just one ID. Stop at the known prefix.
+    final start = index > 0 && _visited.containsKey(rows[index - 1].id)
+        ? index
+        : 0;
+    for (final row in rows.getRange(start, index + 1)) {
+      _visited.putIfAbsent(row.id, () => _visited.length);
+    }
+  }
+
+  int _compare(String a, String b) {
+    final left = _visited[a], right = _visited[b];
+    if (left != null || right != null) {
+      return (left ?? _visited.length).compareTo(right ?? _visited.length);
+    }
+    final order = Object.hash(_seed, a).compareTo(Object.hash(_seed, b));
+    return order == 0 ? a.compareTo(b) : order;
+  }
+
+  List<T> arrange<T>(Iterable<T> rows, String Function(T) id) =>
+      rows.toList()..sort((a, b) => _compare(id(a), id(b)));
+}
+
+/// Only a hint to start the two live listeners. This never admits a card.
+String? privateHomeNeighborHint(String? raw, OwnerLogin owner) {
+  if (raw == null || owner.login == null) return null;
+  try {
+    final marker = jsonDecode(raw);
+    if (marker is! Map ||
+        marker['scope'] is! String ||
+        marker['key'] is! String ||
+        marker['generation'] is! String) {
+      return null;
+    }
+    final scope = jsonDecode(marker['scope'] as String);
+    if (scope
+        case [
+          final project,
+          final uid,
+          final login,
+          final String id,
+          final String version,
+        ]
+        when project == owner.project &&
+            uid == owner.uid &&
+            login == owner.login &&
+            id.isNotEmpty &&
+            !id.contains('/') &&
+            version.isNotEmpty) {
+      return id;
+    }
+  } on FormatException {
+    // Let the owner's regular page provide the candidates.
+  }
+  return null;
+}
 
 /// Keep the first owner page live and seek both ways from the current avatar.
 class MemberHomeOwnerPages extends ChangeNotifier {
@@ -35,6 +110,29 @@ class MemberHomeOwnerPages extends ChangeNotifier {
   }
 
   bool get waiting => _checkingExact || !_first.resolved || _loading != null;
+  bool get awaitingFirstPage => !_first.resolved;
+
+  /// On reload the entry becomes page zero. The first other ID in the
+  /// merged order can still be awaiting access, even with two public cards.
+  bool firstStepPending({
+    required String entry,
+    required List<AvatarData> directory,
+    required Iterable<String> favorites,
+    required bool Function(String) watching,
+    required Map<String, String?> access,
+    MemberHomeOrder? order,
+  }) {
+    if (!_first.resolved) return true;
+    final ids = _memberHomeIds(directory, privateIds, favorites);
+    for (final id in order?.arrange(ids, (id) => id) ?? ids) {
+      if (id == entry) continue;
+      // Public rows have no private access subscription. Skip denied or
+      // failed candidates, and never wait for checks beyond the next card.
+      if (!watching(id) || access[id] == 'granted') return false;
+      if (access[id] == null) return true;
+    }
+    return false;
+  }
 
   factory MemberHomeOwnerPages.forLogin(OwnerLogin owner, {String? restored}) {
     final collection = FirebaseFirestore.instance
@@ -308,14 +406,16 @@ Iterable<String> memberHomeNeighborIds(
   String? selected, {
   bool preferPrevious = false,
   String? entry,
+  MemberHomeOrder? order,
 }) {
   final origin = selected ?? directory.firstOrNull?.id;
   final nearby = <String>[];
   var index = -1;
   final ids = _memberHomeIds(directory, owned, favorites);
+  final planned = order?.arrange(ids, (id) => id) ?? ids;
   final ordered = entry == null
-      ? ids
-      : homeEntryFirst(ids.toList(), entry, (id) => id);
+      ? planned
+      : homeEntryFirst(planned.toList(), entry, (id) => id);
   for (final id in ordered) {
     if (index < 0 && (id == origin || origin == null)) index = nearby.length;
     nearby.add(id);

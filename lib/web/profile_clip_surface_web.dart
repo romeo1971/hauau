@@ -35,6 +35,7 @@ class _ClipFramesState extends State<_ClipFrames> {
   ui.Image? _image;
   bool _copying = false;
   bool _framePending = false;
+  StreamSubscription<web.Event>? _loaded;
   StreamSubscription<web.Event>? _seeked;
   StreamSubscription<web.Event>? _playing;
 
@@ -55,6 +56,7 @@ class _ClipFramesState extends State<_ClipFrames> {
     final elements = web.document.querySelectorAll('video');
     for (var i = 0; i < elements.length; i++) {
       final video = elements.item(i) as web.HTMLVideoElement;
+      if (video.hasAttribute('data-hauau-timeline')) continue;
       if (video.src != widget.source && video.currentSrc != widget.source) {
         continue;
       }
@@ -63,8 +65,23 @@ class _ClipFramesState extends State<_ClipFrames> {
       // The first upload has no inline profile player to stack WebKit's
       // Flutter layers. Mark only the video owned by this open editor.
       video.setAttribute('data-hauau-clip', '');
+      // An HTML video can play a cross-origin URL while its pixels are
+      // unavailable to CanvasKit. Uploading that bitmap can break the whole
+      // Flutter scene at paint time, outside the async copy's try/catch.
+      // Leave remote fallback playback to the browser.
+      if (!widget.source.startsWith('blob:')) return;
       _seeked = video.onSeeked.listen((_) => _paintFrame());
       _playing = video.onPlaying.listen((_) => _scheduleFrame());
+      if (ui_web.browser.isSafari && widget.source.contains('#hauau-poster-')) {
+        // WebKit can report canplay on the detached plugin player but then
+        // never finish a seek. Reopen only the in-memory blob in the visible
+        // view. Preserve a restored guide position or an early slider move.
+        _loaded = video.onLoadedData.listen((_) => _paintFrame());
+        final position = video.currentTime;
+        video.preload = 'auto';
+        video.load();
+        if (position > 0) video.currentTime = position;
+      }
       _scheduleFrame();
       _paintFrame();
       return;
@@ -93,9 +110,13 @@ class _ClipFramesState extends State<_ClipFrames> {
       _framePending = true;
       return;
     }
-    if (video == null || video.readyState < 2 || video.videoWidth == 0) {
+    if (video == null ||
+        video.seeking ||
+        video.readyState < 2 ||
+        video.videoWidth == 0) {
       return;
     }
+    final position = video.currentTime;
     _copying = true;
     try {
       final scale = math.min(
@@ -116,7 +137,9 @@ class _ClipFramesState extends State<_ClipFrames> {
         return;
       }
       final frame = await ui_web.createImageFromImageBitmap(bitmap);
-      if (!mounted) {
+      if (!mounted ||
+          video.seeking ||
+          (video.paused && video.currentTime != position)) {
         frame.dispose();
         return;
       }
@@ -142,6 +165,7 @@ class _ClipFramesState extends State<_ClipFrames> {
   @override
   void dispose() {
     _observer?.disconnect();
+    _loaded?.cancel();
     _seeked?.cancel();
     _playing?.cancel();
     final video = _video;

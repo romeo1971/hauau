@@ -886,7 +886,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     final owner = _currentOwner;
     if (kIsWeb &&
         !selectingAvatar &&
-        (_currentIndex == 1 || _currentIndex == 2) &&
+        (_currentIndex == 1 ||
+            _currentIndex == 2 ||
+            _currentIndex == HomeNavigationScreen._momentsIndex) &&
         index == 0 &&
         owner != null) {
       final source = _currentIndex;
@@ -906,7 +908,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
           await WidgetsBinding.instance.endOfFrame;
         }
         if (!current()) return;
-        await _exploreKey.currentState?.prepareHomeTabReturn(owner, current);
+        await _exploreKey.currentState?.prepareShuffledHome(owner, current);
       } finally {
         if (_preparingHomeTab == request) _preparingHomeTab = null;
       }
@@ -929,7 +931,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       _avatarListReturn?.remove();
     }
     _writeAddress();
-    if (selectingAvatar) _exploreKey.currentState?.commitListSelection();
+    if (index == 0) _exploreKey.currentState?.commitListSelection();
   }
 
   FavoritesScreen _favoritesTab({bool browseOnly = false}) => FavoritesScreen(

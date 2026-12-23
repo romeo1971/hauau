@@ -37,9 +37,9 @@ exports.avatarCommunity = void 0;
 exports.discussionScope = discussionScope;
 exports.changeCommunity = changeCommunity;
 const admin = __importStar(require("firebase-admin"));
+const firestore_1 = require("firebase-admin/firestore");
 const https_1 = require("firebase-functions/v2/https");
 const avatarAccess_1 = require("./avatarAccess");
-const circles_1 = require("./circles");
 const mediaPricing_1 = require("./mediaPricing");
 const commentNames_1 = require("./commentNames");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
@@ -79,7 +79,7 @@ async function changeCommunity(db, uid, input) {
         }
         await (0, avatarAccess_1.assertCanParticipate)(tx, profile, uid);
         if (input.circleId)
-            await (0, circles_1.fanPostAccess)(tx, profile, uid, input.circleId, input.index, input.revision);
+            await (await Promise.resolve().then(() => __importStar(require('./circles')))).fanPostAccess(tx, profile, uid, input.circleId, input.index, input.revision);
         const settings = await tx.get(feed);
         if (action === 'visibleNames' || action === 'resolveNames') {
             if (settings.get('visible') === false)
@@ -129,7 +129,7 @@ async function changeCommunity(db, uid, input) {
                 tx.create(heart, { liked: true, uid });
             else
                 tx.delete(heart);
-            tx.set(target, { hearts: admin.firestore.FieldValue.increment(input.liked ? 1 : -1) }, { merge: true });
+            tx.set(target, { hearts: firestore_1.FieldValue.increment(input.liked ? 1 : -1) }, { merge: true });
             return;
         }
         if (action !== 'comment' || !commentKey(input.requestId) ||
@@ -157,9 +157,9 @@ async function changeCommunity(db, uid, input) {
             throw new https_1.HttpsError('not-found', 'Reply target unavailable.');
         }
         tx.create(privateReceipt, { digest: receipt, uid, ...(parent && { replyTo: parent.id }) });
-        tx.create(ref, { comment: text, createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        tx.create(ref, { comment: text, createdAt: firestore_1.FieldValue.serverTimestamp(),
             ...(root && { parentCommentId: root.id }) });
-        tx.set(feed, { comments: admin.firestore.FieldValue.increment(1) }, { merge: true });
+        tx.set(feed, { comments: firestore_1.FieldValue.increment(1) }, { merge: true });
         return;
     });
 }

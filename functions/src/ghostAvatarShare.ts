@@ -1,3 +1,4 @@
+import {FieldValue} from 'firebase-admin/firestore';
 import {randomBytes} from 'node:crypto';
 import * as admin from 'firebase-admin';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
@@ -38,7 +39,7 @@ export const ghostAvatarShare = onCall({region: 'us-central1'}, async ({auth, da
         tx.create(owner, {token: share});
         tx.create(links.doc(share), {avatarId, sender: member});
       }
-      if (!knownDevice.exists) tx.create(device, {createdAt: admin.firestore.FieldValue.serverTimestamp()});
+      if (!knownDevice.exists) tx.create(device, {createdAt: FieldValue.serverTimestamp()});
       return {token: share};
     }
 

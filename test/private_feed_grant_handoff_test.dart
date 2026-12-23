@@ -1218,13 +1218,12 @@ void main() {
       visible.value = false;
       await tester.pump();
       expect(video.playing, false);
+      expect(video.lastVolume, 0);
       visible.value = true;
       await tester.pump();
       expect(video.playing, true);
-      expect(video.lastVolume, 0);
-      await tester.tap(find.byTooltip('hero.unmute'));
-      await tester.pump();
       expect(video.lastVolume, 1);
+      expect(find.byTooltip('hero.mute'), findsOneWidget);
       unawaited(
         nav.currentState!.push<void>(
           MaterialPageRoute(builder: (_) => const Scaffold()),
@@ -1236,6 +1235,10 @@ void main() {
       nav.currentState!.pop();
       await tester.pumpAndSettle();
       expect(video.playing, true);
+      expect(video.lastVolume, 1);
+      await tester.tap(find.byTooltip('hero.mute'));
+      await tester.pump();
+      expect(video.lastVolume, 0);
       expect(video.position, const Duration(milliseconds: 2460));
       expect(video.players, 1);
       expect(reads, 1);

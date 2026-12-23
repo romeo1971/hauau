@@ -72,25 +72,39 @@ class ProfileVideoExport {
     if (startMs < 0 || !acceptsDuration(targetMs)) {
       throw const FormatException('Video');
     }
+    // Both the selection and the 10s limit are hard upper bounds. An AAC
+    // packet or a frame can survive several 1ms changes to FFmpeg's cutoff.
+    final toleranceMs = (targetMs ~/ 10).clamp(0, 100);
     var cutoff = endMs;
+    int? tooLong;
+    int? tooShort;
+    int? actualMs;
     for (var attempt = 0; attempt < 3 && cutoff > startMs; attempt++) {
       final bytes = await encode(cutoff);
       if (!ProfileMedia.acceptsGuideVideo(bytes.length)) {
         throw const FormatException('≤ 50 MB');
       }
-      final actualMs = _movieDurationMs(bytes);
-      if (actualMs <= targetMs) {
-        // Allow packet rounding within the editor's tenth-of-a-second
-        // precision, without accepting a near-empty subsecond selection.
-        final toleranceMs = (targetMs ~/ 10).clamp(0, 100);
-        if (targetMs - actualMs > toleranceMs) {
-          throw const FormatException('Video');
-        }
+      actualMs = _movieDurationMs(bytes);
+      if (actualMs <= targetMs && targetMs - actualMs <= toleranceMs) {
         return (bytes: bytes, durationMs: actualMs);
       }
-      cutoff -= actualMs - targetMs + 1;
+      if (actualMs > targetMs) {
+        tooLong = cutoff;
+      } else {
+        if (tooLong == null) break;
+        tooShort = cutoff;
+      }
+      if (tooShort != null) {
+        if (tooLong - tooShort <= 1) break;
+        cutoff = (tooLong + tooShort) ~/ 2;
+      } else {
+        // Step across a frame at 24–60 fps, bounded for short selections.
+        final step = toleranceMs.clamp(1, 45);
+        final excess = actualMs - targetMs + 1;
+        cutoff -= excess > step ? excess : step;
+      }
     }
-    throw const FormatException('Video');
+    throw FormatException('MP4 ($actualMs ms / $targetMs ms)');
   }
 
   static int _movieDurationMs(Uint8List bytes) {

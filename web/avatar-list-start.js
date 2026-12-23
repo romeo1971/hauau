@@ -760,7 +760,11 @@
     const base = 'https://www.gstatic.com/firebasejs/' + saved.sdk + '/firebase-';
     const warm = window.hauauHomeModules;
     const modules = warm?.sdk === saved.sdk && await warm.auth;
-    const [core, sdk] = modules || await Promise.all([import(base + 'app.js'), import(base + 'auth.js')]);
+    // Match FlutterFire's WebKit ordering for the editor. Both files are
+    // preloaded together, but Auth must see an evaluated app module.
+    const [core, sdk] = modules || (route() === '#/avatar-details'
+      ? [await import(base + 'app.js'), await import(base + 'auth.js')]
+      : await Promise.all([import(base + 'app.js'), import(base + 'auth.js')]));
     if (!releaseConfig && !host?.isConnected && (!isRoot() || firstFrame)) return;
     const app = core.getApps().find(a => a.name === '[DEFAULT]') || core.initializeApp(saved.options);
     if (app.options.projectId !== saved.options.projectId || app.options.appId !== saved.options.appId) return;
@@ -1153,7 +1157,7 @@
 
   let currentLabels = null;
   const labelKeys = [...(listTemplate.innerHTML + homeTemplate.innerHTML + document.getElementById('home-empty').innerHTML + nav.innerHTML).matchAll(/data-label="([^"]+)"/g)].map(m => m[1]);
-  labelKeys.push('navigation.menu', 'avatars.setup.next', 'access.openAvatar', 'feed.public', 'feed.private');
+  labelKeys.push('navigation.menu', 'avatars.setup.next', 'avatars.setup.resume', 'access.openAvatar', 'feed.public', 'feed.private');
   labelKeys.push('avatars.details.prevPageTooltip','avatars.details.nextPageTooltip','favorites.empty');
   labelKeys.push('creatorLanding.heading', 'campaign.offers', 'profile', 'avatars.setup.back',
     'profile.personalData', 'profile.edit', 'menu.paymentMethods', 'avatars.details.birthDateLabel',
@@ -1264,8 +1268,7 @@
     if (!raw || raw.length > 96 * 1024) return null;
     const entry = json(raw);
     if (!entry || entry.uid !== scope.uid || entry.login !== scope.login ||
-        !Number.isSafeInteger(entry.at) || entry.at > Date.now() ||
-        (part === 'personal' && Date.now() - entry.at >= 3600000)) return null;
+        !Number.isSafeInteger(entry.at) || entry.at > Date.now()) return null;
     return entry.data;
   }
   function favoriteDisplayScope(login) {
@@ -1753,7 +1756,9 @@
         if (!row.id || row.id === profile.guide || ready.some(card => card.id === row.id)) continue;
         const url = row.avatarImageUrl || row.imageUrls?.find(url => typeof url === 'string' && url.length);
         if (url) ready.push({id:row.id,name:[row.firstName,row.lastName].filter(Boolean).join(' '),
-          nickname:row.nickname || '',public:row.isPublic === true,confirmedPhoto:url,owner:scope});
+          nickname:row.nickname || '',public:row.isPublic === true,confirmedPhoto:url,owner:scope,
+          // Same condition as AvatarData.openOptionalGuideStep for a row with a photo.
+          canResume:!row.videoUrls?.length || !row.training?.heroVideoUrl});
         if (ready.length >= size) break;
       }
       return ready;
@@ -1769,7 +1774,8 @@
           typeof preview?.name !== 'string' || typeof preview.public !== 'boolean') continue;
       const nickname = typeof preview.nickname === 'string' ? preview.nickname : '';
       const photoKey = typeof entry.photoKey === 'string' && entry.photoKey.startsWith(prefix) ? entry.photoKey : '';
-      previews.set(entry.id, {id:entry.id, name:preview.name, nickname, public:preview.public, photoKey});
+      previews.set(entry.id, {id:entry.id, name:preview.name, nickname, public:preview.public, photoKey,
+        canResume:preview.canResume === true});
     }
     if (savedPage) return savedPage.ids.map(id => previews.get(id)).filter(Boolean);
     if (cachedPart('listPage', scope)) return [];
@@ -1866,6 +1872,14 @@
         chat.disabled = false;
         chat.setAttribute('aria-label', [labels['access.openAvatar'], row.nickname || row.name].filter(Boolean).join(' · '));
       }
+      // Paint the same row height before Flutter takes over. A preview
+      // never enables the guide action, even when reusing an existing card.
+      const resume = card.querySelector('[data-list-action=resume]');
+      resume.hidden = !row.canResume;
+      resume.disabled = !state.live || !row.live || !!state.guideBusy;
+      if (row.canResume) {
+        putText(resume, state.titles?.resume || labels['avatars.setup.resume'] || previewTitles?.resume || '\u00a0');
+      }
       const rowPortrait = card.querySelector('[data-portrait]');
       if (row.confirmedPhoto) {
         const prior = rowPortrait.confirmedRow;
@@ -1897,13 +1911,13 @@
         }
         for (const b of card.querySelectorAll('button:not([data-publication] > button)')) {
           const action = b.dataset.listAction;
-          b.disabled = (!row.live && (state.live || !previewPages.has(action))) ||
-            (action === 'embed' && !state.embedReady) ||
-            (action === 'resume' && state.guideBusy);
-          b.hidden = action === 'resume' && !row.canResume;
+          if (action !== 'resume') {
+            b.disabled = (!row.live && (state.live || !previewPages.has(action))) ||
+              (action === 'embed' && !state.embedReady);
+            b.hidden = false;
+          }
           if (state.live) {
             b.removeAttribute('aria-hidden');
-            if (action === 'resume') putText(b, state.titles.resume);
             b.title = action === 'chat' ? row.chatLabel : state.titles[action];
             b.setAttribute('aria-label', b.title);
           } else if (previewPages.has(action)) {

@@ -3,15 +3,21 @@ import 'dart:ui' as ui;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/widgets.dart';
 import 'package:video_thumbnail/video_thumbnail.dart' as vt;
+import 'package:video_trimmer/video_trimmer.dart' show Trimmer;
 import 'package:url_launcher/url_launcher.dart';
 
 void dismissLandingStart() {}
+double get detailsStartScroll => 0;
+String? detailsFrame(String revision) => null;
+VoidCallback onDetailsLeave(VoidCallback save) => () {};
+void finishDetailsStart({ValueChanged<String>? onTab}) {}
 VoidCallback? bindHeroSound(
   String id,
   ValueChanged<bool> changed,
   Object? video,
+  bool enabled,
 ) => null;
-void toggleHeroSound(String id) {}
+void toggleHeroSound(String id, bool enabled) {}
 bool get supportsPrivateGallerySurface => false;
 Future<Map<String, dynamic>?> takePrivateHomeNeighbor(
   String viewer,
@@ -222,6 +228,7 @@ Future<Uint8List> cutProfileVideo(
 }) => throw UnsupportedError('Browser encoder');
 
 Widget profileClipSurface(String source, Widget player) => player;
+Widget? profileClipFrames(Trimmer trimmer, int count) => null;
 
 class ProfileClipPreview {
   String? cached(String source) => null;
@@ -610,6 +617,7 @@ dynamic createIFrame(String src) => null;
 
 Widget buildIframeView(String viewType) => const SizedBox.shrink();
 
+Future<bool> waitForPosterFrame(String url, Duration position) async => true;
 Uint8List? currentVideoPoster(String url, Duration position) => null;
 
 Future<Uint8List?> readVideoPoster(String url) async {

@@ -1,4 +1,6 @@
 import 'avatar_start_slot_web.dart';
+import 'profile_clip_timeline_web.dart';
+import 'package:video_trimmer/video_trimmer.dart' show Trimmer;
 import 'dart:async';
 import 'dart:convert';
 import 'package:firebase_core/firebase_core.dart';
@@ -41,25 +43,29 @@ external JSFunction? _bindHeroSound(
   JSString id,
   JSFunction changed,
   JSObject? video,
+  JSBoolean enabled,
 );
 @JS('hauauHeroSound.toggle')
-external void _toggleHeroSound(JSString id);
+external void _toggleHeroSound(JSString id, JSBoolean enabled);
 
 VoidCallback? bindHeroSound(
   String id,
   ValueChanged<bool> changed,
   Object? video,
+  bool enabled,
 ) {
   if (!globalContext.has('hauauHeroSound')) return null;
   final release = _bindHeroSound(
     id.toJS,
     ((JSBoolean audible) => changed(audible.toDart)).toJS,
     video as web.HTMLVideoElement?,
+    enabled.toJS,
   );
   return release == null ? null : () => release.callAsFunction();
 }
 
-void toggleHeroSound(String id) => _toggleHeroSound(id.toJS);
+void toggleHeroSound(String id, bool enabled) =>
+    _toggleHeroSound(id.toJS, enabled.toJS);
 
 @JS('hauauPrivateGalleryFile')
 external JSPromise<JSString> _privateGalleryFile(
@@ -1708,6 +1714,46 @@ void onGuestVideoFrame(String url, void Function() callback) {
   }
 }
 
+double get detailsStartScroll {
+  final raw = html.document.getElementById('details-start')?.dataset['scroll'];
+  return double.tryParse(raw ?? '') ?? 0;
+}
+
+String? detailsFrame(String revision) {
+  final panel = html.document.getElementById('details-start');
+  if (panel == null || panel.dataset['revision'] != revision) return null;
+  final src = panel.querySelector('img')?.getAttribute('src');
+  const prefix = 'data:image/png;base64,';
+  if (src == null || !src.startsWith(prefix)) return null;
+  return src.substring(prefix.length);
+}
+
+VoidCallback onDetailsLeave(VoidCallback save) {
+  void leave(html.Event event) {
+    if (event is html.PageTransitionEvent && event.persisted == true) return;
+    save();
+  }
+
+  html.window.addEventListener('pagehide', leave);
+  html.document
+      .getElementById('details-start')
+      ?.dispatchEvent(html.Event('details-ready'));
+  return () => html.window.removeEventListener('pagehide', leave);
+}
+
+void finishDetailsStart({ValueChanged<String>? onTab}) {
+  final panel = html.document.getElementById('details-start');
+  if (panel == null) return;
+  html.window.requestAnimationFrame((_) {
+    html.window.requestAnimationFrame((_) {
+      if (panel.isConnected != true) return;
+      final tab = panel.dataset['tab'];
+      panel.remove();
+      if (tab == 'images' || tab == 'videos') onTab?.call(tab!);
+    });
+  });
+}
+
 bool get hasSectionStart =>
     html.document.getElementById('section-start') != null;
 @JS('hauauFinishSection')
@@ -2384,12 +2430,56 @@ dynamic createIFrame(String src) {
 
 Widget buildIframeView(String viewType) => HtmlElementView(viewType: viewType);
 
+Widget? profileClipFrames(Trimmer trimmer, int count) =>
+    webKitFrames(trimmer, count, _encodeVideoPoster);
+
+/// On the web seekTo completes when currentTime is assigned. Wait for the
+/// decoder before requesting the next frame, so dragging cannot starve it.
+Future<bool> waitForPosterFrame(String url, Duration position) async {
+  for (final video
+      in html.document
+          .querySelectorAll('video')
+          .reversed
+          .whereType<html.VideoElement>()) {
+    if (video.hasAttribute('data-hauau-timeline') ||
+        (video.src != url && video.currentSrc != url)) {
+      continue;
+    }
+    bool ready() =>
+        !video.seeking &&
+        video.readyState >= 2 &&
+        (video.currentTime * 1000 - position.inMilliseconds).abs() <= 100;
+    if (ready()) return true;
+    final decoded = Completer<void>();
+    void check(_) {
+      if (!decoded.isCompleted && ready()) decoded.complete();
+    }
+
+    final seeked = video.onSeeked.listen(check);
+    final loaded = video.onLoadedData.listen(check);
+    try {
+      check(null);
+      await decoded.future.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () {},
+      );
+      return ready();
+    } finally {
+      await seeked.cancel();
+      await loaded.cancel();
+    }
+  }
+  // The initial guide position may be set before the view is attached.
+  return true;
+}
+
 /// Read the visible selection without opening or seeking another video.
 Uint8List? currentVideoPoster(String url, Duration position) {
   try {
     final elements = html.document.querySelectorAll('video').reversed;
     for (final video in elements.whereType<html.VideoElement>()) {
-      if ((video.src == url || video.currentSrc == url) &&
+      if (!video.hasAttribute('data-hauau-timeline') &&
+          (video.src == url || video.currentSrc == url) &&
           video.readyState >= 2 &&
           !video.seeking &&
           (video.currentTime * 1000 - position.inMilliseconds).abs() <= 100) {

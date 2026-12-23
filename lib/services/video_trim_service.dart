@@ -1,5 +1,9 @@
 import 'dart:async';
 import 'media_rights.dart';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'owner_start_session.dart';
+import 'owner_storage.dart';
 import 'media_revision.dart';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -41,6 +45,14 @@ class VideoTrimPreparation {
     if (stopped) throw const _TrimCancelled();
   }
 
+  // A corrected cut may retry the encoder. Keep the same operation's bar
+  // monotonic and reserve 100 for successful completion of the transfer.
+  void report(int percent) {
+    if (_finished || stopped) return;
+    final next = percent.clamp(0, 99);
+    if (next > (progress.value ?? -1)) progress.value = next;
+  }
+
   void advancing() {
     if (_finished || stopped) return;
     _timer?.cancel();
@@ -80,6 +92,271 @@ class VideoTrimService {
     return '${EnvService.cloudFunctionsBaseUrl()}/trimVideo';
   }
 
+  static Future<Uint8List> _encode(
+    VideoTrimPreparation preparation,
+    String videoUrl,
+    double start,
+    double? cutoff, {
+    ValueChanged<double>? onProgress,
+  }) async {
+    preparation.check();
+    final owner = onProgress == null ? null : currentOwnerLogin();
+    final status = owner == null
+        ? null
+        : FirebaseFirestore.instance
+              .collection('users')
+              .doc(owner.uid)
+              .collection('videoTrimProgress')
+              .doc();
+    final headers = await firebaseJsonHeaders();
+    preparation.check();
+    final request =
+        http.AbortableRequest(
+            'POST',
+            Uri.parse(_firebaseFunctionUrl()),
+            abortTrigger: preparation.abort,
+          )
+          ..headers.addAll(headers)
+          ..body = jsonEncode({
+            'video_url': videoUrl,
+            'start_time': start,
+            if (cutoff == null) 'convert_only': true else 'end_time': cutoff,
+            if (status != null) 'progress_id': status.id,
+          });
+    final client = http.Client();
+    final http.Response trimResponse;
+    StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? listener;
+    var receiving = false;
+    try {
+      if (status != null) {
+        var previous = 0;
+        listener = status.snapshots().listen(
+          (snapshot) {
+            if (receiving ||
+                preparation.stopped ||
+                owner != currentOwnerLogin()) {
+              return;
+            }
+            final percent = snapshot.data()?['percent'];
+            if (percent is! int || percent <= previous || percent >= 100) {
+              return;
+            }
+            previous = percent;
+            preparation.advancing();
+            // Allow the last sixth for the MP4 response.
+            onProgress!(percent / 120);
+          },
+          onError: (Object _) {
+            // Progress is optional, including during an older backend rollout.
+            // The authenticated response is still the source of the result.
+          },
+        );
+      }
+      final response = await client.send(request);
+      receiving = true;
+      preparation.check();
+      final bytes = BytesBuilder(copy: false);
+      final length = response.contentLength;
+      await for (final chunk in response.stream) {
+        preparation.check();
+        if (chunk.isNotEmpty) preparation.advancing();
+        bytes.add(chunk);
+        if (response.statusCode == 200 && length != null && length > 0) {
+          onProgress?.call((5 + (bytes.length / length).clamp(0, 1)) / 6);
+        }
+      }
+      trimResponse = http.Response.bytes(
+        bytes.takeBytes(),
+        response.statusCode,
+      );
+    } finally {
+      receiving = true;
+      unawaited(listener?.cancel());
+      client.close();
+    }
+
+    if (trimResponse.statusCode == 413) throw const FormatException('≤ 50 MB');
+    if (trimResponse.statusCode != 200) {
+      String errorMessage = 'Backend-Fehler';
+      try {
+        final errorData = jsonDecode(trimResponse.body);
+        errorMessage = errorData['detail'] ?? 'Backend-Fehler';
+      } catch (e) {
+        errorMessage = 'Backend-Fehler: ${trimResponse.statusCode}';
+      }
+      throw Exception(errorMessage);
+    }
+    return trimResponse.bodyBytes;
+  }
+
+  // A tab can be closed after uploading the source but before the finally
+  // block runs. Keep only the random ID and timestamp, scoped to this owner.
+  static String _sourceKey(OwnerLogin owner) =>
+      'hauau.trim.${jsonEncode([owner.project, owner.uid])}.';
+
+  static Reference _sourceRef(OwnerLogin owner, String id) => FirebaseStorage
+      .instance
+      .ref('users/${owner.uid}/uploads/videos/trim_$id');
+
+  static Future<void> _releaseSource(
+    OwnerLogin owner,
+    String id, {
+    bool recover = false,
+  }) async {
+    if (owner != currentOwnerLogin()) return;
+    try {
+      final ref = _sourceRef(owner, id);
+      try {
+        if (recover) {
+          final metadata = await ref.getMetadata();
+          if (metadata.customMetadata?['profileTrimSource'] != id ||
+              currentOwnerLogin() != owner) {
+            return;
+          }
+        }
+        await ref.delete();
+      } on FirebaseException catch (error) {
+        if (error.code != 'object-not-found') rethrow;
+      }
+      await SharedPreferencesAsync().remove('${_sourceKey(owner)}$id');
+    } catch (error) {
+      // Retry on a later visit. A completed MP4 remains usable.
+      debugPrint('Profile trim cleanup pending (${error.runtimeType})');
+    }
+  }
+
+  static Future<void> resumeSourceCleanup(OwnerLogin owner) async {
+    if (!kIsWeb) return;
+    final prefix = _sourceKey(owner);
+    final prefs = SharedPreferencesAsync();
+    final stale = DateTime.now()
+        .subtract(const Duration(hours: 1))
+        .millisecondsSinceEpoch;
+    try {
+      for (final key in await prefs.getKeys()) {
+        if (!key.startsWith(prefix)) continue;
+        final id = key.substring(prefix.length);
+        if (!RegExp(r'^[A-Za-z0-9]{20}$').hasMatch(id)) continue;
+        final started = await prefs.getInt(key);
+        if (started != null && started < stale) {
+          await _releaseSource(owner, id, recover: true);
+        }
+      }
+    } catch (error) {
+      debugPrint('Profile trim cleanup unavailable (${error.runtimeType})');
+    }
+  }
+
+  /// The same authenticated trimVideo endpoint also accepts private owner
+  /// uploads. Never create an avatar document or share a URL for the source.
+  /// Pass no end time only when the player needs a full MP4 to open the editor.
+  static Future<({Uint8List bytes, int durationMs})> trimPickedVideo({
+    required Uint8List source,
+    required String name,
+    required MediaRights rights,
+    required int startMs,
+    required int? endMs,
+    required Future<void> abort,
+    required ValueChanged<int?> progress,
+  }) async {
+    final owner = currentOwnerLogin();
+    if (owner == null ||
+        rights.uid != owner.uid ||
+        startMs < 0 ||
+        (endMs == null
+            ? startMs != 0
+            : !ProfileVideoExport.acceptsDuration(endMs - startMs)) ||
+        source.isEmpty ||
+        source.length >= ProfileMedia.storageLimitBytes) {
+      throw StateError('Invalid trim source');
+    }
+    final id = FirebaseFirestore.instance.collection('avatars').doc().id;
+    final ref = _sourceRef(owner, id);
+    final work = VideoTrimPreparation();
+    work.progress.addListener(() => progress(work.progress.value));
+    work.report(0);
+    unawaited(abort.then((_) => work.cancel()));
+    UploadTask? active;
+    unawaited(
+      work.abort.then((_) async {
+        try {
+          await active?.cancel();
+        } on FirebaseException {
+          /* transfer ended */
+        }
+      }),
+    );
+    void check() {
+      work.check();
+      if (currentOwnerLogin() != owner) throw StateError('Account changed');
+    }
+
+    var started = false;
+    late final ({Uint8List bytes, int durationMs}) result;
+    try {
+      final permit = await ref.reserveStorage(
+        source.length,
+        SettableMetadata(
+          contentType: FirebaseStorageService.videoContentType(name),
+          customMetadata: {'profileTrimSource': id},
+        ),
+      );
+      check();
+      await SharedPreferencesAsync().setInt(
+        '${_sourceKey(owner)}$id',
+        DateTime.now().millisecondsSinceEpoch,
+      );
+      check();
+      active = ref.putData(source, permit);
+      started = true;
+      await FirebaseStorageService.finishUpload(active, (fraction) {
+        work.report((fraction * 40).floor());
+      });
+      active = null;
+      check();
+      // One bar for source upload (40%), encoding (50%) and receipt (10%).
+      work.report(40);
+      result = await work.run(() async {
+        Future<Uint8List> encode(int? cutoff) {
+          check();
+          return _encode(
+            work,
+            'gs://${ref.bucket}/${ref.fullPath}',
+            startMs / 1000,
+            cutoff == null ? null : cutoff / 1000,
+            onProgress: (fraction) => work.report(40 + (fraction * 59).floor()),
+          );
+        }
+
+        if (endMs == null) {
+          final bytes = await encode(null);
+          final ms = ProfileVideoExport.sourceDurationMs(bytes);
+          if (ms == null ||
+              ms <= 0 ||
+              bytes.length >= ProfileMedia.storageLimitBytes) {
+            throw const FormatException('MP4');
+          }
+          return (bytes: bytes, durationMs: ms);
+        }
+        return ProfileVideoExport.cut(
+          startMs: startMs,
+          endMs: endMs,
+          encode: encode,
+        );
+      });
+      check();
+      if (!ProfileVideoExport.isMp4(result.bytes)) {
+        throw const FormatException('MP4');
+      }
+    } finally {
+      work.progress.dispose();
+      if (started) await _releaseSource(owner, id);
+    }
+    check();
+    progress(100);
+    return result;
+  }
+
   /// Zeigt Trim-Dialog und trimmt Video
   /// Gibt die neue Video-URL zurück oder null bei Abbruch/Fehler
   static Future<String?> showTrimDialogAndTrim({
@@ -88,8 +365,9 @@ class VideoTrimService {
     required String avatarId,
     bool heroVideo = false,
     RangeValues? selectedSeconds,
-    Uint8List? preparedClip,
+    ValueChanged<Uint8List>? onEncoded,
     ValueChanged<VideoTrimPreparation>? onStarted,
+    WidgetBuilder? progressBuilder,
     Future<bool> Function()? beforeTrim,
     required String documentId,
     required Future<void> Function(
@@ -126,8 +404,9 @@ class VideoTrimService {
       persistResult: persistResult,
       documentId: documentId,
       heroVideo: heroVideo,
-      preparedClip: preparedClip,
+      onEncoded: onEncoded,
       onStarted: onStarted,
+      progressBuilder: progressBuilder,
     );
   }
 
@@ -179,8 +458,9 @@ class VideoTrimService {
   static Widget progressDialog(
     LocalizationService loc,
     ValueNotifier<int?> progress,
-    VideoTrimPreparation preparation,
-  ) => AlertDialog(
+    VideoTrimPreparation preparation, {
+    bool heroVideo = false,
+  }) => AlertDialog(
     content: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -191,7 +471,7 @@ class VideoTrimService {
               children: [
                 Text(
                   loc.t(
-                    value == null
+                    value == null || (heroVideo && value < 60)
                         ? 'avatars.details.cropImage'
                         : value == 100
                         ? 'avatars.details.savingData'
@@ -232,8 +512,9 @@ class VideoTrimService {
     required double end,
     required String documentId,
     bool heroVideo = false,
-    Uint8List? preparedClip,
+    ValueChanged<Uint8List>? onEncoded,
     ValueChanged<VideoTrimPreparation>? onStarted,
+    WidgetBuilder? progressBuilder,
     required Future<void> Function(
       String url,
       int durationMs,
@@ -247,17 +528,11 @@ class VideoTrimService {
 
     final preparation = VideoTrimPreparation();
     final progress = preparation.progress;
-    if (preparedClip != null) progress.value = 0;
     MediaRevision? revisionJob;
     var durationMs = ((end - start) * 1000).round();
     final loc = context.read<LocalizationService>();
     try {
       if (heroVideo && !ProfileVideoExport.acceptsDuration(durationMs)) {
-        throw const FormatException('Hero video');
-      }
-      if (heroVideo &&
-          preparedClip != null &&
-          ProfileVideoExport.sourceDurationMs(preparedClip) != durationMs) {
         throw const FormatException('Hero video');
       }
       final target = FirebaseFirestore.instance
@@ -273,59 +548,21 @@ class VideoTrimService {
       );
       if (rights == null || !context.mounted) return null;
       Future<String> run() async {
-        Future<Uint8List> encode(double cutoff) async {
-          preparation.check();
-          final headers = await firebaseJsonHeaders();
-          preparation.check();
-          final request =
-              http.AbortableRequest(
-                  'POST',
-                  Uri.parse(_firebaseFunctionUrl()),
-                  abortTrigger: preparation.abort,
-                )
-                ..headers.addAll(headers)
-                ..body = jsonEncode({
-                  'video_url': videoUrl,
-                  'start_time': start,
-                  'end_time': cutoff,
-                });
-          final client = http.Client();
-          final http.Response trimResponse;
-          try {
-            final response = await client.send(request);
-            preparation.check();
-            final bytes = BytesBuilder(copy: false);
-            await for (final chunk in response.stream) {
-              preparation.check();
-              if (chunk.isNotEmpty) preparation.advancing();
-              bytes.add(chunk);
-            }
-            trimResponse = http.Response.bytes(
-              bytes.takeBytes(),
-              response.statusCode,
-            );
-          } finally {
-            client.close();
-          }
-
-          if (trimResponse.statusCode != 200) {
-            String errorMessage = 'Backend-Fehler';
-            try {
-              final errorData = jsonDecode(trimResponse.body);
-              errorMessage = errorData['detail'] ?? 'Backend-Fehler';
-            } catch (e) {
-              errorMessage = 'Backend-Fehler: ${trimResponse.statusCode}';
-            }
-            throw Exception(errorMessage);
-          }
-          return trimResponse.bodyBytes;
-        }
+        Future<Uint8List> encode(double cutoff) => _encode(
+          preparation,
+          videoUrl,
+          start,
+          cutoff,
+          onProgress: heroVideo
+              // Only show the upload phase after the MP4 has passed validation.
+              ? (fraction) => preparation.report((fraction * 59).floor())
+              : null,
+        );
 
         Future<String> prepare() async {
           final Uint8List trimmedBytes;
-          if (preparedClip != null) {
-            trimmedBytes = preparedClip;
-          } else if (heroVideo) {
+          if (heroVideo) {
+            preparation.report(0);
             final result = await ProfileVideoExport.cut(
               startMs: (start * 1000).round(),
               endMs: (end * 1000).round(),
@@ -372,8 +609,10 @@ class VideoTrimService {
             trimmedBytes = await encode(end);
           }
           preparation.check();
+          onEncoded?.call(trimmedBytes);
           preparation.advancing();
-          progress.value = 0;
+          final uploadStart = heroVideo ? 60 : 0;
+          preparation.report(uploadStart);
           debugPrint(
             '💾 Getrimmtes Video-Bytes erhalten: ${trimmedBytes.lengthInBytes} bytes',
           );
@@ -400,7 +639,6 @@ class VideoTrimService {
           }
           revisionJob = job;
           preparation.advancing();
-          progress.value = 0;
           final newVideoUrl = await FirebaseStorageService.uploadVideoBytes(
             trimmedBytes,
             fileName: 'trimmed_$timestamp.mp4',
@@ -409,9 +647,9 @@ class VideoTrimService {
             abort: preparation.abort,
             onProgress: (p) {
               if (preparation.stopped) return;
-              final next = (p * 100).clamp(0, 99).round();
+              final next = uploadStart + (p * (100 - uploadStart)).round();
               if (next > (progress.value ?? 0)) preparation.advancing();
-              progress.value = next;
+              preparation.report(next);
             },
           );
 
@@ -425,37 +663,43 @@ class VideoTrimService {
         return preparation.run(prepare);
       }
 
-      final String url;
-      if (onStarted == null) {
-        if (!context.mounted) return null;
-        url = await withMediaDialog<String>(
-          context,
-          (_) => progressDialog(loc, progress, preparation),
-          run,
-        );
-      } else {
-        if (!context.mounted) return null;
-        onStarted(preparation);
-        url = await run();
+      Future<String?> publish(String url) async {
+        progress.value = 100;
+        if ((!heroVideo || onStarted == null) && !context.mounted) return null;
+        await persistResult(url, durationMs, revisionJob!);
+        revisionJob = null;
+        return url;
       }
-      progress.value = 100;
-      // The write may already have reached Firestore. Keep the item locked,
-      // but never block the whole page while waiting for acknowledgement.
+
       if (!context.mounted) return null;
-      await persistResult(url, durationMs, revisionJob!);
-      revisionJob = null;
-      return url;
+      onStarted?.call(preparation);
+      preparation.check();
+      if (progressBuilder != null) {
+        // Keep the profile editor covered until the replacement is confirmed.
+        return await withMediaDialog<String?>(
+          context,
+          progressBuilder,
+          () async => publish(await run()),
+        );
+      }
+      if (onStarted != null) return await publish(await run());
+      if (!context.mounted) return null;
+      final url = await withMediaDialog<String>(
+        context,
+        (_) => progressDialog(loc, progress, preparation, heroVideo: heroVideo),
+        run,
+      );
+      return await publish(url);
     } on _TrimCancelled {
       return null;
     } on TimeoutException {
-      messenger?.showSnackBar(
-        SnackBar(content: Text(loc.t('training.failed'))),
-      );
+      if (messenger == null || !messenger.mounted) return null;
+      messenger.showSnackBar(SnackBar(content: Text(loc.t('training.failed'))));
       return null;
     } catch (e) {
       debugPrint('❌ Trim Fehler: $e');
-
-      messenger?.showSnackBar(
+      if (messenger == null || !messenger.mounted) return null;
+      messenger.showSnackBar(
         SnackBar(
           content: Text('❌ Fehler beim Trimmen: $e'),
           backgroundColor: Colors.red,

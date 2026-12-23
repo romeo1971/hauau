@@ -15,6 +15,12 @@
 - Eine Desktop-Prüfung erlaubt keine Produktänderungen. Bei einem Desktop-Fix die Ursache auf die betroffene Darstellung eingrenzen. Keine pauschalen Eingriffe in die gemeinsame App, das globale Layout oder die Flutter-Zeichenflächen. Betrifft ein Befund die gemeinsame Refresh-Logik, den Befund melden und diese Logik ohne gesonderten ausdrücklichen Nutzerauftrag unverändert lassen.
 - Vor und nach einem beauftragten Desktop-Fix denselben Ablauf in der schmalen und breiten Ansicht vergleichen. Im bestehenden Tab auch wiederholtes Neuladen, frühe Klicks, Größenwechsel und Rückkehr prüfen. Karte, sichtbares Foto bzw. laufendes Videobild, Wiedergabestand, Porträt, Zähler und Bedienung müssen erhalten bleiben, solange Inhalt und Berechtigung unverändert sind. Bei einer Verschlechterung oder ungeprüften Auswirkungen keine Freigabe erteilen.
 
+## HOME nach ⌘R im Codex-Browser
+
+- Am 23.12.2026 bestätigte der Nutzer zunächst die lokale Darstellung der obersten öffentlichen HOME-Fotokarte bei ⌘R. Später meldete er das graue Zwischenbild nach längerer Pause erneut. Die durchgehende Sichtbarkeit bei Folgearbeiten erhalten und den Langzeitfall getrennt prüfen.
+- Im angemeldeten Tab mit normaler Vorschau ohne Testskripte mehrfach neu laden, auch nach einer Pause. Das sichtbare Foto während der Übergabe prüfen. Ein erster Flutter-Frame allein reicht dafür nicht. Anschließend den ersten Scrollschritt und den Rückweg getrennt prüfen. Offene Prüfpunkte ausdrücklich nennen.
+- [Abnahme und Grenzen](docs/audits/2026-12-18_hauau_nachpruefung.md#home-in-codex-am-23-dezember-2026)
+
 # Verbindliche Arbeitsregeln für hauau
 
 Diese Datei gilt ausschließlich für das Repository `hauau`.
@@ -66,6 +72,7 @@ Diese Datei gilt ausschließlich für das Repository `hauau`.
 - Die lokale Release-Vorschau im Codex-Browser mit `bash scripts/dev.sh preview:web` starten. Sie verwendet `hauau-dev` und den separaten Ordner `build/web-preview`. `build/web` gehört den Deploys und darf nicht als lokaler Vorschauordner dienen.
 - Änderungen an Authentifizierung, Rollen, Freigaben oder Zugriffen end-to-end prüfen: Datenmodell und Schreibpfad, serverseitige Autorisierung, Regeln, Lese-/Anzeigewege und UI-Aktionsgates. Eine reine UI-Sperre ist keine Berechtigungsprüfung.
 - Lösch-, Trenn-, Archivierungs- oder Widerrufsaktionen dürfen keine Datenänderung auslösen, bevor der Nutzer die konkrete Aktion bestätigt hat. Historische Geschäftsvorgänge nicht still löschen oder überschreiben; Korrekturen müssen nachvollziehbar bleiben.
+- Bei jedem Löschen und Ersetzen alle Abhängigkeiten prüfen. Nach bestätigter Übernahme eines Zuschnitts, Bildes oder Vorschaubildes die abgelösten Dateien, Revisionen, Vorschaubilder und entbehrlichen Einträge im Hintergrund aufräumen. Auch Altbestände regelmäßig in begrenzten Schritten nachprüfen. Vor jeder Freigabe Eigentümer, Dateiversion und verbliebene Nutzung prüfen. Aktive und gemeinsam genutzte Inhalte, laufende Vorgänge, Käufe und erforderliche Nachweise schützen. Bei unklarer Zuordnung die Datei behalten. Abbruch, Fehler, Wiederholung und verspätete Antworten dürfen keinen gültigen Stand zerstören.
 - Bei Auth-, Zahlungs-, Einladungs-, Verbindungs- und Integrationsabläufen alle relevanten Schreiber und Zustandsübergänge berücksichtigen: Wiederholungen, doppelte/parallele oder verspätete Events, Retries, Abbruch vor/nach externen Effekten, terminale Zustände, Rechtewechsel und Accountwechsel.
 - Neue oder geänderte Cache-/Read-Pfade brauchen einen fachlichen Owner, vollständigen Scope-Key, Frischevertrag und gezielte Invalidierung. Realtime-Emissionen und schreibende Befehle nicht als austauschbare Cache-Reads behandeln. Nach Rechteentzug keine geschützten veralteten Daten anzeigen.
 - Bei Firestore-Änderungen Rules, Autorisierung, Query-Indizes, Datenkosten und Fehlerverhalten gemeinsam prüfen. Keine Datenbank- oder Source-of-Truth-Entscheidung aus einem anderen Projekt übernehmen.

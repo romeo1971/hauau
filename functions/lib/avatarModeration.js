@@ -34,6 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.resolveReportedAuthor = exports.moderateAvatar = void 0;
+exports.finishReportDeletion = finishReportDeletion;
 exports.legacyDigestMatches = legacyDigestMatches;
 exports.removeFanActivity = removeFanActivity;
 const admin = __importStar(require("firebase-admin"));
@@ -41,12 +42,30 @@ const firestore_1 = require("firebase-admin/firestore");
 const https_1 = require("firebase-functions/v2/https");
 const firestore_2 = require("firebase-functions/v2/firestore");
 const avatarAccess_1 = require("./avatarAccess");
-const circles_1 = require("./circles");
 const avatarCommunity_1 = require("./avatarCommunity");
 const commentNames_1 = require("./commentNames");
 const mediaPricing_1 = require("./mediaPricing");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const denied = () => new https_1.HttpsError('permission-denied', 'Moderation unavailable.');
+// Firestore does not delete subcollections with their parent. Most reports
+// fit in the moderation transaction. Larger sets drain on the delete event.
+async function removeReporters(tx, ticket) {
+    const page = await tx.get(ticket.collection('reporters').select().limit(200));
+    for (const marker of page.docs)
+        tx.delete(marker.ref);
+    return page.size === 200;
+}
+async function finishReportDeletion(ticket) {
+    let more = true;
+    while (more) {
+        more = await ticket.firestore.runTransaction(async (tx) => {
+            // A retry of an old event must never touch a new report.
+            if ((await tx.get(ticket)).exists)
+                return false;
+            return removeReporters(tx, ticket);
+        });
+    }
+}
 function legacyDigestMatches(uid, avatar, id, row, digest, replyIds) {
     const parent = row.parentCommentId || '';
     return (parent ? ['', parent, ...replyIds] : ['']).some(reply => (0, mediaPricing_1.mediaKey)([uid, avatar, id, row.comment, parent, reply]) === digest);
@@ -102,7 +121,7 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
             let circleTitle = null, postTitle = null;
             if (circleId) {
                 const index = kind === 'text' ? data.index : comment.get('index'), revision = kind === 'text' ? data.revision : comment.get('revision');
-                const post = await (0, circles_1.fanPostAccess)(tx, avatar, uid, circleId, index, revision);
+                const post = await (await Promise.resolve().then(() => __importStar(require('./circles')))).fanPostAccess(tx, avatar, uid, circleId, index, revision);
                 postTitle = post.title;
                 circleTitle = (_a = (await tx.get(ref.collection('circles').doc(circleId))).get('title')) !== null && _a !== void 0 ? _a : null;
             }
@@ -134,7 +153,15 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
                 index: kind === 'text' ? (_h = data.index) !== null && _h !== void 0 ? _h : null : (_j = comment.get('index')) !== null && _j !== void 0 ? _j : null, status: (_k = report.get('status')) !== null && _k !== void 0 ? _k : 'open', at: firestore_1.FieldValue.serverTimestamp() }, { merge: true });
             return;
         }
-        if (avatar.get('userId') !== uid || !report.exists || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+        if (avatar.get('userId') !== uid || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+            throw denied();
+        if (!report.exists) {
+            if (action === 'delete' && !comment.exists)
+                return;
+            throw denied();
+        }
+        const status = report.get('status');
+        if (status === 'deleted' && (action !== 'delete' || comment.exists))
             throw denied();
         const archived = feed.collection('heldComments').doc(id);
         if (action === 'block' || action === 'unblock') {
@@ -145,7 +172,6 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
             tx.set((0, avatarAccess_1.memberRef)(avatar, author), { moderated: true, name: report.get('name') || author }, { merge: true });
             return;
         }
-        const status = report.get('status');
         if (action === 'restore' && status === 'held') {
             if (kind === 'text') {
                 const held = await tx.get(archived);
@@ -172,8 +198,12 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
         }
         if (action !== 'hold' && action !== 'delete')
             throw denied();
-        if (status === 'deleted' || (status === 'held' && action === 'hold'))
+        if (status === 'held' && action === 'hold')
             return;
+        const receipt = kind === 'text' && action === 'delete'
+            ? await tx.get(feed.collection('receipts').doc(id)) : undefined;
+        if (action === 'delete')
+            await removeReporters(tx, ticket);
         if (kind === 'text') {
             if (comment.exists) {
                 if (action === 'hold')
@@ -181,12 +211,22 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
                 tx.delete(target);
                 tx.set(feed, { comments: firestore_1.FieldValue.increment(-1) }, { merge: true });
             }
-            if (action === 'delete')
+            if (action === 'delete') {
                 tx.delete(archived);
+                tx.delete(feed.collection('authorChecks').doc(id));
+                // Keep only the retry digest so a delayed send cannot recreate the text.
+                if (receipt === null || receipt === void 0 ? void 0 : receipt.exists) {
+                    const digest = receipt.get('digest');
+                    tx.set(receipt.ref, digest ? { digest } : { deleted: true });
+                }
+            }
         }
         else if (comment.exists)
             await removeFanActivity(tx, ref, comment, action === 'hold');
-        tx.update(ticket, { status: action === 'hold' ? 'held' : 'deleted', ...(action === 'delete' && { excerpt: firestore_1.FieldValue.delete() }) });
+        if (action === 'delete')
+            tx.delete(ticket);
+        else
+            tx.update(ticket, { status: 'held' });
     });
     return { ok: true };
 });

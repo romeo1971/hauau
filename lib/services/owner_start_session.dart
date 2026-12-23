@@ -62,7 +62,12 @@ class OwnerAvatarRow {
     'id': id,
     'photoKey': ?photoKey(owner),
     if (!needsMediaSetup)
-      'preview': {'name': fullName, 'nickname': ?nickname, 'public': isPublic},
+      'preview': {
+        'name': fullName,
+        'nickname': ?nickname,
+        'public': isPublic,
+        'canResume': source?.openOptionalGuideStep != null,
+      },
   };
 }
 
@@ -196,9 +201,7 @@ class OwnerStartSession {
       final saved = DateTime.fromMillisecondsSinceEpoch(entry['at'] as int);
       if (entry['uid'] == owner.uid &&
           entry['login'] == owner.login &&
-          !saved.isAfter(_now()) &&
-          (part != 'personal' ||
-              _now().difference(saved) < const Duration(hours: 1))) {
+          !saved.isAfter(_now())) {
         return entry['data'];
       }
     } catch (_) {

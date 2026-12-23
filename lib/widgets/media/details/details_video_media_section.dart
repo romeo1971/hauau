@@ -47,6 +47,8 @@ typedef UploadVideoTile = ({
 /// )
 /// ```
 class DetailsVideoMediaSection extends StatelessWidget {
+  static const previewHeight = 223.0;
+
   // Videos
   final String avatarId;
   final List<String> videoUrls;
@@ -82,6 +84,8 @@ class DetailsVideoMediaSection extends StatelessWidget {
   final ScrollController? videoScroll;
   final Set<String> savingVideos;
   final ValueChanged<String>? onTrimVideo;
+  final ValueChanged<String>? onChoosePoster;
+  final String? posterLabel;
 
   // Video Controller Helper
   final Future<VideoPlayerController?> Function(String url)
@@ -90,6 +94,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
   // Optional: Mapping URL -> thumbUrl aus Media-Dokumenten (Backend-Thumbs)
   final String? Function(String url)? thumbUrlForMedia;
   final bool posterMetadataReady;
+  final String? showPosterUntilPlay;
 
   const DetailsVideoMediaSection({
     super.key,
@@ -118,8 +123,11 @@ class DetailsVideoMediaSection extends StatelessWidget {
     this.videoScroll,
     this.savingVideos = const {},
     this.onTrimVideo,
+    this.onChoosePoster,
+    this.posterLabel,
     this.thumbUrlForMedia,
     this.posterMetadataReady = true,
+    this.showPosterUntilPlay,
   });
 
   @override
@@ -135,7 +143,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
           const double gridSpacing = 12.0;
           const double navBtnH = 40.0;
           // MASTER: Image-Größe (wie in details_image_media_section.dart)
-          const double leftH = 223.0;
+          const double leftH = previewHeight;
           final double leftW = leftH * (9 / 16);
           const double totalH = leftH;
 
@@ -206,7 +214,8 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                     valueListenable: inlineVideoController!,
                                     child: _buildThumbnail(hero),
                                     builder: (_, value, poster) =>
-                                        value.position == Duration.zero ||
+                                        showPosterUntilPlay == hero ||
+                                            value.position == Duration.zero ||
                                             value.hasError
                                         ? poster!
                                         : const SizedBox.shrink(),
@@ -221,8 +230,8 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                           .value
                                           .isPlaying) {
                                         inlineVideoController!.pause();
-                                      } else {
-                                        inlineVideoController!.play();
+                                      } else if (hero != null) {
+                                        playNetworkInline(hero);
                                       }
                                     },
                                     child: Container(
@@ -552,6 +561,33 @@ class DetailsVideoMediaSection extends StatelessWidget {
                 color: Colors.white,
               ),
               onPressed: () => onTrimVideo!(url),
+            ),
+          ),
+        if (onChoosePoster != null &&
+            !isDeleteMode &&
+            upload == null &&
+            !savingVideos.contains(url) &&
+            !pendingPosters.containsKey(url))
+          Positioned(
+            top: !kIsWeb && !isTrimmed ? 48 : 6,
+            right: 6,
+            child: IconButton(
+              tooltip: posterLabel,
+              constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+              padding: EdgeInsets.zero,
+              style: IconButton.styleFrom(
+                backgroundColor: const Color(0x70000000),
+                side: const BorderSide(color: Colors.white38),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              icon: const Icon(
+                Icons.image_outlined,
+                size: 18,
+                color: Colors.white,
+              ),
+              onPressed: () => onChoosePoster!(url),
             ),
           ),
         // Audio ON/OFF Toggle (oben rechts) - nur auf Mobile/Desktop, nicht im Web
@@ -932,27 +968,34 @@ class DetailsVideoThumbnail extends StatelessWidget {
         ? null
         : candidate;
     final frame = localFrame;
-    if (frame != null && (poster == null || poster.isEmpty)) {
-      return Image.memory(frame, fit: BoxFit.cover);
-    }
-    if (!kIsWeb && (poster == null || poster.isEmpty)) {
-      return posterMetadataReady
-          ? _nativeFrame(url)
-          : Container(color: Colors.black26);
+    // Cover the paused player's first frame until the selected image is decoded.
+    const loading = kIsWeb
+        ? ColoredBox(
+            color: Colors.black,
+            child: Center(
+              child: SizedBox.square(
+                dimension: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          )
+        : _VideoPlaceholder();
+    if (poster == null || poster.isEmpty) {
+      if (frame != null) return Image.memory(frame, fit: BoxFit.cover);
+      // A pending lookup must not start extracting an arbitrary video frame.
+      if (!posterMetadataReady) {
+        return kIsWeb ? loading : Container(color: Colors.black26);
+      }
+      if (!kIsWeb) return _nativeFrame(url);
     }
     return Image(
-      image: GalleryVideoPoster(
-        avatarId: avatarId,
-        mediaId: url,
-        videoUrl: url,
-        thumbnailUrl: poster,
-      ),
+      image: GalleryVideoPoster.profile(avatarId, url, poster),
       fit: BoxFit.cover,
       gaplessPlayback: true,
       frameBuilder: (_, child, index, _) => index != null
           ? child
           : frame == null
-          ? const _VideoPlaceholder()
+          ? loading
           : Image.memory(frame, fit: BoxFit.cover),
       errorBuilder: (context, error, stack) => frame != null
           ? Image.memory(frame, fit: BoxFit.cover)

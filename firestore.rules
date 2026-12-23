@@ -278,6 +278,10 @@ service cloud.firestore {
 
     // User-Dokumente (Struppi-System)
     match /users/{uid} {
+      // Temporary FFmpeg position for one authenticated trim attempt.
+      match /videoTrimProgress/{attempt} {
+        allow get: if signedIn() && request.auth.uid == uid && attempt.matches('[a-zA-Z0-9]{20}');
+      }
       match /mediaDeclarations/{receipt} {
         allow get: if signedIn() && request.auth.uid==uid;
         allow create: if signedIn() && request.auth.uid==uid && request.resource.data.rightsUid==uid &&

@@ -1,7 +1,7 @@
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import { assertCanParticipate } from './avatarAccess';
-import {fanPostAccess} from './circles';
 import { mediaKey, validMediaId } from './mediaPricing';
 import {resolveCommentNames} from './commentNames';
 import {accountDeletionPending} from './stripeAccountOwner';
@@ -46,7 +46,7 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
       return;
     }
     await assertCanParticipate(tx,profile,uid);
-    if(input.circleId) await fanPostAccess(tx,profile,uid,input.circleId,input.index,input.revision);
+    if(input.circleId) await (await import('./circles')).fanPostAccess(tx,profile,uid,input.circleId,input.index,input.revision);
     const settings = await tx.get(feed);
     if (action === 'visibleNames' || action === 'resolveNames') {
       if (settings.get('visible') === false) throw new HttpsError('permission-denied', 'Comments are hidden.');
@@ -85,7 +85,7 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
       if (marker.exists === input.liked) return;
       if (input.liked) tx.create(heart, {liked: true, uid});
       else tx.delete(heart);
-      tx.set(target, {hearts: admin.firestore.FieldValue.increment(input.liked ? 1 : -1)}, {merge: true});
+      tx.set(target, {hearts: FieldValue.increment(input.liked ? 1 : -1)}, {merge: true});
       return;
     }
     if (action !== 'comment' || !commentKey(input.requestId) ||
@@ -111,9 +111,9 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
       throw new HttpsError('not-found', 'Reply target unavailable.');
     }
     tx.create(privateReceipt, {digest: receipt, uid, ...(parent && {replyTo: parent.id})});
-    tx.create(ref, {comment: text, createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    tx.create(ref, {comment: text, createdAt: FieldValue.serverTimestamp(),
       ...(root && {parentCommentId: root.id})});
-    tx.set(feed, {comments: admin.firestore.FieldValue.increment(1)}, {merge: true});
+    tx.set(feed, {comments: FieldValue.increment(1)}, {merge: true});
     return;
   });
 }

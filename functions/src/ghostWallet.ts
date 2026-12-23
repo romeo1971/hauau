@@ -1,3 +1,4 @@
+import {FieldPath,FieldValue} from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {runMediaTransaction, validMediaId} from './mediaPricing';
@@ -13,7 +14,7 @@ export function ghostWallet(uid: string) {
 const pageSize = 80;
 
 function nextPage(collection: FirebaseFirestore.CollectionReference, after?: string) {
-  const query = collection.orderBy(admin.firestore.FieldPath.documentId()).limit(pageSize);
+  const query = collection.orderBy(FieldPath.documentId()).limit(pageSize);
   return after ? query.startAfter(after) : query;
 }
 
@@ -54,7 +55,7 @@ export async function syncGhostWallet(uid: string) {
           if (!Number.isSafeInteger(sum) || !Number.isSafeInteger(subtotal)) invalid = true;
         }
         for (const [avatarId, points] of amounts) {
-          tx.set(totals.doc(avatarId), {amount: admin.firestore.FieldValue.increment(points)}, {merge: true});
+          tx.set(totals.doc(avatarId), {amount: FieldValue.increment(points)}, {merge: true});
         }
         const cursor = nextCursor(page);
         tx.set(state, {phase: cursor ? 'scan' : 'check', cursor, sum, invalid});
@@ -68,7 +69,7 @@ export async function syncGhostWallet(uid: string) {
           tx.update(state, {phase: 'review'});
           return 'review';
         }
-        tx.update(root, {legacyBalance: original, balance: admin.firestore.FieldValue.delete()});
+        tx.update(root, {legacyBalance: original, balance: FieldValue.delete()});
         tx.update(state, {phase: 'apply', cursor: null});
         return 'more';
       }
@@ -78,7 +79,7 @@ export async function syncGhostWallet(uid: string) {
         const amount = row.get('amount');
         if (amount > 0) {
           tx.set(root.collection('avatars').doc(row.id), {
-            balance: admin.firestore.FieldValue.increment(amount),
+            balance: FieldValue.increment(amount),
           }, {merge: true});
         }
       }
@@ -119,7 +120,7 @@ export async function prepareGhostEntry(tx: FirebaseFirestore.Transaction, uid: 
     else tx.set(wallet, {balance: next}, {merge: true});
     tx.create(receipt, {
       ...source, avatarScoped: true, reason, points, ...zeroGhostAmounts,
-      at: admin.firestore.FieldValue.serverTimestamp(),
+      at: FieldValue.serverTimestamp(),
     });
   };
 }

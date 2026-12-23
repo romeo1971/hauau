@@ -258,7 +258,7 @@
   // A SharedWorker can survive a reload and continue running the previous
   // protocol. Reuse it only if it understands the visible-page checkpoint.
   const homeWorkerProtocol = avatarPlayback.desktopSafari ? 'home-safari-v15' :
-    avatarPlayback.macChromium ? 'home-reload-v11' : 'home-reload-v10';
+    avatarPlayback.macChromium ? 'home-reload-v12' : 'home-reload-v10';
   const desktopBlinkReload = navigator.userAgentData?.mobile === false &&
     navigator.userAgentData.brands.some(item => item.brand === 'Google Chrome' || item.brand === 'Opera' ||
       (navigator.userAgentData.platform === 'macOS' && item.brand === 'Chromium')) &&
@@ -653,64 +653,78 @@
       ? {signal:event.signal,started:performance.now()} : null;
   },{signal:events.signal});
   const prepareHome = memberHome && avatarPlayback.macChromium;
-  if ((!scope && prepareReload) || prepareHome) navigator.serviceWorker?.addEventListener('message', event => {
+  let pendingPhotoReload;
+  function finishPhotoReload(confirmed = false) {
+    const pending = pendingPhotoReload;
+    pendingPhotoReload = null;
+    if (!pending) return;
+    if (confirmed && pending.event.source === navigator.serviceWorker.controller &&
+        pending.context === previewContext && pending.login === owner && pending.port === port &&
+        pending.revision === state?.revision && pending.id === state?.selected) {
+      return prepareVisitReload(pending.event,false);
+    }
+    pending.event.ports[0].postMessage(null);
+    pending.event.ports[0].close();
+  }
+  function prepareVisitReload(event, allowPending = true) {
     if (event.data?.type !== (prepareHome ? 'home-reload' : 'guest-reload') ||
         event.source !== navigator.serviceWorker.controller) return;
     const reply = event.ports[0];
     if (!reply) return;
+    finishPhotoReload();
     try {
       const navigation = reloadNavigation;
       reloadNavigation = null;
       const reloading = !event.data.requireReload || (navigation && !navigation.signal.aborted &&
         performance.now() - navigation.started < 1000);
+      const row = prepareHome && homeRow(state?.selected);
+      const photoOnly = row?.isPublic === true && !row.hasFeedVideo && !row.feedVideoUrl &&
+        !!(row.avatarImageUrl || row.imageUrls?.[0]);
       const currentVisit = reloading && previewContext && (event.data.restore === true
-        ? mediaOwner === 'guest//' + state?.version + '/' + state?.selected
+        ? (!prepareHome || photoOnly) && mediaOwner === 'guest/' + scope + '/' + state?.version + '/' + state?.selected
         : event.data.context === previewContext);
-      const eligible = prepareHome ? foreground() && owner && owner === memberLogin() && owner === account() &&
-        !window.privateHomeAvatar?.() && !media?.photos && publicClip(homeRow(state?.selected)) : guestDirectory();
+      const login = prepareHome && memberLogin();
+      const eligible = prepareHome ? foreground() && owner && owner === account() &&
+        !window.privateHomeAvatar?.() && (photoOnly ? !visibleHomePage || visibleHomePage.id === row.id :
+          !media?.photos && publicClip(row)) : guestDirectory();
       if (currentVisit && (!avatarPlayback.desktopSafari || !media?.photos) && worker?.port === port && port &&
           eligible && allowed() && navigator.onLine && state?.revision &&
           (!selectedByFlutter || selectedByFlutter === state.selected) &&
-          reloadPlayer?.isConnected && (prepareHome || !reloadPlayer.paused) && !reloadPlayer.error &&
-          reloadPlayer.dataset.avatar === state.selected && !document.hidden &&
-          reloadPlayer.dataset.source === homeRow(state.selected)?.feedVideoUrl) {
-        const ticket = crypto.randomUUID();
-        sessionStorage.setItem(key+'.reload',ticket);
-        port.postMessage({type:'guestReload',ticket,version:state.version,id:state.selected,reply,
-          ...(prepareHome && {account:owner})},[reply]);
-        return;
+          (photoOnly || (reloadPlayer?.isConnected && (prepareHome || !reloadPlayer.paused) && !reloadPlayer.error &&
+          reloadPlayer.dataset.avatar === state.selected &&
+          reloadPlayer.dataset.source === homeRow(state.selected)?.feedVideoUrl)) && !document.hidden) {
+        if (prepareHome && owner !== login) {
+          // A second reload can precede Firebase's viewer event. Keep just
+          // this request inside the existing navigation check. Never issue
+          // a ticket from a remembered login or transfer it to a new visit.
+          if (allowPending && photoOnly && !login && window.hauauAvatarViewer?.() === undefined) {
+            pendingPhotoReload = {event,port,login:owner,context:previewContext,
+              revision:state.revision,id:state.selected};
+            reply.addEventListener?.('close', () => {
+              if (pendingPhotoReload?.event === event) pendingPhotoReload = null;
+            },{once:true});
+            reply.start?.();
+            return;
+          }
+        } else {
+          const ticket = crypto.randomUUID();
+          sessionStorage.setItem(key+'.reload',ticket);
+          port.postMessage({type:'guestReload',ticket,version:state.version,id:state.selected,reply,
+            ...(prepareHome && {account:owner,photoOnly})},[reply]);
+          return;
+        }
       }
     } catch (_) { /* The new page will perform the check itself. */ }
     reply.postMessage(null);
     reply.close();
-  },{signal:events.signal});
+  }
+  if ((!scope && prepareReload) || prepareHome) navigator.serviceWorker?.addEventListener('message',prepareVisitReload,{signal:events.signal});
   // The full-size copy belongs to this visit, account and public edition.
   let reloadPhoto;
   function clearReloadPhoto() {
-    if (reloadPhoto?.source?.startsWith('blob:')) URL.revokeObjectURL(reloadPhoto.source);
+    avatarPlayback.discardPhoto(reloadPhoto);
     if (reloadPhoto) earlyImage = null;
     reloadPhoto = null;
-  }
-  async function prepareReloadPhoto(entry) {
-    const url = entry.url;
-    try {
-      // A normal image request can revalidate on browser reload. Use the same
-      // HTTP cache and full-size bytes as the gallery when it preloads a slide.
-      const response = await fetch(url, {cache:'force-cache', signal:AbortSignal.timeout(6000)});
-      if (!response.ok) throw Error('Photo unavailable');
-      const bytes = await response.blob();
-      if (reloadPhoto !== entry) return;
-      entry.source = URL.createObjectURL(bytes);
-    } catch (_) {
-      if (reloadPhoto !== entry) return;
-      entry.source = url;
-    }
-    earlyImage = new Image();
-    earlyImage.alt = '';
-    earlyImage.decoding = 'sync';
-    earlyImage.src = entry.source;
-    earlyImage.decode().catch(() => {});
-    redraw();
   }
   let selectedByFlutter, nextPage, pendingLogin, guestWheel;
   // Canvas falls back to PNG when the browser has no WebP encoder.
@@ -718,6 +732,19 @@
   const allowed = () => !['hauau.de', 'www.hauau.de'].includes(location.hostname) ||
     localStorage.getItem('flutter.web_password_verified') === 'true';
   let visibleHomePage;
+  // The reader can receive a new edition while another route is in front.
+  // On return Flutter may retain both its selection and its visible page.
+  function restoreVisiblePhotoWatch() {
+    const id = visibleHomePage?.id;
+    if (!prepareHome || !id || !foreground() || !navigator.onLine || !previewContext ||
+        !owner || visibleHomePage.login !== owner || owner !== memberLogin() || owner !== account() ||
+        !allowed() || window.privateHomeAvatar?.() || !state?.revision || id !== state.selected ||
+        (selectedByFlutter && selectedByFlutter !== id) ||
+        mediaOwner === 'guest/' + scope + '/' + state.version + '/' + id) return;
+    const row = state.active?.page.items.find(item => item.id === id);
+    if (row?.isPublic === true && !row.hasFeedVideo && !row.feedVideoUrl &&
+        (row.avatarImageUrl || row.imageUrls?.[0])) watchClip(id,null,state.version);
+  }
   function verifiedHomePage(id, active) {
     return id && [active,nextPage].find(entry =>
       entry?.page.items.some(row => row.id === id && row.isPublic === true));
@@ -730,6 +757,7 @@
     const privateReturn = safariHome && id && visibleHomePage?.id === '' &&
         id === (selectedByFlutter ?? state?.selected) && wheelPreview?.video.dataset.avatar === id;
     visibleHomePage = {login,id};
+    restoreVisiblePhotoWatch();
     if (privateReturn) {
       const preview = finishWheelPreview(id);
       preview.privateReturn = true;
@@ -2522,6 +2550,7 @@
     clearPreparedNeighbors();
   }, {signal:events.signal});
   if (scope) window.addEventListener('hauau-avatar-viewer', () => {
+    finishPhotoReload(true);
     const current = account();
     if (viewerPort && viewerPort.login !== current) closeRailViewer();
     if (owner !== current) {
@@ -2998,6 +3027,7 @@
     else ranged.delete(state);
   }
   function disconnect(returningFromShare = false) {
+    finishPhotoReload();
     guestWheel = null;
     cancelGuestReturn();
     finishWheelPreview();
@@ -3140,8 +3170,18 @@
           (previousRow.imageUrls?.includes(resume.photo) || previousRow.avatarImageUrl === resume.photo)
           ? resume.photo : null;
         if (avatarRoute() && cachedPhoto) {
-          reloadPhoto = {id:previousRow.id, revision:saved.revision, url:cachedPhoto};
-          reloadPhoto.ready = prepareReloadPhoto(reloadPhoto);
+          const entry = reloadPhoto = (prepareHome &&
+            window.hauauHeroMedia?.takeHomePhoto?.(owner,previousRow.id,saved.revision,cachedPhoto)) ||
+            avatarPlayback.preparePhoto(previousRow.id,saved.revision,cachedPhoto);
+          const adopt = () => {
+            if (reloadPhoto !== entry) return;
+            entry.onReady = null;
+            earlyImage = entry.image;
+            entry.image = null;
+            redraw();
+          };
+          if (entry.image) adopt();
+          else entry.onReady = adopt;
         } else if ((videoFrame || !memberHome) && avatarRoute() && isFrame(early)) {
           earlyImage = new Image();
           earlyImage.alt = '';
@@ -3423,6 +3463,9 @@
         } else if (selected?.isPublic === true && foreground() && (memberHome || guestDirectory() || guestLanding()) &&
             window.hauauHeroMedia?.localRanges?.()) {
           updatePreviews();
+        } else if (prepareHome && foreground() && selected?.isPublic === true && !selected.hasFeedVideo &&
+            !selected.feedVideoUrl && data.revision && owner === account() && !window.privateHomeAvatar?.()) {
+          watchClip(selected.id,null,data.version);
         } else if (mediaOwner) {
           window.hauauHeroMedia?.watch(mediaOwner, null);
           mediaOwner = null;
@@ -3465,7 +3508,7 @@
         photoAvatar:(scope || !owner) && resume?.photos === true ? resume.id : null, explore:avatarRoute() || scope === warmFavorite,
         portraitCached:rail || ((guestReload || memberHome) && isFrame(thumb?.frame) ? {url:thumb.url, revision:thumb.revision} : null)};
       if (prepareReload && guestReload && !owner && reloadClip) avatarPlayback.takeReloadTicket(project,opening);
-      if (prepareHome && reloadEntry && reloadClip && owner && !window.privateHomeAvatar?.()) {
+      if (prepareHome && reloadEntry && (reloadClip || opening.photoAvatar) && owner && !window.privateHomeAvatar?.()) {
         try {
           const ticket = sessionStorage.getItem(key+'.reload');
           sessionStorage.removeItem(key+'.reload');
@@ -3550,9 +3593,11 @@
             // Expired or legacy handshakes still wait for the explicit open.
             const resumeHome = memberHome && reloadClip && resume.photos === false &&
               reloadClip.id === saved.selected && resume.revision === saved.revision;
+            const resumePhoto = prepareHome && !reloadClip && opening.photoAvatar === saved.selected &&
+              reloadPhoto && avatarPlayback.matchesHomePhoto(scope,owner,saved);
             current.postMessage({type:'ping', project, account:owner, revision:saved.revision,
               id:reloadClip?.id, url:reloadClip?.url, decoderUrl:resume?.decoderUrl,
-              ...(resumeHome && {opening, openBefore:Date.now()+250})});
+              ...((resumeHome || resumePhoto) && {opening, openBefore:Date.now()+250})});
           } else current.postMessage(opening);
         } catch (_) { startupFailed(); }
       }
@@ -4283,6 +4328,7 @@
     else document.addEventListener('visibilitychange',release,{once:true});
   }
   window.addEventListener('pagehide', event => {
+    finishPhotoReload();
     cancelGuestReturn();
     // Do not rewind a visible incoming decoder before saving its position.
     finishWheelPreview(!event.persisted && safariGuest() ? visibleGuest : undefined);
@@ -4341,10 +4387,11 @@
   }, {signal:events.signal});
   if (scope) window.addEventListener('hashchange', () => {
     if (!foreground()) {
+      finishPhotoReload();
       if (safariHome) finishWheelPreview();
       dropOutgoing();
       closeRailViewer();
-    }
+    } else restoreVisiblePhotoWatch();
   }, {signal:events.signal});
   if (!scope) window.addEventListener('hashchange', () => {
     if (!guestDirectory()) {

@@ -35,23 +35,63 @@ window.hauauHeroSound = (() => {
     mutedTracks.get(video)?.(true);
     if (notify && active === button) button.changed(false);
   }
-  function bind(id,changed,video) {
+  function bind(id,changed,video,enabled = false) {
     // Flutter may still be removing the outgoing button during this build.
+    active?.watch?.abort();
     if (audible) silence(audible.video,false);
-    const button = active = {id,changed,video};
+    const button = active = {id,changed,video,enabled};
     if (video) prepare(video);
+    if (enabled) apply(button);
     return () => {
       if (active !== button) return;
       active = null;
+      button.watch?.abort();
       if (audible) silence(audible.video,false);
     };
   }
-  function toggle(id) {
+  function toggle(id,enabled = !audible) {
     const button = active;
-    if (!button || button.id !== id || document.hidden) return;
-    if (audible) return silence(audible.video);
-    const video = button.video || window.hauauPrivateGalleryStart?.soundVideo(id);
-    if (!video?.isConnected || video.error || video.paused || video.ended || video.readyState < 2) return;
+    if (!button || button.id !== id) return;
+    button.enabled = enabled;
+    if (enabled) return apply(button);
+    button.watch?.abort();
+    if (audible) silence(audible.video);
+  }
+  function privateMounted() {
+    if (active && !active.video && active.enabled) apply(active);
+  }
+  function privateDetached(video) {
+    if (active?.watched === video) active.watch.abort();
+    silence(video);
+  }
+  function apply(button) {
+    if (active !== button || !button.enabled) return;
+    const video = button.video || window.hauauPrivateGalleryStart?.soundVideo(button.id);
+    if (!video || document.hidden || audible?.video === video) return;
+    if (audible) silence(audible.video,false);
+    // A card can become current before its video or Safari audio track is
+    // ready. Recheck the live grant on every attempt, including after a pause.
+    if (button.watched !== video || button.watch.signal.aborted) {
+      button.watch?.abort();
+      button.watched = video;
+      button.watch = new AbortController();
+      const options = {signal:button.watch.signal};
+      const retry = () => apply(button);
+      video.addEventListener('playing',retry,options);
+      video.addEventListener('canplay',retry,options);
+      video.audioTracks?.addEventListener('addtrack',retry,options);
+      // An already playing swipe preview may move into the DOM without
+      // another playing event. Stop listening once it has arrived.
+      if (!video.isConnected) {
+        const attached = () => {
+          if (!video.isConnected) return;
+          video.removeEventListener('timeupdate',attached);
+          retry();
+        };
+        video.addEventListener('timeupdate',attached,options);
+      }
+    }
+    if (!video.isConnected || video.error || video.paused || video.ended || video.readyState < 2) return;
     prepare(video);
     if (video.audioTracks?.length === 0) return;
     const events = new AbortController();
@@ -66,10 +106,19 @@ window.hauauHeroSound = (() => {
     document.addEventListener('visibilitychange',() => {
       if (document.hidden) stop();
     },{signal:events.signal});
-    // Both changes must run in the user's click, including on WebKit.
+    // Keep an explicit tap synchronous on WebKit. If autoplay policy pauses
+    // this particular clip, allow a fresh tap without toggling every card.
     mutedTracks.get(video)?.(false);
     video.muted = false;
+    if (video.paused || video.muted) {
+      button.watch.abort();
+      stop();
+      if (video.paused && !document.hidden && video.isConnected && !video.error) {
+        video.play().catch(() => {});
+      }
+      return;
+    }
     button.changed(true);
   }
-  return {bind,toggle,prepare,silence};
+  return {bind,toggle,prepare,silence:privateDetached,privateMounted};
 })();

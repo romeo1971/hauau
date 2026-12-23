@@ -18,8 +18,13 @@ import 'package:crop_your_image/crop_your_image.dart' as cyi;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/http.dart'
+    if (dart.library.js_interop) '../web/poster_request_web.dart'
+    as posterRequest
+    show post;
 import '../services/env_service.dart';
 import 'package:image/image.dart' as img;
+import 'package:intl/intl.dart' show NumberFormat;
 import '../widgets/custom_price_field.dart';
 import '../widgets/custom_currency_select.dart';
 import '../widgets/media_price_editor.dart';
@@ -35,6 +40,7 @@ import '../widgets/gallery_storage_usage.dart';
 import '../services/media_rights.dart';
 import '../services/gallery_upload_recovery.dart';
 import '../services/avatar_section_session.dart';
+import '../services/owner_start_session.dart' show currentOwnerLogin;
 import '../services/firebase_storage_service.dart';
 import '../services/cloud_vision_service.dart';
 import '../services/video_trim_service.dart';
@@ -797,10 +803,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           ...row,
           'url': url,
           'durationMs': savedDuration,
-          if (FirebaseStorageService.sameObject(
-            row['thumbUrl'] as String?,
-            media.url,
-          ))
+          if (row['thumbUrl'] == media.thumbUrl ||
+              FirebaseStorageService.sameObject(
+                row['thumbUrl'] as String?,
+                media.url,
+              ))
             'thumbUrl': null,
         }, documentId: media.documentId),
       );
@@ -6732,33 +6739,68 @@ Future<void> showVideoThumbnailSelector({
   required String avatarId,
   String? mediaId,
   bool fromGallery = false,
-  Future<String> Function()? resolveMediaId,
+  Future<QueryDocumentSnapshot<Map<String, dynamic>>> Function()? resolveVideo,
   required ValueChanged<String> onComplete,
   void Function(Duration position, Uint8List? frame)? onSelected,
   int? initialPositionMs,
   ValueChanged<int>? onPositionChanged,
 }) async {
-  assert((mediaId != null) != (resolveMediaId != null));
+  assert((mediaId != null) != (resolveVideo != null));
   Future<void> save(Duration position) async {
-    final id = mediaId ?? await resolveMediaId!();
+    final login = currentOwnerLogin();
+    final video = await resolveVideo?.call();
+    final id = video?.id ?? mediaId!;
+    // The profile can still contain an older download token for this object.
+    // Send the exact URL currently bound to the resolved media document.
+    final source = video?.data()['url'] as String? ?? videoUrl;
     final token = await FirebaseAuth.instance.currentUser?.getIdToken();
-    if (token == null) throw StateError('Anmeldung erforderlich.');
-    final response = await http.post(
-      Uri.parse(
-        '${EnvService.cloudFunctionsBaseUrl()}/extractVideoFrameAtPosition',
-      ),
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
-      },
-      body: jsonEncode({
-        'avatarId': avatarId,
-        'mediaId': id,
-        'videoUrl': videoUrl,
-        if (fromGallery) 'fromGallery': true,
-        'timeInSeconds': position.inMilliseconds / 1000,
-      }),
-    );
+    if (token == null || login != currentOwnerLogin()) {
+      throw StateError('Anmeldung erforderlich.');
+    }
+    Future<http.Response> send() =>
+        (video == null ? http.post : posterRequest.post)(
+          Uri.parse(
+            '${EnvService.cloudFunctionsBaseUrl()}/extractVideoFrameAtPosition',
+          ),
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer $token',
+          },
+          body: jsonEncode({
+            'avatarId': avatarId,
+            'mediaId': id,
+            'videoUrl': source,
+            if (fromGallery) 'fromGallery': true,
+            if (video != null) 'previousPoster': video.data()['thumbUrl'],
+            'timeInSeconds': position.inMilliseconds / 1000,
+          }),
+        );
+    var response = await send();
+    // The automatic thumbnail may have filled the previously empty field
+    // during extraction. Retry only this conflict, never another selection.
+    if (response.statusCode == 409 &&
+        video != null &&
+        (video.data()['thumbUrl'] as String? ?? '').isEmpty &&
+        currentOwnerLogin() == login) {
+      final latest = (await video.reference.get(
+        const GetOptions(source: Source.server),
+      )).data();
+      final thumb = latest?['thumbUrl'] as String?;
+      final path = thumb == null
+          ? ''
+          : FirebaseStorageService.pathFromUrl(thumb);
+      final prefix = 'avatars/$avatarId/videos/thumbs/${id}_';
+      if (latest?['url'] == source &&
+          latest?['createdAt'] == video.data()['createdAt'] &&
+          latest?['id'] == video.data()['id'] &&
+          path.startsWith(prefix) &&
+          RegExp(
+            r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.jpg$',
+          ).hasMatch(path.substring(prefix.length)) &&
+          currentOwnerLogin() == login) {
+        response = await send();
+      }
+    }
     if (response.statusCode != 200) {
       throw Exception('HTTP ${response.statusCode}');
     }
@@ -6817,7 +6859,11 @@ class _VideoThumbnailSelectorDialogState
   bool _isGenerating = false;
   Duration _position = Duration.zero;
   Duration? _pendingSeek;
+  Completer<void>? _posterSeek;
   bool _seeking = false;
+  bool _frameReady = true;
+  bool _wasPlaying = false;
+  VideoPlayerController? _loadingPlayer;
   bool _dragging = false;
   bool _showInfo = false;
 
@@ -6827,36 +6873,69 @@ class _VideoThumbnailSelectorDialogState
     _initVideo();
   }
 
-  Future<void> _initVideo() async {
+  Future<void> _openPosterPlayer(Uri source) async {
+    // Both dialogs can be mounted during the transition. Even for a shared
+    // blob the frame surface must bind to the new player, never the trimmer.
+    final uri = kIsWeb && widget.onSelected != null
+        ? source.replace(fragment: 'hauau-poster-${identityHashCode(this)}')
+        : source;
+    final player = _controller = VideoPlayerController.networkUrl(uri);
+    // WebKit can defer readiness on a detached video. Mount the plugin's
+    // platform view while initialize is pending, once it has created the player.
+    final attach = kIsWeb
+        ? Timer(const Duration(milliseconds: 100), () {
+            if (mounted && _isLoading && identical(_controller, player)) {
+              setState(() => _loadingPlayer = player);
+            }
+          })
+        : null;
     try {
-      final source = Uri.parse(widget.previewUrl ?? widget.videoUrl);
-      // The guide keeps a second player on the same video. A client-only
-      // fragment lets the frame surface identify this editor's HTML element.
-      final editorSource =
-          kIsWeb &&
-              widget.onSelected != null &&
-              source.fragment.isEmpty &&
-              (source.scheme == 'https' || source.scheme == 'http')
-          ? source.replace(fragment: 'hauau-poster-editor')
-          : source;
-      _controller = VideoPlayerController.networkUrl(editorSource);
+      await player.initialize().timeout(const Duration(seconds: 8));
+      if (!player.value.isInitialized ||
+          player.value.duration <= Duration.zero) {
+        throw const FormatException('Video');
+      }
+    } finally {
+      attach?.cancel();
+      _loadingPlayer = null;
+    }
+  }
+
+  Future<void> _initVideo() async {
+    if (!_isLoading) setState(() => _isLoading = true);
+    try {
+      var path = widget.previewUrl ?? widget.videoUrl;
+      if (kIsWeb && widget.onSelected != null && widget.previewUrl == null) {
+        // Use the same owner-scoped blob as the trim editor. If storage
+        // only allows streaming, the HTML player can still show the clip.
+        try {
+          final download = _guidePreview.prepare(widget.videoUrl);
+          path = await download.timeout(
+            const Duration(seconds: 10),
+            onTimeout: () {
+              _guidePreview.cancelPending(download);
+              return widget.videoUrl;
+            },
+          );
+        } catch (_) {
+          path = widget.videoUrl;
+        }
+        if (!mounted) return;
+      }
+      final source = Uri.parse(path);
       try {
-        await _controller!.initialize();
+        await _openPosterPlayer(source);
       } catch (_) {
         if (!mounted ||
             !kIsWeb ||
             widget.onSelected == null ||
-            widget.previewUrl != null) {
+            !source.isScheme('blob')) {
           rethrow;
         }
         final failed = _controller!;
         _controller = null;
-        await failed.dispose();
-        if (!mounted) return;
-        final blob = await _guidePreview.prepare(widget.videoUrl);
-        if (!mounted) return;
-        _controller = VideoPlayerController.networkUrl(Uri.parse(blob));
-        await _controller!.initialize();
+        unawaited(failed.dispose());
+        await _openPosterPlayer(Uri.parse(widget.videoUrl));
       }
       if (!mounted) return;
       setState(() {
@@ -6864,9 +6943,15 @@ class _VideoThumbnailSelectorDialogState
       });
 
       _controller!.addListener(() {
-        if (mounted && !_dragging && !_seeking && !_isGenerating) {
+        if (!mounted) return;
+        final value = _controller!.value;
+        final playback = _wasPlaying || value.isPlaying;
+        _wasPlaying = value.isPlaying;
+        // A late position event from a paused player must not undo the drag.
+        if (playback && !_dragging && !_seeking && !_isGenerating) {
           setState(() {
-            _position = _controller!.value.position;
+            _position = value.position;
+            _frameReady = true;
           });
         }
       });
@@ -6883,7 +6968,9 @@ class _VideoThumbnailSelectorDialogState
       }
     } catch (e) {
       if (!mounted) return;
-      debugPrint('❌ Video-Initialisierung fehlgeschlagen: $e');
+      debugPrint('Poster initialization failed (${e.runtimeType})');
+      unawaited(_controller?.dispose());
+      _controller = null;
       setState(() {
         _isLoading = false;
       });
@@ -6891,16 +6978,23 @@ class _VideoThumbnailSelectorDialogState
   }
 
   String _formatDuration(Duration d) {
-    final minutes = d.inMinutes;
-    final seconds = d.inSeconds % 60;
-    return '$minutes:${seconds.toString().padLeft(2, '0')}';
+    final tenths = (d.inMilliseconds / 100).round();
+    final seconds = (tenths ~/ 10 % 60).toString().padLeft(2, '0');
+    final separator = NumberFormat.decimalPattern(
+      context.read<LocalizationService>().activeCode,
+    ).symbols.DECIMAL_SEP;
+    return '${tenths ~/ 600}:$seconds$separator${tenths % 10}';
   }
 
   Future<void> _seek(Duration position) async {
-    setState(() => _position = position);
+    setState(() {
+      _position = position;
+      _frameReady = false;
+    });
     _pendingSeek = position;
     if (_seeking) return;
     _seeking = true;
+    final seeking = _posterSeek = Completer<void>();
     final player = _controller!;
     try {
       if (player.value.isPlaying) await player.pause();
@@ -6908,15 +7002,25 @@ class _VideoThumbnailSelectorDialogState
         final target = _pendingSeek!;
         _pendingSeek = null;
         await player.seekTo(target);
+        if (!mounted) return;
+        final ready = await web.waitForPosterFrame(player.dataSource, target);
+        if (!mounted) return;
+        if (_pendingSeek == null) _frameReady = ready;
       }
+    } catch (_) {
+      _frameReady = false;
     } finally {
       _seeking = false;
+      _posterSeek = null;
+      seeking.complete();
       if (mounted) setState(() {});
     }
   }
 
   Future<void> _generateThumbnail() async {
     if (_isGenerating ||
+        _dragging ||
+        (!_frameReady && !_seeking) ||
         _controller == null ||
         !_controller!.value.isInitialized) {
       return;
@@ -6926,9 +7030,17 @@ class _VideoThumbnailSelectorDialogState
       _isGenerating = true;
     });
     try {
+      // A tap immediately after releasing the slider belongs to its final
+      // position. Lock the action now and wait for that frame to decode.
+      final seek = _posterSeek;
+      if (seek != null) await seek.future;
+      if (!mounted || !_frameReady) return;
       final player = _controller!;
+      final playing = player.value.isPlaying;
       await player.pause();
-      final position = await player.position ?? _position;
+      final position = playing
+          ? (await player.position ?? _position)
+          : _position;
       if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
       final onSelected = widget.onSelected;
       if (onSelected != null) {
@@ -7132,11 +7244,23 @@ class _VideoThumbnailSelectorDialogState
 
               // Video Player mit Overlay-Play unten rechts
               if (_isLoading)
-                const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(80.0),
-                    child: CircularProgressIndicator(color: AppColors.magenta),
-                  ),
+                Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    if (_loadingPlayer case final player?)
+                      IgnorePointer(
+                        child: SizedBox.square(
+                          dimension: 1,
+                          child: VideoPlayer(player),
+                        ),
+                      ),
+                    const Padding(
+                      padding: EdgeInsets.all(80.0),
+                      child: CircularProgressIndicator(
+                        color: AppColors.magenta,
+                      ),
+                    ),
+                  ],
                 )
               else if (_controller != null && _controller!.value.isInitialized)
                 Builder(
@@ -7181,15 +7305,17 @@ class _VideoThumbnailSelectorDialogState
                                 right: 12,
                                 bottom: 12,
                                 child: InkWell(
-                                  onTap: () {
-                                    setState(() {
-                                      if (_controller!.value.isPlaying) {
-                                        _controller!.pause();
-                                      } else {
-                                        _controller!.play();
-                                      }
-                                    });
-                                  },
+                                  onTap: _isGenerating || _dragging || _seeking
+                                      ? null
+                                      : () {
+                                          setState(() {
+                                            if (_controller!.value.isPlaying) {
+                                              _controller!.pause();
+                                            } else {
+                                              _controller!.play();
+                                            }
+                                          });
+                                        },
                                   borderRadius: BorderRadius.circular(22),
                                   child: Container(
                                     width: 36,
@@ -7225,7 +7351,9 @@ class _VideoThumbnailSelectorDialogState
                                 child: Center(
                                   child: TextButton(
                                     onPressed:
-                                        _isGenerating || _dragging || _seeking
+                                        _isGenerating ||
+                                            _dragging ||
+                                            (!_frameReady && !_seeking)
                                         ? null
                                         : _generateThumbnail,
                                     style: TextButton.styleFrom(
@@ -7283,11 +7411,25 @@ class _VideoThumbnailSelectorDialogState
                     color: Colors.black26,
                     borderRadius: BorderRadius.circular(12),
                   ),
-                  child: const Center(
-                    child: Icon(
-                      Icons.error_outline,
-                      color: Colors.white54,
-                      size: 64,
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          context.read<LocalizationService>().t(
+                            'avatars.details.videoLoadFailed',
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: _initVideo,
+                          icon: const Icon(Icons.refresh),
+                          label: Text(
+                            context.read<LocalizationService>().t(
+                              'creatorLanding.retry',
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -7326,10 +7468,21 @@ class _VideoThumbnailSelectorDialogState
                                   _seek(Duration(milliseconds: value.round())),
                         onChangeEnd: (value) {
                           setState(() => _dragging = false);
+                          final end = Duration(milliseconds: value.round());
+                          if (end != _position || (!_seeking && !_frameReady)) {
+                            unawaited(_seek(end));
+                          }
                           widget.onPositionChanged?.call(value.round());
                         },
                       ),
                     ),
+                    if (!_frameReady && !_seeking && !_dragging)
+                      Text(
+                        context.read<LocalizationService>().t(
+                          'avatars.details.videoLoadFailed',
+                        ),
+                        style: const TextStyle(color: Colors.redAccent),
+                      ),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [

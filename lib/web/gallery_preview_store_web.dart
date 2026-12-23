@@ -31,14 +31,16 @@ Future<web.IDBDatabase> _open() async {
   return await _result(request) as web.IDBDatabase;
 }
 
-Future<Object?> read(List<String> key, Duration maxAge) async {
+Future<Object?> read(List<String> key, Duration? maxAge) async {
   try {
     final db = await (_opening ??= _open());
     final store = db.transaction(_store.toJS, 'readonly').objectStore(_store);
     final row = await _result(store.get(key.jsify())) as _PreviewRecord?;
     if (row == null ||
-        row.saved <
-            DateTime.now().millisecondsSinceEpoch - maxAge.inMilliseconds) {
+        (maxAge != null &&
+            row.saved <
+                DateTime.now().millisecondsSinceEpoch -
+                    maxAge.inMilliseconds)) {
       return null;
     }
     final value = row.data;

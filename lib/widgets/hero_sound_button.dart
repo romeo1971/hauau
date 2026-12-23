@@ -71,8 +71,13 @@ class _Speaker extends StatefulWidget {
 }
 
 class _SpeakerState extends State<_Speaker> with WidgetsBindingObserver {
+  // Only a tap changes the feed preference. Releasing a card silences its
+  // player without changing the choice for the next public or private card.
+  static bool _soundOn = false;
+  static _SpeakerState? _current;
   VoidCallback? _unbind;
-  bool _audible = false, _pending = false, _active = false;
+  bool _audible = false, _active = false;
+  int _revision = 0;
 
   @override
   void initState() {
@@ -83,15 +88,25 @@ class _SpeakerState extends State<_Speaker> with WidgetsBindingObserver {
   }
 
   void _connect() {
+    _current?._disconnect();
+    _current = this;
     _active = true;
-    if (widget.player == null) {
+    _audible = _soundOn;
+    final player = widget.player;
+    if (player == null) {
       // A gallery can mute its old element during another widget's build.
       // Keep toggle synchronous with the tap, defer only the icon update.
+      final revision = _revision;
       _unbind = web.bindHeroSound(
         widget.avatarId,
-        (audible) => scheduleMicrotask(() => _changed(audible)),
+        (audible) => scheduleMicrotask(() {
+          if (revision == _revision) _changed(audible);
+        }),
         widget.element,
+        _soundOn,
       );
+    } else if (_soundOn) {
+      unawaited(_setVolume(player));
     }
   }
 
@@ -110,6 +125,9 @@ class _SpeakerState extends State<_Speaker> with WidgetsBindingObserver {
   }
 
   void _disconnect() {
+    if (!_active) return;
+    if (_current == this) _current = null;
+    _revision++;
     _active = false;
     _unbind?.call();
     _unbind = null;
@@ -129,22 +147,24 @@ class _SpeakerState extends State<_Speaker> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  Future<void> _toggle() async {
-    if (!_active || _pending) return;
+  void _toggle() {
+    if (!_active) return;
+    _soundOn = !_audible;
+    _changed(_soundOn);
     final player = widget.player;
     if (player == null) {
-      web.toggleHeroSound(widget.avatarId);
-      return;
+      web.toggleHeroSound(widget.avatarId, _soundOn);
+    } else {
+      unawaited(_setVolume(player));
     }
-    if (!player.value.isPlaying || player.value.hasError) return;
-    _pending = true;
-    _changed(!_audible);
+  }
+
+  Future<void> _setVolume(VideoPlayerController player) async {
+    final revision = ++_revision;
     try {
-      await player.setVolume(_audible ? 1 : 0);
+      await player.setVolume(_soundOn ? 1 : 0);
     } catch (_) {
-      if (mounted && _active) setState(_mute);
-    } finally {
-      _pending = false;
+      if (mounted && _active && revision == _revision) setState(_mute);
     }
   }
 

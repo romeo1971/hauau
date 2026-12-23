@@ -672,6 +672,32 @@ void main() {
     },
   );
   test(
+    're-trim crosses a frame boundary even with just 1 ms of padding',
+    () async {
+      for (final target in [6000, 10000]) {
+        var attempts = 0;
+        final result = await ProfileVideoExport.cut(
+          startMs: 4000,
+          endMs: 4000 + target,
+          encode: (end) async {
+            attempts++;
+            final frames = (end - 4000 + 39) ~/ 40;
+            final movie = ByteData(36)
+              ..setUint32(0, 36)
+              ..setUint32(4, 0x6d6f6f76)
+              ..setUint32(8, 28)
+              ..setUint32(12, 0x6d766864)
+              ..setUint32(28, 1000)
+              ..setUint32(32, frames * 40 + 1);
+            return movie.buffer.asUint8List();
+          },
+        );
+        expect(attempts, 2);
+        expect(result.durationMs, target - 39);
+      }
+    },
+  );
+  test(
     'export rejects missing frames beyond display precision, including short selections',
     () async {
       for (final (target, actual) in [(10000, 9500), (80, 2), (5000, 1)]) {

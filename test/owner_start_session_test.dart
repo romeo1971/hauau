@@ -402,9 +402,9 @@ void main() {
       expect(reopened.personalPhoto(replacement), isNull);
       reopened.rememberPersonalPhoto(replacement, Uint8List.fromList([4, 5]));
       expect(reopened.personalPhoto(replacement), [4, 5]);
-      now = now.add(const Duration(hours: 1));
-      expect(bind(alice).personal, isNull);
-      expect(bind(alice).personalPhoto(replacement), isNull);
+      now = now.add(const Duration(hours: 12));
+      expect(bind(alice).personal?['displayName'], 'B');
+      expect(bind(alice).personalPhoto(replacement), [4, 5]);
       reopened.rememberPersonal(null);
       expect(tab, isEmpty);
     },
@@ -457,6 +457,7 @@ void main() {
         'name': complete.fullName,
         'nickname': 'Test',
         'public': false,
+        'canResume': true,
       },
     });
     expect(tab.values.join(), isNot(contains('https://test.invalid')));

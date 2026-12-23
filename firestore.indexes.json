@@ -118,6 +118,7 @@
     {"collectionGroup":"purchased_media","fieldPath":"avatarId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup": "creditMediaStages", "fieldPath": "expiresAt", "ttl": true, "indexes": []},
     {"collectionGroup": "galleryUploads", "fieldPath": "expiresAt", "ttl": true, "indexes": []},
+    {"collectionGroup": "videoTrimProgress", "fieldPath": "expiresAt", "ttl": true, "indexes": []},
     {"collectionGroup": "mediaRevisionJobs", "fieldPath": "expiresAt", "ttl": true, "indexes": []}
   ]
 }

@@ -24,7 +24,15 @@ export async function cutProfileVideo(source, url, startMs, endMs, progress, sig
       trim: {start, end: endMs / 1000},
       // Shrinking packet-copy can drop the entire video after its last keyframe.
       video: {forceTranscode: !key || key.timestamp !== start},
-      copy: {boundaryPolicy: 'shrink', boundaryTolerance: 0},
+      // AAC frames span 1024 samples (up to 32 ms at 32–48 kHz).
+      // An arbitrary slider position rarely lands on a packet boundary.
+      // Keep complete packets inside the selection even without AudioEncoder.
+      // The explicit keyframe check above still protects the video start.
+      copy: {
+        boundaryPolicy: 'shrink',
+        // Budget at most half the editor's 10% margin per edge for short cuts.
+        boundaryTolerance: Math.min(0.032, (endMs - startMs) / 1000 * 0.05),
+      },
     });
     if (!conversion.isValid ||
         conversion.discardedTracks.some(({track}) => track.type === 'audio' || track.type === 'video')) {

@@ -28,8 +28,9 @@ import { randomUUID } from 'crypto';
 import * as path from 'path';
 import sharp from 'sharp';
 import {uploadVideoPoster} from './videoPoster';
+import {finishReportDeletion} from './avatarModeration';
 import { applyAudioThumbnail, createAudioWaveform } from './audioWaveform';
-import { cleanupDeletedMedia, cleanupDeletedAsset, cleanupDeletedObject, cleanupRevisionJob, cleanupCancelledGalleryUpload, resolveAbandonedGalleryUpload, reconcileGalleryUploads } from './mediaDeletion';
+import { cleanupDeletedMedia, cleanupDeletedAsset, cleanupDeletedObject, cleanupRevisionJob, cleanupCancelledGalleryUpload, resolveAbandonedGalleryUpload, reconcileGalleryUploads, cleanupMediaReplacement, reconcileMediaEdits } from './mediaDeletion';
 import { attachVideoPoster, mediaDocuments, needsVideoPoster, publishImageThumbnail, repairDocumentThumbs, repairOriginalName,
   avatarImageObject, repairVideoDocuments, restoreSelectedProfileCover, updateUnchanged } from './mediaMaintenance';
 import * as functionsStorage from 'firebase-functions/v2/storage';
@@ -1115,6 +1116,9 @@ export const onMediaDeleteCleanup = functions
   .runWith({failurePolicy: true, timeoutSeconds: 540})
   .firestore.document('avatars/{avatarId}/{collectionId}/{mediaId}')
   .onDelete(async (snap, context) => {
+    if (context.params.collectionId === 'commentReports') {
+      return finishReportDeletion(snap.ref);
+    }
     if (context.params.collectionId === 'galleryUploads' && snap.get('state') === 'cancelled') {
       return cleanupCancelledGalleryUpload(snap, admin.storage().bucket());
     }
@@ -1125,6 +1129,15 @@ export const onMediaDeleteCleanup = functions
     await cleanupDeletedMedia(snap, admin.storage().bucket(), Date.parse(context.timestamp));
   });
 
+export const onMediaReplacementCleanup = functions.region('us-central1')
+  .runWith({failurePolicy:true, timeoutSeconds:540})
+  .firestore.document('avatars/{avatarId}/{collectionId}/{mediaId}')
+  .onUpdate(async change => {
+    if (change.before.get('url') === change.after.get('url') &&
+        change.before.get('thumbUrl') === change.after.get('thumbUrl')) return;
+    await cleanupMediaReplacement(change.before, change.after, admin.storage().bucket());
+  });
+
 export const reconcileAbandonedGalleryUploads = functions.region('us-central1')
   .runWith({timeoutSeconds:540})
   .pubsub.schedule('every 24 hours')
@@ -1132,6 +1145,7 @@ export const reconcileAbandonedGalleryUploads = functions.region('us-central1')
     await Promise.all([
       reconcileGalleryUploads(admin.firestore(), admin.storage().bucket(), Date.now()),
       reconcileProfileUploads(Date.now()),
+      reconcileMediaEdits(admin.firestore(), admin.storage().bucket(), Date.now()),
     ]);
   });
 
