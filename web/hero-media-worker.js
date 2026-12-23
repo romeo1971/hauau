@@ -846,7 +846,7 @@ function guestReloadOwner(owner) {
 }
 
 // A reload request can lack an outgoing clientId. Never guess between tabs.
-async function prepareGuestReload(signal,requireReload,{registeredClient,restoreHome,macReload}) {
+async function prepareGuestReload(signal,requireReload,{registeredClient,restoreHome,macReload},checking) {
   const windows = (await self.clients.matchAll({type:'window',includeUncontrolled:true}))
     .filter(client => client.frameType === 'top-level');
   if (signal.aborted || windows.length !== 1) return;
@@ -854,27 +854,26 @@ async function prepareGuestReload(signal,requireReload,{registeredClient,restore
   if ((registeredClient && registeredClient !== client.id) ||
       (restoreHome && restoreHome !== client.id)) return;
   const hero = watched.get(client.id);
-  // Mac webviews can advertise both Chromium and a browser brand. Preserve
-  // the regular Explore path and identify only this window's Home photo.
+  // Mac webviews can advertise both Chromium and a browser brand. A visible
+  // Home player can lose keyboard focus to the host without changing cards.
   if (macReload && !requireReload) {
-    if (hero?.homeReload && !hero.url) {
-      if (watched.size !== 1 || (macReload.id && macReload.id !== client.id)) return;
+    if (hero?.homeReload) {
+      if (macReload.id && macReload.id !== client.id) return;
       registeredClient = client.id;
-    } else if (!hero && !watched.size && macReload.id === client.id &&
+    } else if (!hero && macReload.id === client.id &&
         new URL(client.url).hash === '#/home') {
       restoreHome = client.id;
     }
   }
   if (registeredClient && !hero) return;
   if (client.visibilityState !== 'visible') return;
-  // After a window switch an embedded Home view can be visible while the
-  // host has keyboard focus. Only ask its own document to verify the photo.
-  // The page and the shared worker still check login, selection and publication.
-  const homePhoto = hero ? registeredClient && hero.homeReload && !hero.url : restoreHome;
-  if (!client.focused && !homePhoto) return;
+  // This only asks the unique visible document to verify its selection.
+  // It still has to prove the login, source and current publication.
+  const home = hero ? registeredClient && hero.homeReload : restoreHome;
+  if (!client.focused && !home) return;
   if (restoreHome) {
     // The browser identified the exact document being replaced. Ask it
-    // to prove its current photo and run the usual live publication check.
+    // to prove its current media and run the usual live publication check.
     const page = new URL(client.url);
     if (requireReload || page.origin !== scriptScope.origin ||
         page.pathname !== scriptScope.pathname || page.hash !== '#/home' ||
@@ -891,7 +890,14 @@ async function prepareGuestReload(signal,requireReload,{registeredClient,restore
   const channel = new MessageChannel();
   try {
     const done = new Promise(resolve => {
-      channel.port1.onmessage = resolve;
+      channel.port1.onmessage = ({data}) => {
+        if (home && data?.type === 'home-check') {
+          checking(data.started);
+          return;
+        }
+        resolve();
+      };
+      channel.port1.onmessageerror = resolve;
       signal.onabort = resolve;
     });
     client.postMessage({type:hero?.homeReload || restoreHome ? 'home-reload' : 'guest-reload',
@@ -918,21 +924,34 @@ function desktopReload(request,replacesClientId) {
     if (!watched.size && replacesClientId) return {restoreHome:replacesClientId};
     if (watched.size !== 1) return null;
     const [id,hero] = watched.entries().next().value;
-    if (hero.homeReload && !hero.url && replacesClientId && replacesClientId !== id) return null;
+    if (hero.homeReload && replacesClientId && replacesClientId !== id) return null;
     return hero.context && ((hero.url && guestReloadOwner(hero.owner)) || hero.homeReload) ? {registeredClient:id} : null;
   }
   return desktopSafari(userAgent) ? {} : null;
 }
 async function reloadGuest(request,reload) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(),500);
+  const cancel = () => controller.abort();
+  let timeout = setTimeout(cancel,500);
+  let started = false;
+  function checking(at) {
+    // Keep the old card while the public reader finishes its first request.
+    // The existing 4s request deadline includes time already spent checking.
+    if (started || controller.signal.aborted || !Number.isFinite(at)) return;
+    started = true;
+    clearTimeout(timeout);
+    timeout = setTimeout(cancel,Math.max(0,4000 - Math.max(0,Date.now() - at)));
+  }
+  if (request.signal?.aborted) cancel();
+  else request.signal?.addEventListener('abort',cancel,{once:true});
   try {
     const [response] = await Promise.all([
-      fetch(request), prepareGuestReload(controller.signal, !request.isReloadNavigation,reload).catch(() => {})
+      fetch(request), prepareGuestReload(controller.signal, !request.isReloadNavigation,reload,checking).catch(() => {})
     ]);
     return response;
   } finally {
     clearTimeout(timeout);
+    request.signal?.removeEventListener('abort',cancel);
     controller.abort();
   }
 }

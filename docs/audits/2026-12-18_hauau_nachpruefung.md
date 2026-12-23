@@ -1110,3 +1110,46 @@ Im angemeldeten, sichtbaren Tab auf `#/home` mit dem lokalen Stand `release-1239
 Bei der ersten Abfrage des neuen Dokuments waren im ersten und dritten Durchlauf nur die Metadaten des Videos verfügbar. Im zweiten und vierten Durchlauf fehlte zu diesem Zeitpunkt der Player. Der Nutzer meldete anschließend eine Besserung bei unverändertem Code. Die Ursache der unterschiedlichen Dauer bleibt offen.
 
 Die Fenstermessung ist beendet. Die Serie erfasst keine vier manuellen Tastendrücke nach mehrminütigem Fensterwechsel. Auch die durchgehende Videoanzeige nach „Meine Avatare → HOME“ bleibt ungeprüft.
+
+### HOME – erster Reload nach einer Pause, Foto und Video
+
+Im Ausgangsstand `release-1239750762` fehlte bei zwei der vier ersten DOM-Abfragen der Player. Spätere Tab-Aufnahmen zeigten immer Video. Der oben gemessene graue Übergang konnte ihnen entgehen.
+
+**Registrierung.** Der Browser kann den Service Worker in einer Pause beenden. Nur das Foto meldete sich bei der Rückkehr erneut. Beim Video scheiterten zwei neue Tests ohne Tastaturfokus bzw. bei ausstehender Anmeldung. `hero-media-start.js` erneuert die Registrierung jetzt auch für das Video. `guest-discovery-start.js` gleicht nach der Anmeldung Tab, Konto, Karte, Version und Player erneut ab. Ein Listenwechsel kann die Registrierung erneuern. Ein abgelaufener Mediencache wurde im betroffenen Tab nicht nachgewiesen. Im Zwischenstand `release-3112352700` war der Player nach 123 Sekunden Abstand viermal vorhanden, bei den ersten Abfragen jeweils noch ohne darstellbaren Frame.
+
+**Übergabe.** Drei weitere Tests scheiterten zunächst. Nach 500 ms konnte der Dokumentwechsel eine aktive Prüfung unterbrechen. `guest-discovery-worker.js` meldet jetzt den Beginn der Live-Prüfung. `hero-media-worker.js` wartet dann auf die Antwort des ersten Versuchs, höchstens bis zu dessen bestehender Vier-Sekunden-Grenze. Bei Abbruch endet das Warten sofort. Ohne Meldung bleiben 500 ms als Ausfallschutz. Der bestätigte lokale Player erhält den Abspielstand bereits vor den Metadaten. Für die Gegenprobe war das Browsermerkmal `Request.isReloadNavigation` im Test nötig. Hinweise des Lösungspartners zu Tab-Bindung und Abbruch wurden geprüft. Im isolierten Test mit 1,5 s Antwortzeit war die Bestätigung nur einmal verwendbar.
+
+**Lokale Nachprüfung.** `release-3670380163`, angemeldeter Codex-Tab, normale Vorschau. 596 Tests in elf JS-Testsuiten bestanden. Zusätzlich je zwei Reloads pro Medium bei 390 und 1180 Pixeln, danach normale Breite. Einzelne Scrollschritte privat → Foto → Video und zurück. Nach „Meine Avatare → HOME“ ergaben je vier Reloads 79 Foto- und 61 Videoaufnahmen mit Bildinhalt in der Mitte. Das Video lief über das Schleifenende hinweg weiter.
+
+| Ruhephase ohne eigene Tab-Eingriffe | Erste auswertbare Aufnahme je Reload in ms | Tab-Aufnahmen mit Bildinhalt |
+| --- | --- | --- |
+| Foto, 126 s | 496, 308, 466, 562 | 36 von 36 |
+| Video nach Scrollen, 127 s | 459, 280, 290, 305 | 70 von 70 |
+
+Beim Video stieg die Wiedergabeposition in der letzten Serie von 7,44 auf 9,95 s. Nach dem vierten Reload spielte der lokale Player weiter. Eine andere Serie mit wechselnder Karte während der Pause wurde getrennt betrachtet.
+
+**Messgrenze.** Selbst eine mit dem Tab-Reload begonnene Aufnahme lieferte erst nach dem Dokumentwechsel Pixel. Ab dem ersten Tastendruck ist lückenlose Sichtbarkeit im macOS-Fenster weiter offen. Ein manueller Fensterwechsel und die Ursache jedes einzelnen historischen grauen Bildes sind damit nicht belegt. Keine Bildschirmaufnahme, keine Fernsteuerung, kein echter Safari-Test. Gemeinsame Web-Codebasis lokal geprüft. Kein Deployment nach Dev oder Prod.
+
+### HOME – schwarzes Aufblitzen beim ersten Scrollen nach dem Neuladen
+
+**Vorher.** Im angemeldeten Codex-Tab auf `#/home`, `release-3670380163`, erfassten 204 Foto- und 251 Videoaufnahmen beim Reload kein Schwarz. Die erste Aufnahme kam teils erst nach 1.043 ms. Der Lösungspartner und der Hauptagent trennten deshalb Start, Übergabe an Flutter und ersten Kartenwechsel.
+
+**Drei Gegenproben mit kontrollierten Browserereignissen.** Alle drei scheiterten zunächst. Die vorige Änderung setzte die Videoposition früh. Als die Metadaten im Test 140 ms später eintrafen, löste eine Neuberechnung einen zweiten Sprung aus. Der bestätigte lokale Player behält nun dasselbe Ziel. Ignoriert er die frühe Zuweisung, holt er sie nach. Außerdem konnte ein dekodiertes schwarzes Bild die Anzeige freigeben. Der Mac-Chromium-Reload nutzt bei Start und Flutter getrennt die bestehende Safari-Prüfung. Bei Schwarz folgen am Start bis zu drei Wiederholungen im Abstand von 50 ms, bei Flutter weitere Videobilder. Echte schwarze Szenen blockieren die Wiedergabe damit nicht dauerhaft. Beim Foto genügte bereits `complete` mit Bildmaßen trotz laufender Dekodierung. Das vorab gelesene Bild wird jetzt erst nach dem Dekodierversuch und mit gültiger Quelle übernommen. Die Tests umfassen auch Bildtausch, Fehler und Kontowechsel.
+
+**Reproduktion über die Oberfläche.** In `release-2579973878` blieb die Bildmitte bei den erfassten Reloads gefüllt. Nach „Meine Avatare → Startseite“, vier raschen Video-Reloads und einer Geste zum Foto waren Name, Bedienelemente und kleines Bild der Zielkarte da. Die Mitte war von 15 bis 529 ms nach Beginn der Stichprobe schwarz. Beim erneuten Wechsel zur gleichen Karte ohne Reload gab es keine schwarze Aufnahme.
+
+**Ursache und Korrektur.** Der Webstart bereitete für den Nachbarn das Porträt vor. Die Vorbereitung des Galerieoriginals über den Webcache schloss die noch nicht ausgewählte Karte und ihr Titelbild aus. Flutter konnte parallel das Original anfordern. Fehlte bei der Geste dessen erster Frame, gab der Bildaufbau dennoch das leere Widget aus. Der Webstart bereitet das Original einer bestätigten öffentlichen Fotokarte nun vor der Auswahl für Flutter vor. Konto, Version, Veröffentlichung und URL müssen zusammenpassen. Der neue Test scheiterte vorher, weil nur die Netzwerkadresse vorlag. Die alleinige Vorbereitung in `release-635004629` reichte bei 1180 Pixeln noch nicht aus. 46 von 50 Aufnahmen zeigten Schwarz. Flutter kann nun beim Wechsel die vorhandene Vorschau desselben Fotos zeigen, während das Original dekodiert wird. Diese kann kurz weniger scharf sein. Eine andere Galerieauswahl, eine private Karte oder ein laufendes Video wird dadurch nicht ersetzt.
+
+**Vergleich im angemeldeten Codex-Tab.** Je vier rasche Video-Reloads und eine Geste auf die öffentliche Fotokarte. Ausgewertet wurde die Kartenmitte während der ersten rund 720 ms nach der Geste, beim Ausgangstest bei 498 Pixeln rund 620 ms. Eine erste schmale Gegenprobe nach nur einem Reload war unauffällig. Ein zunächst neben der breiten Karte angesetzter Scrollversuch wurde über der Kartenmitte wiederholt.
+
+| Breite in Pixeln | Schwarze Aufnahmen vorher | Schwarze Aufnahmen mit `release-1972573796` |
+| --- | --- | --- |
+| 390 | 75 von 75 | 0 von 60 |
+| 498 | 55 von 62, Wiederholung 68 von 69 | 0 von 40 |
+| 1180 | 48 von 49 | 0 von 42 |
+
+Ein früher Klick während der Videoübergabe führte zu „Meine Avatare“. Ein HTML-Selektor für das private Label meldete einen Timeout. Die tatsächliche Flutter-Ansicht zeigte die öffentlichen und privaten Karten mit Fotos. Nach der Rückkehr zur Startseite, vier weiteren Reloads und dem ersten Wechsel zum Foto waren 0 von 42 Aufnahmen schwarz. Die Scrollsteuerung, Reihenfolge und Zugriffsregeln wurden nicht verändert. 600 JavaScript-Tests, 175 Flutter-Tests und 21 Flutter-Tests im kopflosen Chrome bestanden. Die Dart-Analyse meldete 24 Hinweise außerhalb der geänderten Zeilen, keine Fehler oder Warnungen.
+
+**Pausenprüfung.** Je 123 Sekunden ohne eigene Tab-Eingriffe, danach vier schnelle Reloads und eine Geste. Beim Foto hatten 42 von 42 Reload-Aufnahmen Bildinhalt, beim Video 48 von 48. Die jeweils ersten Aufnahmen lagen beim Foto nach 632, 488, 528 und 413 ms vor, beim Video nach 447, 668, 429 und 450 ms. Das Video spielte weiter. Beim anschließenden Wechsel Foto → Video waren 0 von 43 Bildern schwarz, bei Video → Foto 0 von 42.
+
+**Grenze.** Der vorhandene Tab wurde direkt neu geladen. Der Zeitraum zwischen dem manuellen Tastendruck und der ersten Tab-Aufnahme ist damit nicht überprüft. Kein erzwungener macOS-Fensterwechsel, keine Bildschirmaufnahme, keine Prüfung in echtem Safari, mit fremdem Konto oder abgemeldet über die Oberfläche. Die Messung belegt den behobenen Kartenwechsel im getesteten Ablauf, keine allgemeine Fehlerfreiheit. Ausschließlich lokale Vorschau.

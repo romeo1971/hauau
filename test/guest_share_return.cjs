@@ -1330,6 +1330,7 @@ function visit(type, {head = false, sharedFailure, flutterMounted = false, withS
   vm.runInNewContext(cache + '\n' + homePreload + '\n'+prepare+'\n' + source, {
     countPorts:()=>ports.length,initialRoute:location.hash,holdInitialFeed:false,
     window, document, URL, Date:clock, Image:TestImage, AbortController, AbortSignal, crypto:{randomUUID:()=> railWorkers ? '10000000-0000-4000-8000-000000000001' : 'fresh'},
+    privateHomeAvatar:()=>window.privateHomeAvatar?.(),
     Request:requestApi, Blob,
     warmHomeClip:prepareWarmClip?.(document.createElement, signedIn ? login : null),
     requestAnimationFrame:fn=>fn(),
@@ -1355,7 +1356,7 @@ function visit(type, {head = false, sharedFailure, flutterMounted = false, withS
     fetch:(url,options)=>options?.cache === 'force-cache' && fetchPhoto
       ? fetchPhoto(url) : Promise.resolve({ok:true,text:async()=>''}),
     performance:{now:()=>clock.now()-timeOrigin,timeOrigin,getEntriesByType:()=>[{type}]}, navigator:{onLine:true,vendor,userAgent,userAgentData,maxTouchPoints,serviceWorker},
-    location,
+    location:Object.assign(location,{origin:'https://example.test'}),
     MessageChannel:class {
       constructor() {
         this.port1 = {dedicated:true,postMessage:m=>sent.push(m),start(){},close(){}};
@@ -2862,6 +2863,48 @@ test('returning from My Avatars restores the visible Home photo watch without re
   }
 });
 
+test('visible public Home video can finish the same reload across late auth or a worker restart',()=>{
+  for (const change of ['live','late','restore','both','other','logout','route','selection','version',
+    'controller','hidden','private','closed','error','detached','changed-source','exit']) {
+    let notify,context,closed;
+    const controller={}, replies=[];
+    const serviceWorker={controller,addEventListener:(type,fn)=>{if(type==='message')notify=fn;}};
+    const v=visit('reload',{memberHome:true,storage:new Map(),vendor:'Google Inc.',
+      userAgentData:{platform:'macOS',mobile:false,brands:[{brand:'Chromium'},{brand:'Google Chrome'}]},
+      requestApi:{prototype:{isReloadNavigation:false}},serviceWorker});
+    v.window.hauauHeroMedia={watch(...args){context=args[8];},reveal(){}};
+    const ready=change==='live'||change==='restore';
+    if(ready)v.window.hauauAvatarViewer=()=>v.login;
+    v.confirm(confirmed);
+    assert.ok(context && v.video.isConnected);
+    const restore=change==='restore'||change==='both';
+    const checks=()=>v.sent.filter(m=>m.type==='guestReload');
+    notify({source:controller,data:{type:'home-reload',restore,context:restore?undefined:context,requireReload:false},
+      ports:[{postMessage:value=>replies.push(value),close(){},start(){},addEventListener(_,fn){closed=fn;}}]});
+    assert.equal(checks().length,Number(ready),change);
+    assert.deepEqual(replies,[],change);
+    if(change==='other')v.window.hauauAvatarViewer=()=>'other';
+    else v.window.hauauAvatarViewer=()=>change==='logout'?null:v.login;
+    if(change==='route')v.location.hash='#/avatar-list';
+    if(change==='selection')v.window.hauauMarkVisibleHomePage('hauau.home.private.'+v.login,'another');
+    if(change==='controller')serviceWorker.controller={};
+    if(change==='private')v.window.privateHomeAvatar=()=>'protected';
+    if(change==='version')v.confirm({...confirmed,version:3,revision:'10:0'});
+    if(change==='hidden')v.document.hidden=true;
+    if(change==='closed')closed();
+    if(change==='error')v.video.error={};
+    if(change==='detached')v.video.isConnected=false;
+    if(change==='changed-source')v.video.dataset.source='different';
+    if(change==='exit')v.events.pagehide({persisted:false});
+    v.events['hauau-avatar-viewer']?.({});
+    v.events['hauau-avatar-viewer']?.({});
+    const accepted=ready||change==='late'||change==='both';
+    assert.equal(checks().length,Number(accepted),change);
+    if(accepted)assert.equal(checks()[0].photoOnly,false);
+    assert.deepEqual(replies,accepted||change==='closed'?[]:[null],change);
+  }
+});
+
 test('a second embedded photo reload can finish a pending viewer check only for its original visit',()=>{
   for(const change of ['confirmed','other','logout','route','controller','private','revision','hidden','exit']){
     const controller={}, replies=[];
@@ -4336,6 +4379,80 @@ test('a late head pong starts no second read and a stale frame never starts a pr
   }
 });
 
+test('Mac Chromium Home waits for the selected photo to decode and drops late results',async()=>{
+  const project=binding.options.projectId;
+  const account=JSON.stringify({project,uid:'viewer',login:1});
+  const name='hauau.playback.v1.'+JSON.stringify([project,'/home',account]);
+  const photo='https://example.test/selected.jpg';
+  const card={id:row.id,isPublic:true,avatarImageUrl:photo};
+  const state={...confirmed,active:{page:{items:[card]}}};
+  const media={id:row.id,photos:true,photo,account,revision:state.revision};
+  const saved={...state,media,account,until:Date.now()+60000};
+  for(const mode of ['same','replaced','failed','otherLogin']){
+    let finish,decoded,reads=0;
+    const v=visit('reload',{memberHome:true,storage:new Map([[name,JSON.stringify(saved)]]),
+      vendor:'Google Inc.',userAgentData:{platform:'macOS',mobile:false,brands:[{brand:'Chromium'}]},
+      requestApi:{prototype:{isReloadNavigation:false}},fetchPhoto:async()=>{
+        reads++;
+        return {ok:true,blob:async()=>new Blob(['selected photo'])};
+      }});
+    // Each visit has its own Image class. Dimensions and complete can
+    // already be set when the detached decoder has not finished yet.
+    Object.getPrototypeOf(v.img).decode=function(){
+      decoded=this;
+      return new Promise((resolve,reject)=>{finish=mode==='failed'?()=>reject(Error('decode')):resolve;});
+    };
+    v.confirm(state);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(decoded.complete,true);
+    assert.equal(v.panel.hidden,true);
+    v.confirm(state);
+    assert.equal(v.panel.hidden,true);
+    if(mode==='replaced')v.confirm({...state,version:3,revision:'10:0',
+      active:{page:{items:[{...card,avatarImageUrl:'replacement.jpg'}]}}});
+    if(mode==='failed')decoded.naturalWidth=0;
+    if(mode==='otherLogin')v.window.hauauAvatarViewer=()=>'other';
+    finish();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(reads,1);
+    if(mode==='same'){
+      assert.equal(v.img,decoded);
+      assert.equal(v.panel.hidden,false);
+    }else if(mode==='replaced')assert.equal(v.img.src,'replacement.jpg');
+    else assert.equal(v.panel.hidden,true);
+  }
+});
+
+test('Mac Chromium Home chooses one local video position even when metadata arrives late',()=>{
+  const account=JSON.stringify({project:binding.options.projectId,uid:'viewer',login:1});
+  const name='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'/home',account]);
+  const decoderUrl='blob:https://example.test/clip';
+  for(const ignored of [false,true]){
+    let now=1010,position=0,loaded;
+    const seeks=[];
+    const media={...checkpoint,account,decoderUrl,playingAt:1000,rate:1,duration:15};
+    const saved={...confirmed,account,until:61000,media};
+    const v=visit('reload',{memberHome:true,head:true,storage:new Map([[name,JSON.stringify(saved)]]),
+      clock:class extends Date {static now(){return now;}},vendor:'Google Inc.',
+      userAgentData:{platform:'macOS',mobile:false,brands:[{brand:'Chromium'}]},
+      requestApi:{prototype:{isReloadNavigation:false}},configureVideo(video){
+        video.readyState=0;
+        video.addEventListener=(type,fn)=>{if(type==='loadedmetadata')loaded=fn;};
+        Object.defineProperty(video,'currentTime',{get:()=>position,set:value=>{
+          seeks.push(value);
+          if(!ignored||video.readyState>0)position=value;
+        }});
+      }});
+    assert.equal(v.video.src,decoderUrl);
+    assert.equal(seeks.length,1);
+    now+=140;
+    v.video.readyState=1;
+    loaded();
+    assert.equal(seeks.length,ignored?2:1);
+    assert.equal(position,seeks[0]);
+  }
+});
+
 test('warm home decoder seeks once at metadata, using the running clock across a loop', () => {
   const account = 'member', objectUrl = 'blob:https://example.test/clip';
   const media = {...checkpoint, account, playingAt:1000, duration:15, rate:1, seconds:14.98, decoderUrl:objectUrl};
@@ -4392,10 +4509,12 @@ test('refresh resumes the public video on home and direct links without displayi
   }
 });
 
-test('Mac Safari Home checks startup and Flutter separately, with bounded retries for a black scene',async()=>{
-  for (const scene of ['brief','sustained','unreadable','offline']) {
+for(const engine of ['Safari','Chromium']) test('Mac '+engine+' Home checks startup and Flutter separately, with bounded retries for a black scene',async()=>{
+  for (const scene of ['brief','sustained','unreadable','offline','otherLogin','route']) {
     const v=visit('reload',{memberHome:true,storage:new Map(),
-      vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'});
+      ...(engine==='Safari' ? {vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'} :
+        {vendor:'Google Inc.',userAgentData:{platform:'macOS',mobile:false,brands:[{brand:'Chromium'}]},
+          requestApi:{prototype:{isReloadNavigation:false}}})});
     v.window.hauauAvatarViewer=()=>v.login;
     let level=0, shown=0, done=0, frame;
     const create=v.document.createElement;
@@ -4405,7 +4524,7 @@ test('Mac Safari Home checks startup and Flutter separately, with bounded retrie
         return {data:[level,level,level,255]};
       }
     })} : create(tag);
-    v.window.hauauHeroMedia={watch(){},localRanges:()=>true,reveal(){shown++;}};
+    v.window.hauauHeroMedia={watch(){},localRanges:()=>engine==='Safari',reveal(){shown++;}};
     v.confirm(confirmed);
     const video=v.video;
     video.onplaying();
@@ -4418,6 +4537,15 @@ test('Mac Safari Home checks startup and Flutter separately, with bounded retrie
       if(scene==='offline'){
         v.events.offline();
         assert.equal(v.timers.has(retry),false);
+        continue;
+      }
+      if(scene==='otherLogin'||scene==='route'){
+        if(scene==='route')v.location.hash='#/avatar-list';
+        else v.window.hauauAvatarViewer=()=>'other';
+        level=110;
+        retry();
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(shown,0);
         continue;
       }
       for(let i=0;i<3 && !shown;i++){
@@ -5543,7 +5671,9 @@ test('a late worker URL failure uses the confirmed bytes once before retrying HT
 });
 
 test('only the live worker can start the detached decoder before the directory reply', () => {
-  for (const options of [{memberHome:true},{directAvatar:true},{}]) {
+  for (const options of [{memberHome:true},{directAvatar:true},{},
+    {memberHome:true,vendor:'Google Inc.',requestApi:{prototype:{isReloadNavigation:false}},
+      userAgentData:{platform:'macOS',mobile:false,brands:[{brand:'Chromium'}]}}]) {
     const scope = options.memberHome ? '/home' : options.directAvatar ? row.id : '';
     const account = scope ? JSON.stringify({project:binding.options.projectId,uid:'viewer',login:1}) : null;
     const name = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,account]);
@@ -5554,6 +5684,7 @@ test('only the live worker can start the detached decoder before the directory r
       let candidate;
       const v = visit('reload',{...options,storage,sharedFailure:'silent',prepareWarmClip(create,login) {
         candidate = create('video');
+        if (options.userAgentData) candidate.readyState=0;
         return {video:candidate,login,id:row.id,url:row.feedVideoUrl,revision:saved.revision,objectUrl,seconds:checkpoint.seconds};
       }});
       const port = v.ports[0];
@@ -5563,6 +5694,10 @@ test('only the live worker can start the detached decoder before the directory r
       assert.equal(candidate.src,undefined);
       port.onmessage({data:{type:'pong',decoderUrl:live ? objectUrl : undefined}});
       assert.equal(candidate.src,live ? objectUrl : undefined);
+      if (options.userAgentData) {
+        assert.equal(candidate.currentTime,live ? checkpoint.seconds : 0);
+        candidate.readyState=4;
+      }
       const current = live ? objectUrl : 'blob:https://example.test/new';
       v.confirm({...confirmed,clipObjectUrl:current,clipBytes:new Blob(['clip'])});
       const player = v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl,scope);
@@ -7032,6 +7167,44 @@ test('after a build change the first Home rail uses the selected public card’s
   edited.window.hauauAvatarViewer = () => edited.login;
   edited.confirm({...state,active:{page:{items:[{...row,publicationEpoch:7},other]}}});
   assert.equal(edited.panel.rail.querySelector('[data-panel-paint=rail]').state.hearts,undefined);
+});
+
+test('Mac Chromium Home warms the confirmed neighboring photo original once before selection',async()=>{
+  const url='https://example.test/park.jpg';
+  const neighbor={id:'park',isPublic:true,avatarImageUrl:url,publicationEpoch:7};
+  const page=(item,revision=confirmed.revision)=>({...confirmed,revision,active:{page:{items:[row,item]}}});
+  for(const mode of ['same','cachedPortrait','private','revision','otherLogin','epoch','noStore','video']){
+    const v=visit('reload',{memberHome:true,storage:new Map(),vendor:'Google Inc.',
+      userAgentData:{platform:'macOS',mobile:false,brands:[{brand:'Chromium'}]},
+      requestApi:{prototype:{isReloadNavigation:false}},fetchPhoto:async source=>{
+        reads.push(source);
+        return {ok:true,headers:new Headers({'cache-control':mode==='noStore'?'no-store':'public'}),
+          blob:async()=>new Blob(['original'])};
+      }});
+    const reads=[];
+    const item={...neighbor,isPublic:mode!=='private',
+      ...(mode==='video'?{hasFeedVideo:true,feedVideoUrl:'https://example.test/v.mp4'}:{})};
+    if(mode!=='same')v.window.hauauPrepareOwnerPortrait=async()=> 'data:image/webp;base64,cGFyaw==';
+    const original=()=>v.window.hauauGuestPoster(url,false,'/home');
+    assert.equal(original(),url);
+    v.confirm(page(item));
+    await v.window.hauauPrepareGuestPhoto(item.id,url);
+    await new Promise(resolve=>setImmediate(resolve));
+    const expected=mode!=='private'&&mode!=='video';
+    assert.deepEqual(reads,expected?[url]:[],mode);
+    if(!expected||mode==='noStore'){assert.equal(original(),url);continue;}
+    const source=original();
+    assert.match(source,/^blob:/,mode);
+    if(mode==='otherLogin')v.window.hauauAvatarViewer=()=>'other';
+    if(mode==='epoch')v.confirm(page({...item,publicationEpoch:8}));
+    if(mode==='revision')v.confirm(page({...item,isPublic:false},'10:0'));
+    if(mode==='same'||mode==='cachedPortrait'){
+      v.confirm({...page(item),selected:item.id});
+      assert.equal(original(),source);
+      assert.deepEqual(reads,[url]);
+    }else assert.notEqual(original(),source,mode);
+    v.events.pagehide({persisted:false});
+  }
 });
 
 test('a WebKit Home reload reuses small public neighbor portraits only for the confirmed card edition', async () => {

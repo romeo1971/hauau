@@ -244,7 +244,7 @@ const avatarPlayback = (() => {
   }
   // Decode the original offscreen. Only the directory reader may put it on
   // the card, after it has verified the current public edition.
-  function preparePhoto(id,revision,url) {
+  function preparePhoto(id,revision,url,waitForDecode = false) {
     const entry = {id,revision,url};
     entry.ready = (async () => {
       try {
@@ -257,11 +257,20 @@ const avatarPlayback = (() => {
         if (entry.discarded) return;
         entry.source = url;
       }
-      const image = entry.image = new Image();
+      const image = new Image();
       image.alt = '';
       image.decoding = 'sync';
       image.src = entry.source;
-      image.decode().catch(() => {});
+      const decoded = image.decode().catch(() => {});
+      if (waitForDecode) {
+        // Keep the blob available to Flutter while the detached image
+        // decodes. A discarded edition cannot signal the next reader.
+        entry.decoding = true;
+        await decoded;
+        if (entry.discarded) return;
+        entry.decoding = false;
+      }
+      entry.image = image;
       entry.onReady?.();
     })();
     return entry;

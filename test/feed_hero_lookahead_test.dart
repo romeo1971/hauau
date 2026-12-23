@@ -85,6 +85,18 @@ void main() {
       'imageUrls': ['first'],
     });
     expect(home.needsGalleryPhoto(photo, photos: false), isTrue);
+    expect(home.matchesHomePhoto(photo, 'first'), isTrue);
+    expect(home.matchesHomePhoto(photo, 'second'), isFalse);
+    expect(home.matchesHomePhoto(row, 'portrait'), isFalse);
+    expect(guest.matchesHomePhoto(photo, 'first'), isFalse);
+    expect(
+      home.matchesHomePhoto(photo.copyWith(isPublic: false), 'first'),
+      isFalse,
+    );
+    expect(
+      home.matchesHomePhoto(photo.copyWith(avatarImageUrl: 'new'), 'first'),
+      isFalse,
+    );
   });
 
   testWidgets(

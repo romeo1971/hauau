@@ -211,17 +211,18 @@
   });
   if (typeof avatarPlayback !== 'undefined' && avatarPlayback.macChromium) {
     // An idle worker can lose its in-memory watch without a controllerchange.
-    // Re-send only the current photo visit, never image bytes or a grant.
-    const announcePhoto = () => {
-      if (current?.homePhoto && !document.hidden && location.hash === '#/home' &&
+    // Re-send the current Home registration, never a grant.
+    const announceHome = () => {
+      if (current?.context && current.owner?.startsWith('guest//home/') &&
+          (current.homePhoto || current.url) && !document.hidden && location.hash === '#/home' &&
           !window.privateHomeAvatar?.()) tellWorker();
     };
-    document.addEventListener?.('visibilitychange',announcePhoto);
+    document.addEventListener?.('visibilitychange',announceHome);
     // Returning from another window need not change document.visibilityState.
-    window.addEventListener?.('focus',announcePhoto);
+    window.addEventListener?.('focus',announceHome);
     window.navigation?.addEventListener?.('navigate',event => {
       if (event.navigationType === 'reload' && !event.defaultPrevented &&
-          event.destination.url === location.href) announcePhoto();
+          event.destination.url === location.href) announceHome();
     });
   }
   workers?.addEventListener('message', ({source, data}) => {
@@ -276,7 +277,7 @@
             if (photo && avatarPlayback.macChromium && control() && avatarPlayback.matchesHomePhoto?.(id,viewer,saved) &&
                 (!['hauau.de','www.hauau.de'].includes(location.hostname) ||
                   localStorage.getItem('flutter.web_password_verified') === 'true')) {
-              homePhoto = avatarPlayback.preparePhoto(media.id,saved.revision,media.photo);
+              homePhoto = avatarPlayback.preparePhoto(media.id,saved.revision,media.photo,true);
             }
           }
         }

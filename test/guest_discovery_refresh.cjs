@@ -1628,6 +1628,57 @@ test('Mac Safari Home delivers the first authorized page before blocking SDK imp
   await tab.send({type:'close',abandon:true});
 });
 
+test('only an actual Home publication check signals progress to its own reload',async()=>{
+  for(const photoOnly of [true,false]){
+    const card={...row('A'),...(!photoOnly && {hasFeedVideo:true,feedVideoUrl:'https://example.test/a.mp4'})};
+    const saved={revision:'12:0',pivot:'pivot',selected:'A',account:'member',until:Date.now()+60000,
+      active:{cursor:'',page:{items:[card]}},
+      media:{account:'member',id:'A',photos:photoOnly,revision:'12:0',
+        ...(photoOnly ? {photo:card.avatarImageUrl} : {video:card.feedVideoUrl})}};
+    let release,checks=0,now=Date.now();
+    const page={revision:'12:0',items:[card]};
+    const w=worker(()=>++checks===1 ? page : new Promise(resolve=>{release=resolve;}),
+      '&home=home-reload-v13&checkpointVersion=1',undefined,undefined,{Date:{now:()=>now}});
+    const opts={account:'member',homeReload:true,...(photoOnly ? {photoAvatar:'A'} :
+      {reloadClip:{id:'A',url:card.feedVideoUrl}})};
+    const first=w.open(saved,opts);
+    await flush();
+    w.revision(12);
+    await flush();
+    const replies=[];
+    const message={type:'guestReload',ticket:'one',id:'A',account:'member',photoOnly,
+      version:first.ready().version,reply:{postMessage:value=>replies.push(value?.type ?? null),close(){}}};
+    await first.send({...message,account:'other'});
+    assert.deepEqual(replies,[null]);
+    replies.length=0;
+    const navigationStart=now;
+    const pending=first.send(message);
+    await flush();
+    try {assert.deepEqual(replies,['home-check']);}
+    finally {
+      // The response can take longer than the old navigation deadline.
+      // It still belongs to this one reload, never to the next reader.
+      now+=1500;
+      release?.(page);
+    }
+    await pending;
+    assert.deepEqual(replies,['home-check',null]);
+    const next=w.open(saved,{...opts,navigationStart,ticket:'one'});
+    await flush();
+    assert.equal(next.ready()?.selected,'A');
+    assert.equal(checks,2);
+    const repeat=w.open(saved,{...opts,navigationStart,ticket:'one'});
+    await flush();
+    assert.equal(repeat.ready(),undefined);
+    assert.equal(checks,3);
+    release(page);
+    await flush();
+    await repeat.send({type:'close',abandon:true});
+    await first.send({type:'close',abandon:true});
+    await next.send({type:'close',abandon:true});
+  }
+});
+
 test('Home photo reload uses only its own public revision check once',async()=>{
   for (const change of ['none','ticket','photo','account','revoked','selection','revision']) {
     const card=row('A');

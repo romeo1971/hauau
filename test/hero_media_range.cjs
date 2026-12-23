@@ -168,9 +168,9 @@ function homePhotoReload() {
     self,URL,Blob,MessageChannel,AbortController,setTimeout,clearTimeout,fetch:async()=> 'document'
   });
   startWorker();
-  function reload(replacesClientId,real=true){
+  function reload(replacesClientId,real=true,signal){
     let response;
-    handlers.fetch({request:{mode:'navigate',url:scope,isReloadNavigation:real,destination:'document'},
+    handlers.fetch({request:{mode:'navigate',url:scope,isReloadNavigation:real,destination:'document',signal},
       replacesClientId,respondWith:p=>{response=p;}});
     return response;
   }
@@ -202,6 +202,44 @@ test('after sleep only the exact outgoing visible Home tab can recover a Mac Chr
   assert.deepEqual(messages,[['home-reload',undefined,true]]);
 });
 
+test('a live Home check keeps the old document through the first attempt, never through an abort',async()=>{
+  await Promise.all(['active','cancel','silent'].map(async kind=>{
+    const {client,reload}=homePhotoReload();
+    const abort=new AbortController();
+    let reply,done=false;
+    client.postMessage=(data,[port])=>{
+      reply=port;
+      if(kind!=='silent')port.postMessage({type:'home-check',started:Date.now()});
+    };
+    const result=reload('active',true,abort.signal).then(value=>{done=true;return value;});
+    try {
+      await new Promise(resolve=>setTimeout(resolve,80));
+      if(kind==='cancel')abort.abort();
+      await new Promise(resolve=>setTimeout(resolve,510));
+      assert.equal(done,kind==='silent'||kind==='cancel',kind);
+      reply.postMessage(null);
+      assert.equal(await result,'document');
+    } finally {abort.abort();reply?.close();}
+  }));
+});
+
+test('visible Home video can verify its own reload without keyboard focus',async()=>{
+  for(const branded of [false,true]){
+    const {self,client,messages,handlers,reload}=homePhotoReload();
+    if(branded)self.navigator.userAgentData.brands.push({brand:'Google Chrome'});
+    const watch={type:'hero-watch',bucket:'demo',owner:'guest//home/1/A',homeReload:true,context:'visit',
+      url:'https://firebasestorage.googleapis.com/v0/b/demo/o/hero'};
+    handlers.message({source:client,data:watch});
+    await reload('active');
+    await reload('');
+    await reload('other');
+    await reload('active',false);
+    client.visibilityState='hidden';
+    await reload('active');
+    assert.deepEqual(messages,Array(2).fill(['home-reload','visit',false]));
+  }
+});
+
 test('a branded Mac Chromium window keeps its Home photo preflight after losing focus',async()=>{
   for(const brand of ['Google Chrome','Opera']){
     const {scope,client,messages,self,handlers,windows,reload}=homePhotoReload();
@@ -228,10 +266,11 @@ test('a branded Mac Chromium window keeps its Home photo preflight after losing 
     windows.pop();
     client.visibilityState='hidden';
     await reload('active');
+    assert.deepEqual(messages,Array(2).fill(['home-reload','visit',false]));
     client.visibilityState='visible';
     handlers.message({source:client,data:{...watch,url:'https://firebasestorage.googleapis.com/v0/b/demo/o/hero'}});
     await reload('active');
-    assert.deepEqual(messages,Array(2).fill(['home-reload','visit',false]));
+    assert.deepEqual(messages,Array(3).fill(['home-reload','visit',false]));
   }
 });
 
@@ -247,13 +286,16 @@ test('a registered visible Mac Home photo survives repeated reloads without keyb
   await reload('other');
   client.visibilityState='hidden';
   await reload('active');
+  assert.deepEqual(messages,[],'no other tab or hidden view can request a check');
   client.visibilityState='visible';
   const url='https://firebasestorage.googleapis.com/v0/b/demo/o/hero';
   handlers.message({source:client,data:{...watch,url}});
   await reload('active');
+  assert.deepEqual(messages,[['home-reload','visit',false]]);
+  messages.length=0;
   handlers.message({source:client,data:{...watch,url,owner:'guest//1/A',homeReload:false}});
   await reload('active');
-  assert.deepEqual(messages,[],'no other tab, hidden view, video or guest inherits the photo exception');
+  assert.deepEqual(messages,[],'a guest cannot inherit the Home exception');
 });
 
 test('after worker sleep a real reload can reidentify its visible Home photo without a replacement id',async()=>{
@@ -304,6 +346,15 @@ test('after worker sleep a real reload can reidentify its visible Home photo wit
   events.focus();
   events.navigate?.(nav);
   assert.equal(reload(),undefined,'a released selection cannot be revived');
+  const url='https://firebasestorage.googleapis.com/v0/b/demo/o/hero';
+  window.hauauHeroMedia.watch(owner,url,()=>{},false,false,false,null,null,'video');
+  for (const notify of [events.focus,events.visibilitychange,()=>events.navigate(nav)]) {
+    startWorker();
+    notify();
+    assert.equal(await reload(),'document');
+    assert.deepEqual(messages.at(-1),['home-reload','video',false]);
+  }
+  assert.equal(messages.length,6);
 });
 
 function galleryHandoff() {

@@ -4,6 +4,8 @@ const sdk = new URL(location.href).searchParams.get('sdk');
 const target = new URL(location.href).searchParams.get('avatar');
 const memberHome = new URL(location.href).searchParams.has('home');
 const homeProtocol = new URL(location.href).searchParams.get('home');
+const homePhotoCheck = homeProtocol === 'home-reload-v12' || homeProtocol === 'home-reload-v13';
+const homeReloadCheck = homePhotoCheck || homeProtocol === 'home-reload-v11';
 const safariWindow = ['home-safari-v13','home-safari-v14','home-safari-v15'].includes(homeProtocol);
 const restorePrefix = row => homeProtocol === 'home-safari-v15' &&
   typeof row?.mediaVersion === 'string' && !!row.mediaVersion.trim();
@@ -646,7 +648,7 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
   const firstGuest = coldExplore && discovery && !account && !saved?.active;
   // A private neighbour must not block a public Home checkpoint on synchronous
   // SDK imports. Only the server-confirmed public projection can start playback.
-  const macHome = safariWindow || ['home-safari-v12','home-reload-v11','home-reload-v12'].includes(homeProtocol);
+  const macHome = safariWindow || homeProtocol === 'home-safari-v12' || homeReloadCheck;
   let firstPage;
   const safariHomeCheck = macHome && !target && account && saved?.account === account &&
     saved.pivot && candidate?.isPublic === true && checkpointPage();
@@ -957,9 +959,9 @@ function connect(port) {
       if (data.type === 'guestReload') {
         const {ticket,id,reply} = data;
         try {
-          const photoOnly = homeProtocol === 'home-reload-v12' && data.photoOnly === true;
+          const photoOnly = homePhotoCheck && data.photoOnly === true;
           const eligible = discovery && account === null ||
-            (['home-reload-v11','home-reload-v12'].includes(homeProtocol) && !target && account && account === data.account);
+            (homeReloadCheck && !target && account && account === data.account);
           if (!eligible || !port.opened || !verifyRows || !ticket ||
               !revision || version !== data.version || selected !== id ||
               !activePage()?.page.items.some(row=>row.id === id && row.isPublic === true &&
@@ -969,10 +971,12 @@ function connect(port) {
           else checkUntilLive?.();
           if (!revisionCheck?.attempt) return;
           const check = reloadCheck = {ticket,id,version,started,photoOnly};
+          // Acknowledge only a live attempt. This does not confirm the ticket.
+          if (homeProtocol === 'home-reload-v13') reply.postMessage({type:'home-check',started});
           // A failed attempt can wait for a later retry. Do not retain the
           // navigation port across retries or authorize from a failed read.
           await revisionCheck.attempt;
-          if (!revisionCheck && !terminal && version === check.version && selected === id) {
+          if (reloadCheck === check && !revisionCheck && !terminal && version === check.version && selected === id) {
             check.confirmed = Date.now();
           }
         } finally {
@@ -1000,7 +1004,7 @@ function connect(port) {
           return closePort(port,{abandon:true});
         }
         port.opened = true;
-        port.homePoster = ['home-safari-v14','home-safari-v15','home-reload-v11','home-reload-v12'].includes(homeProtocol) &&
+        port.homePoster = (homeReloadCheck || ['home-safari-v14','home-safari-v15'].includes(homeProtocol)) &&
           data.homeReload && !!account && !data.photoAvatar;
         if (memberHome && data.homeReload && account && data.saved?.account === account &&
             data.saved.revision && data.saved.selected) {

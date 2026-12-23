@@ -932,7 +932,9 @@
           objectUrl:media.decoderUrl, seconds:media.seconds};
         if (earlyReader && !earlyReader.dedicated) earlyReader.warm = warm;
         video.addEventListener('loadedmetadata', () => {
-          warm.seconds = homePlaybackSeconds(media);
+          // A confirmed decoder may already be seeking. Retargeting it at
+          // metadata discards that first frame if metadata was slow.
+          warm.seconds = warm.startSeconds ?? homePlaybackSeconds(media);
           if (Math.abs(video.currentTime - warm.seconds) > .035 || !Number.isFinite(video.currentTime)) video.currentTime = warm.seconds;
           video.play().catch(() => {});
         }, {once:true});

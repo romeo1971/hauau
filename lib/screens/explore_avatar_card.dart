@@ -467,9 +467,18 @@ extension _ExploreAvatarCard on ExploreScreenState {
                           fit: BoxFit.cover,
                           frameBuilder: (context, child, frame, synchronous) {
                             if (frame == null && !synchronous) {
-                              // Keep the original in the same Image during a
-                              // source handoff. Portraits belong to list slots.
                               if (discovery != null && photos && !guestFeed) {
+                                // The next card can be on screen before its
+                                // original has a frame. Keep the same Image
+                                // mounted and use its matching rail preview.
+                                if (desktopHome &&
+                                    !photoStart &&
+                                    discovery.matchesHomePhoto(
+                                      avatar,
+                                      imageUrl,
+                                    )) {
+                                  return placeholder();
+                                }
                                 return child;
                               }
                               return placeholder();

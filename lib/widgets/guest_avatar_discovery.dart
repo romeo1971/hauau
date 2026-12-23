@@ -144,6 +144,15 @@ class GuestAvatarDiscovery {
       !row.hasFeedVideo ||
       liveVoiceChat;
 
+  // Only the very same photo can bridge the first decode on a Home swipe.
+  // A portrait must never replace a different slide or a playing video.
+  bool matchesHomePhoto(AvatarData row, String selected) =>
+      memberHome &&
+      row.isPublic == true &&
+      !row.hasFeedVideo &&
+      selected.isNotEmpty &&
+      row.setupPhotoUrl == selected;
+
   NetworkImage fullPhoto(String url) {
     final original = NetworkImage(url);
     // The worker can supply a blob after Flutter has already decoded the URL.
