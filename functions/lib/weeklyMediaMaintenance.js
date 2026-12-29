@@ -42,16 +42,27 @@ const statePath = 'maintenanceJobs/weeklyMedia';
 const region = functions.region('us-central1');
 async function repairAvatar(avatar) {
     const rows = await (0, mediaMaintenance_1.mediaDocuments)(avatar);
-    await (0, mediaMaintenance_1.repairDocumentThumbs)(avatar, admin.storage().bucket(), rows);
+    const bucket = admin.storage().bucket();
+    await (0, mediaMaintenance_1.repairDocumentThumbs)(avatar, bucket, rows);
+    let failure;
     for (const row of rows) {
+        if (row.ref.parent.id === 'images') {
+            try {
+                await (0, mediaMaintenance_1.repairImageThumbnail)(row, bucket);
+            }
+            catch (error) {
+                failure = error;
+            }
+            continue;
+        }
         const url = row.get('url');
         if (typeof url !== 'string' || !url || row.get('thumbUrl'))
             continue;
-        if (row.ref.parent.id === 'images')
-            await (0, mediaMaintenance_1.updateUnchanged)(row, { thumbUrl: url });
         if (row.ref.parent.id === 'audios')
             await (0, audioWaveform_1.applyAudioThumbnail)(row, url, 16 / 9);
     }
+    if (failure)
+        throw failure;
 }
 // The run document is also the durable page cursor. A retried event can advance
 // only the version it read. Repairs themselves compare the source version.

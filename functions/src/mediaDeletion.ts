@@ -1,5 +1,5 @@
 import { Bucket, File, FileMetadata } from '@google-cloud/storage';
-import { DocumentData, DocumentReference, DocumentSnapshot, FieldPath, FieldValue, Firestore, QueryDocumentSnapshot, QuerySnapshot, Timestamp, Transaction } from 'firebase-admin/firestore';
+import { DocumentData, DocumentReference, DocumentSnapshot, FieldPath, FieldValue, Firestore, Timestamp, Transaction } from 'firebase-admin/firestore';
 import { releaseMediaFiles } from './mediaFileRelease';
 import { offerPreviewPath } from './mediaPricing';
 import { inspectStoredTrack, maxSingleMs } from './trackDuration';
@@ -100,12 +100,14 @@ function profilePaths(profile: DocumentData, bucket: string) {
   return urls.map(url => storageObjectPath(url, bucket)).filter((p): p is string => !!p);
 }
 
-async function fileReferences(avatar: DocumentReference, bucket: string, tx: Transaction, includeHistory = true) {
+async function fileReferences(avatar: DocumentReference, bucket: string, tx: Transaction, includeHistory = true,
+    removingText = false) {
   const [owners, profile, playlists] = await Promise.all([
     inventory(avatar, tx), tx.get(avatar),
     tx.get(avatar.collection('playlists').select('coverImageUrl', 'coverThumbUrl')),
   ]);
-  const paths = new Set(profilePaths(profile.data() ?? {}, bucket));
+  const data = profile.data() ?? {};
+  const paths = new Set(profilePaths(removingText ? {...data, textFileUrls:[]} : data, bucket));
   for (const owner of owners) {
     for (const path of ownedPaths(owner.data, bucket, includeHistory)) paths.add(path);
   }
@@ -145,14 +147,94 @@ async function historicalPurchases(avatar: DocumentReference, bucket: string, so
   }
 }
 
+// Only the selected profile's text link is being removed. Another avatar,
+// a legacy mirror, a gallery entry or a purchase may still need the bytes.
+export async function releaseMemoryFile(avatar:DocumentReference, uid:string, bucket:Bucket,
+    path:string, metadata:FileMetadata|null, source:DocumentReference, epoch:number) {
+  const db=avatar.firestore;
+  const available=()=>db.runTransaction(async tx=>{
+    const keep=new Set<string>();
+    const [current, marker]=await tx.getAll(avatar,source);
+    if(current.get('userId')!==uid || !marker.get('revoked') || marker.get('removalEpoch')!==epoch) return keep;
+    if(!(await tx.get(db.collection('mediaLibraryDeliveries').where('path','==',path).limit(1))).empty)return keep;
+    const [owned,legacy]=await Promise.all([
+      tx.get(avatar.parent.where('userId','==',uid).select('textFileUrls')),
+      tx.get(db.collection('users').doc(uid).collection('avatars').select('textFileUrls')),
+    ]);
+    const profiles=[...owned.docs,...legacy.docs];
+    if(profiles.some(other=>other.ref.path!==avatar.path && profilePaths(other.data(),bucket.name).includes(path)))return keep;
+    const candidate=new Set([path]);
+    for(const other of profiles){
+      const currentProfile=other.ref.path===avatar.path;
+      const refs=await fileReferences(other.ref,bucket.name,tx,true,currentProfile);
+      if(refs.paths.has(path) || (await historicalPurchases(other.ref,bucket.name,candidate,tx)).has(path))return keep;
+    }
+    return candidate;
+  },{readOnly:true});
+  const tags=metadata?.metadata;
+  const owned=(!tags?.storageOwner||tags.storageOwner===uid) && (!tags?.ownerUid||tags.ownerUid===uid) &&
+    (!tags?.avatarId||tags.avatarId===avatar.id);
+  await releaseMediaFiles(bucket,[source.path,'text'],owned && metadata ? [{name:path,metadata}] : [],
+    available,undefined,avatar,path.startsWith('users/')?uid:undefined);
+}
+
+// The avatar-upload form stores its files in the account prefix before the
+// avatar exists. Never sweep that prefix for an individual avatar deletion.
+export async function releaseAvatarUploads(avatar: DocumentSnapshot, bucket: Bucket) {
+  const uid=avatar.get('userId'), prefix='users/'+uid+'/uploads/';
+  const paths=new Set(profilePaths(avatar.data()!,bucket.name).filter(name=>
+    name.startsWith(prefix)&&/^(images|videos|texts|audio)\/[^/]+$/.test(name.slice(prefix.length))));
+  if(!paths.size)return;
+  const cutoff=avatar.get('uploadCutoff')??avatar.updateTime;
+  const versions=[];
+  for(const name of paths){
+    try{
+      const [metadata]=await bucket.file(name).getMetadata();
+      if(!metadata.generation||!(Date.parse(metadata.timeCreated||'')<=cutoff.toMillis()))continue;
+      const tags=metadata.metadata;
+      if(tags?.storageOwner&&tags.storageOwner!==uid||tags?.ownerUid&&tags.ownerUid!==uid||
+          tags?.avatarId&&tags.avatarId!==avatar.id)continue;
+      versions.push({name,metadata});
+    }catch(error){if(Number((error as {code?:number}).code)!==404)throw error;}
+  }
+  const db=avatar.ref.firestore;
+  const available=(names:string[])=>db.runTransaction(async tx=>{
+    const candidates=new Set(names);
+    for(const name of candidates){
+      if(!(await tx.get(db.collection('mediaLibraryDeliveries').where('path','==',name).limit(1))).empty)candidates.delete(name);
+    }
+    if(!candidates.size)return candidates;
+    const [siblings,legacy]=await Promise.all([
+      tx.get(avatar.ref.parent.where('userId','==',uid).select()),
+      tx.get(db.collection('users').doc(uid).collection('avatars').where('userId','==',uid).select()),
+    ]);
+    for(const row of [...siblings.docs,...legacy.docs]){
+      if(row.id===avatar.id)continue;
+      const references=await fileReferences(row.ref,bucket.name,tx);
+      for(const path of references.paths)candidates.delete(path);
+      if(!candidates.size)break;
+      for(const path of await historicalPurchases(row.ref,bucket.name,candidates,tx))candidates.delete(path);
+      if(!candidates.size)break;
+    }
+    return candidates;
+  },{readOnly:true});
+  await releaseMediaFiles(bucket,[avatar.ref.path,'profileUploads',uid],versions,available,undefined,avatar.ref,uid);
+}
+
 // A profile-only recording can share an old path with other media. Recheck
 // references around the version-specific release, including on redelivery.
-export async function releasePrivateRecording(job:DocumentSnapshot,bucket:Bucket) {
+export async function releasePrivateRecording(job:DocumentSnapshot,bucket:Bucket,backupsOnly=false) {
   const avatar=job.ref.parent.parent!, uid=job.get('ownerUid');
   const name=job.get('path'), generation=job.get('generation');
+  const upload=job.get('answerUpload');
   const legacy=name.startsWith('users/'+uid+'/uploads/audio/');
   const available=()=>avatar.firestore.runTransaction(async tx=>{
     const current=await tx.get(avatar);
+    if (upload) {
+      if (current.get('userId')!==uid) return new Set<string>([name]);
+      if (!(await tx.get(avatar.collection('preparedAudio').where('path','==',name).limit(1))).empty)
+        return new Set<string>();
+    }
     // Account erasure may have removed the avatar during release. Its absence
     // is not a new reference that should restore already deleted bytes.
     if (current.exists && current.get('userId')!==uid) return new Set<string>();
@@ -168,7 +250,7 @@ export async function releasePrivateRecording(job:DocumentSnapshot,bucket:Bucket
     return new Set<string>([name]);
   },{readOnly:true});
   const versions=[];
-  if ((await job.ref.get()).createTime?.isEqual(job.createTime!)) {
+  if (!backupsOnly && (await job.ref.get()).createTime?.isEqual(job.createTime!)) {
     try {
       const [metadata]=await bucket.file(name).getMetadata();
       if (String(metadata.generation)===generation && !metadata.metadata?.mediaId) versions.push({name,metadata});
@@ -176,7 +258,13 @@ export async function releasePrivateRecording(job:DocumentSnapshot,bucket:Bucket
       if (Number((error as {code?:number}).code)!==404) throw error;
     }
   }
-  await releaseMediaFiles(bucket,[job.ref.path,generation],versions,available);
+  // The generation is pinned *after* creation for refunds. The original event
+  // carries the upload nonce even if avatar erasure has since removed the job.
+  if (upload && generation) {
+    await releaseMediaFiles(bucket,[job.ref.path,generation],[],available,undefined,avatar);
+  }
+  const key=upload ? [job.ref.path,'refund',upload] : [job.ref.path,generation];
+  await releaseMediaFiles(bucket,key,versions,available,undefined,avatar,legacy ? uid : undefined);
 }
 
 async function cleanupFiles(
@@ -343,7 +431,7 @@ async function cleanupFiles(
   await releaseMediaFiles(bucket, [avatar.path, deletedDocument ? 'document' : 'object', removed.type || '', removed.docId, String(cutoff)],
     versions, releasable, async (name, generation, backup) => {
       if (isSource(name) || isVideoSource(name)) await reconcileRestoredOriginal(avatar, bucket, name, generation, backup);
-    });
+    },avatar);
 }
 
 async function reconcileRestoredOriginal(avatar: DocumentReference, bucket: Bucket, name: string, generation: string, backup: File) {
@@ -481,7 +569,7 @@ async function releaseEdits(avatar: DocumentReference, bucket: Bucket, files: Ed
     return allowed;
   }, {readOnly:true});
   await releaseMediaFiles(bucket, [avatar.path, ...event], files, available,
-    (name,generation,backup) => reconcileRestoredOriginal(avatar, bucket, name, generation, backup));
+    (name,generation,backup) => reconcileRestoredOriginal(avatar, bucket, name, generation, backup),avatar);
 }
 
 // React to the committed pointer change, including the poster-only write made
@@ -737,7 +825,7 @@ export async function cleanupRevisionJob(job: DocumentSnapshot, bucket: Bucket, 
     if (active.exists && !(active.get('state') === 'cancelled' && active.createTime?.isEqual(job.createTime!))) return new Set<string>();
     return new Set(names.filter(p => candidates.includes(p) && !references.has(p)));
   }, {readOnly: true});
-  await releaseMediaFiles(bucket, [job.ref.path, String(job.createTime?.toMillis()), 'revision'], versions, available);
+  await releaseMediaFiles(bucket, [job.ref.path, String(job.createTime?.toMillis()), 'revision'], versions, available,undefined,avatar);
 }
 
 
@@ -796,7 +884,7 @@ export async function cleanupCancelledGalleryUpload(job: DocumentSnapshot, bucke
     const {paths} = await fileReferences(avatar, bucket.name, tx);
     return new Set(names.filter(path => path === name && !paths.has(name)));
   }, {readOnly:true});
-  await releaseMediaFiles(bucket, [job.ref.path, String(job.createTime!.toMillis()), 'cancelled-upload'], versions, available);
+  await releaseMediaFiles(bucket, [job.ref.path, String(job.createTime!.toMillis()), 'cancelled-upload'], versions, available,undefined,avatar);
 }
 
 const uploadWindow = 10 * 24 * 3600 * 1000;
@@ -937,11 +1025,37 @@ export async function resolveAbandonedGalleryUpload(
 export async function reconcileGalleryUploads(db: Firestore, bucket: Bucket, now: number) {
   const query = db.collectionGroup('galleryUploads').where('state', 'in', ['pending','expired'])
     .orderBy(FieldPath.documentId()).limit(100);
-  let after: QueryDocumentSnapshot | undefined;
-  do {
-    const page: QuerySnapshot = await (after ? query.startAfter(after) : query).get();
-    if (page.empty) return;
-    for (const row of page.docs) await resolveAbandonedGalleryUpload(row, bucket, now);
-    after = page.size === 100 ? page.docs[page.size - 1] : undefined;
-  } while (after);
+  const checkpoint = db.collection('maintenance').doc('galleryUploads');
+  const previous = (await checkpoint.get()).get('afterPath');
+  const resume = typeof previous === 'string' && /^avatars\/[^/]+\/galleryUploads\/[^/]+$/.test(previous)
+    ? previous : null;
+  const deadline = Date.now() + 420_000;
+  let failures = 0;
+  let after: string | null = resume;
+  // Resume beyond a timed-out object, then wrap once to retry earlier jobs.
+  // The marker is only a scan position. A failed reservation stays pending.
+  scan: for (const segment of resume ? [query, query.endAt(resume)] : [query]) {
+    while (true) {
+      const page = await (after ? segment.startAfter(after) : segment).get();
+      for (const row of page.docs) {
+        if (Date.now() >= deadline) {
+          await checkpoint.set({afterPath:after});
+          break scan;
+        }
+        after = row.ref.path;
+        if (row.createTime.toMillis() + uploadWindow > now) continue;
+        // Checkpoint before potentially slow Storage and audio processing.
+        await checkpoint.set({afterPath:after});
+        try {
+          await resolveAbandonedGalleryUpload(row, bucket, now);
+        } catch {
+          failures++;
+        }
+      }
+      if (page.size < 100) break;
+    }
+    after = null;
+    await checkpoint.set({afterPath:null});
+  }
+  if (failures) throw Error(`Gallery uploads pending retry: ${failures}`);
 }

@@ -8,6 +8,7 @@ import { getConfig } from './config';
 
 export interface TTSRequest {
   text: string;
+  audioEncoding?: 'LINEAR16' | 'MP3';
   languageCode?: string;
   ssmlGender?: 'NEUTRAL' | 'MALE' | 'FEMALE';
 }
@@ -27,6 +28,7 @@ export interface TTSResponse {
 export async function generateSpeech(request: TTSRequest): Promise<TTSResponse> {
   const config = await getConfig();
   const client = new TextToSpeechClient();
+  const audioEncoding = request.audioEncoding ?? 'LINEAR16';
 
   try {
 
@@ -44,7 +46,7 @@ export async function generateSpeech(request: TTSRequest): Promise<TTSResponse> 
           },
       audioConfig: {
         // Für Lipsync/Vertex: LINEAR16 (PCM, 24 kHz)
-        audioEncoding: 'LINEAR16' as const,
+        audioEncoding,
         sampleRateHertz: 24000,
         speakingRate: 1.0,
         pitch: 0.0,
@@ -55,10 +57,13 @@ export async function generateSpeech(request: TTSRequest): Promise<TTSResponse> 
     const tryCustom = !!config.customVoiceName && !config.customVoiceName.includes('default-voice');
     let response;
     try {
-      [response] = await client.synthesizeSpeech(buildReq(tryCustom));
+      // The SDK treats synthesis as idempotent. A lost response can still be billed.
+      [response] = await client.synthesizeSpeech(buildReq(tryCustom), {retry: null});
     } catch (e) {
-      console.warn('Custom Voice fehlgeschlagen, wechsle auf Standardstimme');
-      [response] = await client.synthesizeSpeech(buildReq(false));
+      const code = (e as {code?: unknown} | null)?.code;
+      if (!tryCustom || typeof code !== 'number' || ![3, 5, 7, 400, 403, 404, 422].includes(code)) throw e;
+      console.warn('Custom Voice abgelehnt, wechsle auf Standardstimme');
+      [response] = await client.synthesizeSpeech(buildReq(false), {retry: null});
     }
     
     if (!response.audioContent) {
@@ -72,7 +77,7 @@ export async function generateSpeech(request: TTSRequest): Promise<TTSResponse> 
     return {
       audioContent: audioBuffer,
       audioConfig: {
-        audioEncoding: 'LINEAR16',
+        audioEncoding,
         sampleRateHertz: 24000,
       },
     };

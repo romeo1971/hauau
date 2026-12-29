@@ -34,10 +34,7 @@ class UserMessageBubble extends StatelessWidget {
           constraints: BoxConstraints(
             maxWidth: AppLayout.contentWidth(context) * 0.75,
           ),
-          padding: const EdgeInsets.symmetric(
-            horizontal: 8,
-            vertical: 5,
-          ),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
           decoration: BoxDecoration(
             gradient: const LinearGradient(
               colors: [
@@ -73,7 +70,7 @@ class UserMessageBubble extends StatelessWidget {
                   ),
                 ),
               ),
-              
+
               // Timestamp (rechts unten, halbe Höhe letzte Zeile)
               Positioned(
                 right: 0,
@@ -89,7 +86,7 @@ class UserMessageBubble extends StatelessWidget {
             ],
           ),
         ),
-        
+
         // Highlight Icon (unter der Blase)
         if (message.highlightIcon != null)
           Padding(
@@ -102,52 +99,55 @@ class UserMessageBubble extends StatelessWidget {
       ],
     );
 
-    return GestureDetector(
+    return ChatMessageActions(
       onLongPress: isMultiDeleteMode ? null : () => _showIconPicker(context),
-      onTap: isMultiDeleteMode ? () {
-        if (onSelectionToggle != null) onSelectionToggle!(message.messageId);
-      } : null,
+      onTap: isMultiDeleteMode
+          ? () => onSelectionToggle?.call(message.messageId)
+          : null,
       child: Padding(
-        padding: const EdgeInsets.only(
-          left: 64,
-          right: 8,
-          bottom: 4,
-        ),
-        child: isMultiDeleteMode ? Row(
-          mainAxisAlignment: MainAxisAlignment.end,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(child: bubbleWidget),
-            // Checkbox (WhatsApp-Style) - rechts
-            Padding(
-              padding: const EdgeInsets.only(left: 8, top: 8),
-              child: Container(
-                width: 24,
-                height: 24,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(
-                    color: isSelected ? Colors.transparent : Colors.grey,
-                    width: 2,
+        padding: const EdgeInsets.only(left: 64, right: 8, bottom: 4),
+        child: isMultiDeleteMode
+            ? Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(child: bubbleWidget),
+                  // Checkbox (WhatsApp-Style) - rechts
+                  Padding(
+                    padding: const EdgeInsets.only(left: 8, top: 8),
+                    child: Container(
+                      width: 24,
+                      height: 24,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: isSelected ? Colors.transparent : Colors.grey,
+                          width: 2,
+                        ),
+                        gradient: isSelected
+                            ? const LinearGradient(
+                                colors: [
+                                  Color(0xFFFF2EC8), // Magenta
+                                  Color(0xFF8AB4F8), // LightBlue
+                                ],
+                              )
+                            : null,
+                      ),
+                      child: isSelected
+                          ? const Icon(
+                              Icons.check,
+                              size: 16,
+                              color: Colors.white,
+                            )
+                          : null,
+                    ),
                   ),
-                  gradient: isSelected ? const LinearGradient(
-                    colors: [
-                      Color(0xFFFF2EC8), // Magenta
-                      Color(0xFF8AB4F8), // LightBlue
-                    ],
-                  ) : null,
-                ),
-                child: isSelected
-                  ? const Icon(Icons.check, size: 16, color: Colors.white)
-                  : null,
-              ),
-            ),
-          ],
-        ) : bubbleWidget,
+                ],
+              )
+            : bubbleWidget,
       ),
     );
   }
-
 
   String _formatTime(DateTime dt) {
     return '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';

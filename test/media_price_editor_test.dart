@@ -1,12 +1,15 @@
 import 'dart:async';
 
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:sunriza26/models/media_models.dart';
 import 'package:sunriza26/services/localization_service.dart';
+import 'package:sunriza26/services/media_purchase_service.dart';
 import 'package:sunriza26/widgets/media_price_editor.dart';
 import 'package:sunriza26/widgets/custom_price_field.dart';
+import 'package:sunriza26/widgets/media_credit_loss_dialog.dart';
 
 const standard = {'enabled': true, 'price': 4.0, 'currency': 'EUR'};
 const own = {'price': 2.0, 'currency': 'USD'};
@@ -120,6 +123,42 @@ Finder get switchPrice => find.descendant(
 );
 
 void main() {
+  test('credit coverage failure shows the localized buyer message', () {
+    final error = FirebaseFunctionsException(
+      code: 'failed-precondition',
+      details: const {'reason': 'credit_sale_unavailable'},
+      message: 'server fallback',
+    );
+    expect(mediaPurchaseError(error, _TestLabels()), 'creditsUnavailable');
+  });
+
+  test('the seller minimum only produces a loss from 1 through 6 credits', () {
+    for (final price in [null, 0, 1, 6, 7, 8]) {
+      expect(creditSaleLosesMoney(price), price == 1 || price == 6);
+    }
+  });
+
+  testWidgets(
+    'a free file reactivates a low euro price only after explicit consent',
+    (tester) async {
+      final fixture = Fixture(AvatarMediaType.audio, {
+        'isFree': true,
+        'price': 0.01,
+        'currency': 'EUR',
+      });
+      await fixture.mount(tester);
+      await tap(tester, find.text('free'));
+      await tap(tester, find.text('cancel'));
+      expect(fixture.writes, isEmpty);
+      await tap(tester, find.text('free'));
+      await tap(tester, find.text('acceptLoss'));
+      expect(fixture.writes, [
+        {'isFree': false},
+      ]);
+      expect(fixture.data['price'], .01);
+    },
+  );
+
   for (final type in AvatarMediaType.values) {
     testWidgets(
       'release metadata can be revised independently of the $type price',
@@ -241,6 +280,17 @@ void main() {
           credits.toString(),
         );
         await tap(tester, confirm);
+        if (credits < 7) {
+          expect(fixture.writes, isEmpty);
+          await tap(tester, find.text('cancel'));
+          expect(fixture.writes, isEmpty);
+          expect(
+            tester.widget<TextField>(alternate).controller!.text,
+            credits.toString(),
+          );
+          await tap(tester, confirm);
+          await tap(tester, find.text('acceptLoss'));
+        }
         expect(fixture.data['creditPriceEurCents'], credits);
         expect(fixture.data['price'], cash);
         await edit(tester);

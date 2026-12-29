@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -5,36 +7,67 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/localization_service.dart';
+import '../services/owner_start_session.dart';
 import '../web/web_helpers.dart' as web;
 import 'legal/contract_links.dart';
 
+Future<bool> _planDialog(
+  BuildContext context,
+  OwnerLogin owner,
+  WidgetBuilder builder,
+) async {
+  if (currentOwnerLogin() != owner) return false;
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final route = DialogRoute<bool>(
+    context: context,
+    themes: InheritedTheme.capture(from: context, to: navigator.context),
+    builder: (ctx) =>
+        currentOwnerLogin() == owner ? builder(ctx) : const SizedBox.shrink(),
+  );
+  final result = navigator.push(route);
+  void close() {
+    if (route.isActive) navigator.removeRoute(route, false);
+  }
+
+  final session = FirebaseAuth.instance.authStateChanges().listen((user) {
+    if (ownerLoginFor(user) != owner || currentOwnerLogin() != owner) close();
+  }, onError: (Object _) => close());
+  try {
+    return await result == true && currentOwnerLogin() == owner;
+  } finally {
+    unawaited(session.cancel());
+  }
+}
+
 Future<bool> showEditorPremiumPlans(BuildContext context, String uid) async {
+  final owner = currentOwnerLogin();
+  if (owner == null || owner.uid != uid) return false;
   final loc = context.read<LocalizationService>();
-  return await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          scrollable: true,
-          contentPadding: const EdgeInsets.fromLTRB(8, 12, 8, 0),
-          content: SizedBox(
-            width: 360,
-            child: StoragePlanCard(
-              uid: uid,
-              onCheckoutOpened: () {
-                if (ModalRoute.isCurrentOf(ctx) == true) {
-                  Navigator.pop(ctx, true);
-                }
-              },
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(loc.t('avatars.setup.back')),
-            ),
-          ],
+  return _planDialog(
+    context,
+    owner,
+    (ctx) => AlertDialog(
+      scrollable: true,
+      contentPadding: const EdgeInsets.fromLTRB(8, 12, 8, 0),
+      content: SizedBox(
+        width: 360,
+        child: StoragePlanCard(
+          uid: uid,
+          onCheckoutOpened: () {
+            if (ModalRoute.isCurrentOf(ctx) == true) {
+              Navigator.pop(ctx, true);
+            }
+          },
         ),
-      ) ??
-      false;
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: Text(loc.t('avatars.setup.back')),
+        ),
+      ],
+    ),
+  );
 }
 
 class StoragePlanCard extends StatefulWidget {
@@ -51,6 +84,9 @@ class _StoragePlanCardState extends State<StoragePlanCard>
   bool _busy = false;
   bool _error = false;
   bool _returned = false;
+  final _owner = currentOwnerLogin();
+  bool get _current =>
+      mounted && _owner?.uid == widget.uid && currentOwnerLogin() == _owner;
 
   @override
   void initState() {
@@ -74,19 +110,23 @@ class _StoragePlanCardState extends State<StoragePlanCard>
   }
 
   Future<void> _action(String action, {String? plan}) async {
-    if (_busy || FirebaseAuth.instance.currentUser?.uid != widget.uid) return;
+    if (_busy || !_current) return;
     setState(() {
       _busy = true;
       _error = false;
     });
     try {
-      if (action == 'cancel') {
+      final cancelCheckout = action == 'cancel';
+      final cancelSubscription = action == 'cancelSubscription';
+      final orderId = _data?['orderId'];
+      if (cancelCheckout || cancelSubscription) {
         final loc = context.read<LocalizationService>();
-        final ok = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
+        final ok = await _planDialog(
+          context,
+          _owner!,
+          (ctx) => AlertDialog(
             title: Text(
-              _data?['status'] == 'open'
+              cancelCheckout
                   ? MaterialLocalizations.of(ctx).cancelButtonLabel
                   : loc.t('shop.cancelSubscription'),
             ),
@@ -102,21 +142,21 @@ class _StoragePlanCardState extends State<StoragePlanCard>
             ],
           ),
         );
-        if (ok != true ||
-            !mounted ||
-            FirebaseAuth.instance.currentUser?.uid != widget.uid) {
+        if (!ok || !_current) {
           return;
         }
       }
       Future<Map<String, dynamic>?> request() async {
+        if (!_current) return null;
         final r = await FirebaseFunctions.instance
             .httpsCallable('manageStorageSubscription')
             .call({
+              'expectedUserId': widget.uid,
               'action': action,
               'plan': ?plan,
-              if (action == 'cancel') 'orderId': _data?['orderId'],
+              if (cancelCheckout || cancelSubscription) 'orderId': orderId,
             });
-        if (!mounted || FirebaseAuth.instance.currentUser?.uid != widget.uid) {
+        if (!_current) {
           return null;
         }
         final result = Map<String, dynamic>.from(r.data as Map);
@@ -139,10 +179,11 @@ class _StoragePlanCardState extends State<StoragePlanCard>
           }
           return null;
         });
-        if (opened && mounted) widget.onCheckoutOpened?.call();
+        if (opened && _current) widget.onCheckoutOpened?.call();
         return;
       }
       final result = await request();
+      if (!_current) return;
       if (result?['url'] case final String url) {
         _returned = true;
         if (!await launchUrl(
@@ -153,7 +194,7 @@ class _StoragePlanCardState extends State<StoragePlanCard>
         }
       }
     } catch (_) {
-      if (mounted && FirebaseAuth.instance.currentUser?.uid == widget.uid) {
+      if (_current) {
         setState(() => _error = true);
       }
     } finally {
@@ -163,6 +204,7 @@ class _StoragePlanCardState extends State<StoragePlanCard>
 
   @override
   Widget build(BuildContext context) {
+    if (!_current) return const SizedBox.shrink();
     final loc = context.watch<LocalizationService>();
     final data = _data, status = data?['status'];
     final inEditor = widget.onCheckoutOpened != null;
@@ -246,7 +288,11 @@ class _StoragePlanCardState extends State<StoragePlanCard>
                   status == 'active' ||
                   status == 'paymentPending')
                 TextButton(
-                  onPressed: _busy ? null : () => _action('cancel'),
+                  onPressed: _busy
+                      ? null
+                      : () => _action(
+                          status == 'open' ? 'cancel' : 'cancelSubscription',
+                        ),
                   child: Text(
                     status == 'open'
                         ? MaterialLocalizations.of(context).cancelButtonLabel
@@ -267,7 +313,7 @@ class _StoragePlanCardState extends State<StoragePlanCard>
                     },
                   ),
                 ),
-              if (status == 'paymentPending')
+              if (status == 'paymentPending' || data['paymentPending'] == true)
                 Text(loc.t('shop.paymentPending')),
               if (!inEditor) const ContractLinks(),
             ],

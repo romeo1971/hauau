@@ -468,7 +468,9 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
           child: OutlinedButton.icon(
             onPressed: widget.onDelete,
             icon: const Icon(Icons.delete_outline, size: 18),
-            label: const Text('Generiertes Video löschen'),
+            label: Text(
+              context.watch<LocalizationService>().t('avatars.deleteGenerated'),
+            ),
             style: OutlinedButton.styleFrom(
               foregroundColor: Colors.red,
               side: const BorderSide(color: Colors.red),
@@ -751,7 +753,9 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
           child: OutlinedButton.icon(
             onPressed: widget.onDelete,
             icon: const Icon(Icons.delete_outline, size: 18),
-            label: const Text('Dynamics löschen'),
+            label: Text(
+              context.watch<LocalizationService>().t('avatars.deleteDynamics'),
+            ),
             style: OutlinedButton.styleFrom(
               foregroundColor: Colors.red,
               side: const BorderSide(color: Colors.red),

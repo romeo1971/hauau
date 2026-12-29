@@ -1,13 +1,14 @@
 import {button, call, el, money, node} from './promotion-client.js';
 import {musicTariffs} from './campaign-music-tariffs.js';
 
-export function musicLicensing(currentUser,labels={}) {
-  const tariffs=musicTariffs(currentUser,labels);
+export function musicLicensing(currentUser,labels,adminError=()=>labels['offer.error']) {
+  const adminText=key=>labels['campaignAdmin.'+key];
+  const tariffs=musicTariffs(currentUser,labels,adminError);
   const panel=el('musicLicense'), form=el('musicPolicyForm'), fields=form.elements;
   const report=el('musicReportForm'), body=el('musicReportRows');
   const controls=['contractReference','validFrom','validUntil','audioTaxCode','musicVideoTaxCode'];
   const confirmations=['priceOnlyBasisConfirmed','territoryControlConfirmed','standardSingleRatesConfirmed'];
-  const exactEuro=new Intl.NumberFormat('de-DE',{style:'currency',currency:'EUR',maximumFractionDigits:6});
+  const exactEuro=new Intl.NumberFormat(document.documentElement.lang||'de',{style:'currency',currency:'EUR',maximumFractionDigits:6});
   const sumsBySociety=new Map(),summary=el('musicReportSocieties');
   let sumReserve=0, sumRoyalty=0;
   let loaded=false, loading=false, saving=false, revision=null, generation=0, reportRequest=0;
@@ -23,7 +24,7 @@ export function musicLicensing(currentUser,labels={}) {
       loaded=true;
       form.querySelector('button').disabled=false;
     } catch(error) {
-      if(run===generation)el('musicPolicyState').textContent=error.message;
+      if(run===generation)el('musicPolicyState').textContent=adminError(error);
     } finally {if(run===generation)loading=false;}
   }
   function render(result) {
@@ -34,7 +35,7 @@ export function musicLicensing(currentUser,labels={}) {
     fields.sellerTaxConfirmed.checked=terms?.taxLiability==='seller';
     for(const key of controls)fields[key].value=terms?.[key]??'';
     for(const key of confirmations)fields[key].checked=terms?.[key]===true;
-    el('musicPolicyState').textContent=fields.active.checked?'Lizenzkonditionen hinterlegt.':'Keine aktiven Lizenzkonditionen hinterlegt.';
+    el('musicPolicyState').textContent=fields.active.checked?adminText('licenceSet'):adminText('licenceMissing');
   }
   panel.ontoggle=()=>{if(panel.open){void load();void tariffs.load();}};
   fields.active.onchange=()=>{el('musicPolicyFields').disabled=!fields.active.checked;};
@@ -53,7 +54,7 @@ export function musicLicensing(currentUser,labels={}) {
       const result=await call('musicLicensing',{operation:'save',terms,revision});
       if(run===generation)render(result);
     } catch(error) {
-      if(run===generation)el('musicPolicyState').textContent=error.message;
+      if(run===generation)el('musicPolicyState').textContent=adminError(error);
     } finally {
       if(run===generation){saving=false; submit.disabled=false; fields.active.disabled=false; el('musicPolicyFields').disabled=!fields.active.checked;}
     }
@@ -75,8 +76,8 @@ export function musicLicensing(currentUser,labels={}) {
       const usage=operation==='usage',pending=operation==='societies';
       if(!after){
         const header=el('musicReportTable').tHead.rows[0];
-        const columns=usage?['Verkauf','Titel und Werkreferenz','Gebiet','Abrufzeit (Berlin)','Bytes','Empfang']:['Verkauf','Titel und Werkreferenz','Gebiet','Brutto','Umsatzsteuer',labels['mediaTariff.basePrice']||'Verkaufspreis ohne USt.','Lizenzbetrag netto','Lizenzrückstellung netto',labels['mediaTariff.allocation']||'Lizenz je Gesellschaft'];
-        header.replaceChildren(...(pending?['Medium','Verkäufer','Gesellschaften / Rechtevermerke','Werkreferenz','Lizenznachweis','Gebiete']:columns).map(label=>node('th',label)));
+        const columns=usage?[adminText('sale'),adminText('work'),adminText('area'),adminText('downloadTime'),'Bytes',adminText('received')]:[adminText('sale'),adminText('work'),adminText('area'),labels['mediaTariff.gross'],labels['wallet.merchantVat'],labels['mediaTariff.basePrice'],adminText('licenceFee'),adminText('provision'),labels['mediaTariff.allocation']];
+        header.replaceChildren(...(pending?[adminText('media'),adminText('seller'),adminText('societies'),adminText('reference'),adminText('evidence'),adminText('territories')]:columns).map(label=>node('th',label)));
       }
       if(!usage&&!pending){sumReserve+=totals.reserveCents;sumRoyalty+=totals.royaltyMicros;}
       for(const row of rows){
@@ -85,7 +86,7 @@ export function musicLicensing(currentUser,labels={}) {
           for(const value of [row.mediaName,row.sellerId,row.societies.join(', '),row.workReference,row.evidenceReference,row.territories.join(', ')])tr.append(node('td',value));
           body.append(tr);continue;
         }
-        const amounts=usage?[new Date(row.issuedAt??row.completedAt).toLocaleString('de-DE',{timeZone:'Europe/Berlin'}),row.bytes,row.completedAt?'Bestätigt':'Bestätigung ausstehend']:
+        const amounts=usage?[new Date(row.issuedAt??row.completedAt).toLocaleString(document.documentElement.lang||'de',{timeZone:'Europe/Berlin'}),row.bytes,row.completedAt?adminText('confirmed'):adminText('awaiting')]:
           [money(row.grossCents),money(row.taxCents),money(row.netBasisCents),exactEuro.format(row.royaltyMicros/1000000),money(row.reserveCents)];
         const societies=(row.societies??['GEMA']).join(', ');
         for(const value of [row.saleId,[row.mediaName,row.workReference,societies].filter(Boolean).join(' · '),row.territory,...amounts])tr.append(node('td',value));
@@ -107,11 +108,11 @@ export function musicLicensing(currentUser,labels={}) {
       }));
       el('musicReportTable').hidden=!body.childElementCount;
       const count=body.childElementCount;
-      el('musicReportState').textContent=pending?(labels['mediaTariff.reported']||'{count} Rechtezuordnungen angezeigt.').replace('{count}',count):count===0?'Keine Einträge in diesem Monat.':usage?count+' bereitgestellte Abrufe angezeigt.':
-        count+' Verkäufe angezeigt · Lizenzbetrag netto '+exactEuro.format(sumRoyalty/1000000)+' · einbehalten '+money(sumReserve);
+      el('musicReportState').textContent=pending?(labels['mediaTariff.reported']).replace('{count}',count):count===0?adminText('empty'):usage?adminText('downloads')+' · '+count:
+        adminText('salesShown')+' · '+count+' · '+adminText('licenceFee')+' '+exactEuro.format(sumRoyalty/1000000)+' · '+adminText('retained')+' '+money(sumReserve);
 
-      el('musicReportMore').replaceChildren(...(next?[button('Weitere Buchungen',()=>readReport(next))]:[]));
-    } catch(error){if(run===reportRequest)el('musicReportState').textContent=error.message;}
+      el('musicReportMore').replaceChildren(...(next?[button(adminText('more'),()=>readReport(next))]:[]));
+    } catch(error){if(run===reportRequest)el('musicReportState').textContent=adminError(error);}
     finally {if(run===reportRequest)submit.disabled=false;}
   }
   report.onchange=()=>{report.elements.month.disabled=report.elements.operation.value==='societies';clearReport();};

@@ -1,8 +1,12 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.mediaDocuments = mediaDocuments;
 exports.updateUnchanged = updateUnchanged;
 exports.avatarImageObject = avatarImageObject;
+exports.repairImageThumbnail = repairImageThumbnail;
 exports.publishImageThumbnail = publishImageThumbnail;
 exports.restoreSelectedProfileCover = restoreSelectedProfileCover;
 exports.needsVideoPoster = needsVideoPoster;
@@ -11,7 +15,9 @@ exports.repairOriginalName = repairOriginalName;
 exports.repairDocumentThumbs = repairDocumentThumbs;
 exports.repairVideoDocuments = repairVideoDocuments;
 const node_crypto_1 = require("node:crypto");
+const sharp_1 = __importDefault(require("sharp"));
 const imageThumbnail_1 = require("./imageThumbnail");
+const avatarMediaRevocation_1 = require("./avatarMediaRevocation");
 const firestore_1 = require("firebase-admin/firestore");
 const mediaDeletion_1 = require("./mediaDeletion");
 const mediaPricing_1 = require("./mediaPricing");
@@ -40,6 +46,40 @@ function avatarImageObject(url, bucket, avatar, declared) {
         return null;
     const name = path.slice(prefix.length);
     return name && !name.includes('/') && name !== '.' && name !== '..' ? path : null;
+}
+// A signed link and a Firebase URL can still identify the same paid original.
+// Leave genuine custom thumbnails alone and pin the source while rendering.
+async function repairImageThumbnail(row, bucket) {
+    if (row.ref.parent.id !== 'images')
+        return false;
+    const path = avatarImageObject(row.get('url'), bucket.name, row.ref.parent.path.split('/')[1], row.get('storagePath'));
+    const thumb = row.get('thumbUrl');
+    if (!path || thumb && (0, mediaDeletion_1.storageObjectPath)(thumb, bucket.name) !== path)
+        return false;
+    const original = bucket.file(path);
+    try {
+        const [{ generation }] = await original.getMetadata();
+        if (!generation)
+            return false;
+        const [buf] = await bucket.file(path, { generation }).download();
+        const picture = (0, sharp_1.default)(buf);
+        const { width, height } = await picture.metadata();
+        if (!width || !height)
+            return false;
+        const aspectRatio = width < height ? 9 / 16 : 16 / 9;
+        const cropW = Math.min(width, Math.round(height * aspectRatio));
+        const cropH = Math.min(height, Math.round(width / aspectRatio));
+        const jpeg = await picture.extract({ left: Math.floor((width - cropW) / 2), top: Math.floor((height - cropH) / 2),
+            width: cropW, height: cropH }).resize(720).jpeg({ quality: 80 }).toBuffer();
+        if ((await original.getMetadata())[0].generation !== generation)
+            return false;
+        return await publishImageThumbnail(row, bucket, jpeg, aspectRatio);
+    }
+    catch (error) {
+        if (Number(error.code) === 404)
+            return false;
+        throw error;
+    }
 }
 async function publishImageThumbnail(row, bucket, jpeg, aspectRatio) {
     const nonce = (0, node_crypto_1.randomUUID)();
@@ -105,7 +145,7 @@ async function restoreSelectedProfileCover(avatar, bucket, createdUrl) {
                     continue;
                 // Repair expired links only for an explicitly selected, owner-scoped object.
                 if (!((_b = (await fetch(selectedUrl, { method: 'HEAD', redirect: 'error' }).catch(() => null))) === null || _b === void 0 ? void 0 : _b.ok)) {
-                    [replacement] = await source.getSignedUrl({ action: 'read', expires: Date.now() + 365 * 24 * 3600 * 1000 });
+                    replacement = await (0, avatarMediaRevocation_1.repairDownloadUrl)(source);
                 }
             }
             else if (!/^https?:\/\//i.test(selectedUrl))
@@ -200,7 +240,6 @@ function soleDocumentThumb(files, prefix, row, others, bucket) {
     return file;
 }
 async function repairDocumentThumbs(avatar, bucket, documents) {
-    var _a;
     const missing = documents.filter(row => row.ref.parent.id === 'documents' && row.get('url') && !row.get('thumbUrl'));
     if (!missing.length)
         return 0;
@@ -211,12 +250,7 @@ async function repairDocumentThumbs(avatar, bucket, documents) {
         const candidate = soleDocumentThumb(files, prefix, row, documents, bucket.name);
         if (!candidate)
             continue;
-        const token = String(((_a = candidate.metadata.metadata) === null || _a === void 0 ? void 0 : _a.firebaseStorageDownloadTokens) || '').split(',')[0];
-        const origin = process.env.FIREBASE_STORAGE_EMULATOR_HOST
-            ? 'http://' + process.env.FIREBASE_STORAGE_EMULATOR_HOST : 'https://firebasestorage.googleapis.com';
-        const thumbUrl = token
-            ? origin + '/v0/b/' + bucket.name + '/o/' + encodeURIComponent(candidate.name) + '?alt=media&token=' + encodeURIComponent(token)
-            : (await candidate.getSignedUrl({ action: 'read', expires: Date.now() + 365 * 24 * 3600 * 1000 }))[0];
+        const thumbUrl = await (0, avatarMediaRevocation_1.repairDownloadUrl)(candidate);
         repairs.push({ row, thumbUrl });
     }
     let fixed = 0;

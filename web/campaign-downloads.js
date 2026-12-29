@@ -1,5 +1,5 @@
-import {cartItemLabel,completeCartOrder,releaseCartAttempt,updateBasketSelection} from './campaign-cart.js';
-import {actionLink,button,el,invoke,node} from './promotion-client.js';
+import {cartStorage,cartItemLabel,completeCartOrder,releaseCartAttempt,updateBasketSelection} from './campaign-cart.js';
+import {actionLink,button,el,invoke,node,shopProject} from './promotion-client.js';
 import {showPaymentDocuments} from './campaign-payment-documents.js';
 
 const crcTable=Uint32Array.from({length:256},(_,i)=>{
@@ -9,42 +9,136 @@ function revokeSaveLink(retry){
   if(retry.url)URL.revokeObjectURL(retry.url);
   retry.url=null;
 }
-async function receive(order,item,feedback,stillHere,t,retry){
-  if (!stillHere()) return;
-  if (retry.finish) return retry.finish();
-  const input={order,index:item.index};
-  const file=await invoke('campaignMediaDownload',{...input,action:'begin'});
-  const parts=[];let crc=0xffffffff;
-  for(let offset=0;offset<file.size;offset+=file.chunkSize){
+// Pending final deliveries survive a real document reload. Only the authenticated
+// receipt can release the key again. Never persist names, keys or clear bytes.
+async function deliverySlot(uid,input){
+  if(!uid||!globalThis.crypto?.subtle||!globalThis.indexedDB)return null;
+  const identity=JSON.stringify([shopProject,uid,input.order,input.index]);
+  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(identity));
+  return btoa(String.fromCharCode(...new Uint8Array(digest)));
+}
+function pendingDelivery(slot,mode,entry){
+  return new Promise((resolve,reject)=>{
+    const request=indexedDB.open('hauau.downloads',1);
+    request.onupgradeneeded=()=>request.result.createObjectStore('pending');
+    request.onerror=()=>reject(request.error);
+    request.onsuccess=()=>{
+      const db=request.result;
+      try{
+        const tx=db.transaction('pending',mode==='read'?'readonly':'readwrite');
+        const store=tx.objectStore('pending');
+        const op=mode==='add'?store.add(entry,slot):store.get(slot);
+        if(mode==='remove')op.onsuccess=()=>{
+          if(op.result?.attempt===entry.attempt)store.delete(slot);
+        };
+        // A successful individual request is not a committed write.
+        tx.oncomplete=()=>resolve(op.result);
+        tx.onabort=()=>reject(tx.error);
+      }catch(error){reject(error);}
+      finally{db.close();}
+    };
+  });
+}
+async function deliveryKey(secret,usage){
+  return crypto.subtle.importKey('raw',Uint8Array.from(atob(secret),c=>c.charCodeAt(0)),
+    'AES-GCM',false,[usage]);
+}
+function cipherParams(slot,entry,index,iv){
+  const context=JSON.stringify([slot,entry.attempt,entry.crc32c,entry.size,index]);
+  return {name:'AES-GCM',iv,additionalData:new TextEncoder().encode(context)};
+}
+async function protectDelivery(slot,file,crc32c,blob,stillHere){
+  const key=await deliveryKey(file.recoveryKey,'encrypt');
+  const entry={attempt:file.attempt,crc32c,size:blob.size,parts:[]};
+  const seal=async bytes=>{
+    const params=cipherParams(slot,entry,entry.parts.length,crypto.getRandomValues(new Uint8Array(12)));
+    entry.parts.push({iv:params.iv,bytes:await crypto.subtle.encrypt(params,key,bytes)});
+  };
+  await seal(new TextEncoder().encode(file.name));
+  const size=4*1024*1024;
+  for(let offset=0;offset<blob.size;offset+=size){
     if(!stillHere())return;
-    const {bytes}=await invoke('campaignMediaDownload',{...input,attempt:file.attempt,action:'chunk',offset});
-    if(!stillHere())return;
-    const block=Uint8Array.from(atob(bytes),c=>c.charCodeAt(0));parts.push(block);
-    for(const b of block)crc=(crc>>>8)^crcTable[(crc^b)&255];
-    feedback.textContent=Math.min(100,Math.round((offset+block.length)/file.size*100))+' %';
+    await seal(await blob.slice(offset,offset+size).arrayBuffer());
   }
   if(!stillHere())return;
-  const n=(crc^0xffffffff)>>>0;
-  const crc32c=btoa(String.fromCharCode(n>>>24,(n>>>16)&255,(n>>>8)&255,n&255));
-  // A lost acknowledgement must reuse the server receipt and these bytes.
+  await pendingDelivery(slot,'add',entry);
+  return entry;
+}
+async function restoreDelivery(slot,entry,secret,stillHere){
+  const key=await deliveryKey(secret,'decrypt'),parts=[];
+  for(const [index,part] of entry.parts.entries()){
+    if(!stillHere())return;
+    parts.push(await crypto.subtle.decrypt(cipherParams(slot,entry,index,part.iv),key,part.bytes));
+  }
+  const name=new TextDecoder().decode(parts.shift());
   const blob=new Blob(parts,{type:'application/octet-stream'});
-  parts.length=0;
+  if(blob.size!==entry.size)throw Error();
+  return {name,blob};
+}
+async function receive(uid,order,item,feedback,stillHere,t,retry){
+  if(!stillHere())return;
+  if(retry.save)return retry.save.click();
+  if(retry.finish)return retry.finish();
+  const input={order,index:item.index};
+  let slot,pending;
+  try{
+    slot=await deliverySlot(uid,input);
+    pending=slot&&await pendingDelivery(slot,'read');
+  }catch{slot=null;}
+  if(!stillHere())return;
+  let file,blob,crc32c,name;
+  if(!pending){
+    file=await invoke('campaignMediaDownload',{...input,action:'begin'});
+    if(!stillHere())return;
+    if(file.recoveryKey&&!slot)throw Error(t('downloadStorage'));
+    const parts=[];let crc=0xffffffff;
+    for(let offset=0;offset<file.size;offset+=file.chunkSize){
+      const {bytes}=await invoke('campaignMediaDownload',{...input,attempt:file.attempt,action:'chunk',offset});
+      if(!stillHere())return;
+      const block=Uint8Array.from(atob(bytes),c=>c.charCodeAt(0));parts.push(block);
+      for(const b of block)crc=(crc>>>8)^crcTable[(crc^b)&255];
+      feedback.textContent=Math.min(100,Math.round((offset+block.length)/file.size*100))+' %';
+    }
+    const n=(crc^0xffffffff)>>>0;
+    crc32c=btoa(String.fromCharCode(n>>>24,(n>>>16)&255,(n>>>8)&255,n&255));
+    blob=new Blob(parts,{type:'application/octet-stream'});
+    name=file.name;
+  }
   retry.finish=async()=>{
+    if(!pending&&file.recoveryKey){
+      try{pending=await protectDelivery(slot,file,crc32c,blob,stillHere);}
+      catch(error){
+        if(error?.name==='ConstraintError')retry.finish=null;
+        throw Error(t('downloadStorage'));
+      }
+      if(!pending||!stillHere())return;
+    }
+    let receipt;
     try{
-      const receipt=await invoke('campaignMediaDownload',{...input,attempt:file.attempt,action:'finish',crc32c});
+      receipt=await invoke('campaignMediaDownload',{...input,attempt:pending?.attempt??file.attempt,
+        action:'finish',crc32c:pending?.crc32c??crc32c});
       if(receipt?.ok!==true)throw Error(t('unavailable'));
     }catch(error){
-      // Only a definitive rejection invalidates the bytes. A completed
-      // receipt can still be acknowledged after the attempt itself expired.
-      if(/^(functions\/)?(permission-denied|unauthenticated)$/.test(error?.code))retry.finish=null;
+      if(stillHere()&&/^(functions\/)?permission-denied$/.test(error?.code)){
+        retry.finish=null;
+        if(pending)await pendingDelivery(slot,'remove',pending);
+      }
       throw error;
     }
-    retry.finish=null;
     if(!stillHere())return;
+    if(!blob){
+      const restored=await restoreDelivery(slot,pending,receipt.recoveryKey,stillHere);
+      if(!stillHere())return;
+      ({name,blob}=restored);
+    }
     revokeSaveLink(retry);
     const url=retry.url=URL.createObjectURL(blob);
-    const a=actionLink(t('saveFile'),url);a.download=file.name;a.click();
+    const a=actionLink(t('saveFile'),url);a.download=name;
     feedback.replaceChildren(node('span',t('fullyReceived')+' '),a);
+    if(pending)retry.save=a;
+    a.click();
+    retry.finish=null;
+    if(pending)await pendingDelivery(slot,'remove',pending).catch(()=>{});
   };
   return retry.finish();
 }
@@ -66,7 +160,8 @@ export async function downloadPage(user,q,stillHere,labels){
         if(!current())return;
         if(result.basket!==basket||!Number.isInteger(result.totalGroups)||!Array.isArray(result.paidOrders)||
             !Array.isArray(result.paidItemIndexes)||!Array.isArray(result.purchasePages))throw Error(t('unavailable'));
-        const campaign=updateBasketSelection(basket,result.paidItemIndexes,result.state);
+        const refunded=result.state==='review'&&result.refundStatus==='succeeded';
+        const campaign=updateBasketSelection(basket,result.paidItemIndexes,refunded?'refunded':result.state);
         el('heading').textContent=result.state==='paid'?t('purchasedFiles'):t('checkoutTitle');
         out.replaceChildren();
         if(result.totalGroups>1){
@@ -89,7 +184,9 @@ export async function downloadPage(user,q,stillHere,labels){
           if(awaitingConfirmation)out.append(node('p',t('paymentPending')),button(t('checkStatus'),()=>refresh(false)));
           out.append(button(labels['creatorAd.resume']||t('payStripe'),resume));
         }else if(result.state==='review'){
-          out.append(node('p',t('paymentReview')),button(t('checkStatus'),()=>refresh(false)));
+          out.append(node('p',reviewLabel(result.refundStatus)));
+          if(!refunded)out.append(button(t('checkStatus'),()=>refresh(false)));
+          else if(campaign)out.append(actionLink(t('checkoutTitle'),'/kasse.html?campaign='+encodeURIComponent(campaign)));
         }else if(result.state==='expired'){
           out.append(node('p',result.reason==='seller_tax_review'?labels['mediaTariff.saleUnavailable']:result.reason==='card_authorization_declined'?t('cardAuthorizationDeclined'):labels['creatorAd.expired']||t('unavailable')));
           if(campaign)out.append(actionLink(t('checkoutTitle'),'/kasse.html?campaign='+encodeURIComponent(campaign)));
@@ -129,6 +226,11 @@ export async function downloadPage(user,q,stillHere,labels){
     return;
   }
   const pendingDocuments=new WeakMap();
+  function reviewLabel(status){
+    if(!status)return t('paymentReview');
+    if(status==='succeeded')return labels['creatorAd.refunded'];
+    return labels[['pending','requires_action'].includes(status)?'creatorAd.refundPending':'creatorAd.refundReview'];
+  }
   let visibility;
   function whenVisible(section,read){
     if(typeof IntersectionObserver==='undefined'){void read();return;}
@@ -154,7 +256,7 @@ export async function downloadPage(user,q,stillHere,labels){
     const campaign=q.get('campaign');
     if(!campaign)return;
     let remaining;
-    try{remaining=JSON.parse(sessionStorage.getItem('hauau.cart.'+campaign)||'[]');}catch{return;}
+    try{remaining=JSON.parse(sessionStorage.getItem(cartStorage(campaign,shopProject,user?.uid))||'[]');}catch{return;}
     if(Array.isArray(remaining)&&remaining.length)
       out.append(actionLink(t('checkoutTitle')+' · '+t('cart')+' ('+remaining.length+')','/kasse.html?campaign='+encodeURIComponent(campaign)));
   }
@@ -162,12 +264,17 @@ export async function downloadPage(user,q,stillHere,labels){
     const r=await checkoutCall({action:'return',order,session:checkout});
     if(!stillHere())return;
     if(r.review){
-      if(!r.refundStatus){out.replaceChildren(node('p',t('paymentReview')));return;}
       const done=r.refundStatus==='succeeded';
-      const key=done?'creatorAd.refunded':r.refundStatus==='pending'?'creatorAd.refundPending':'creatorAd.refundReview';
-      out.replaceChildren(node('p',labels[key]));
+      out.replaceChildren(node('p',reviewLabel(r.refundStatus)));
       if(done)releaseCartAttempt(order);
-      else out.append(button(t('checkStatus'),()=>downloadPage(user,q,stillHere,labels)));
+      else {
+        const check=button(t('checkStatus'),async()=>{
+          if(!stillHere())return;
+          try{await downloadPage(user,q,stillHere,labels);}
+          catch(error){if(stillHere())out.replaceChildren(node('p',error.message),check);}
+        });
+        out.append(check);
+      }
       return;
     }
     if(r.expired){
@@ -179,7 +286,7 @@ export async function downloadPage(user,q,stillHere,labels){
     if(!r.paid){out.replaceChildren(node('p',t('paymentPending')),button(t('checkStatus'),()=>downloadPage(user,q,stillHere,labels)));return;}
     const pending=JSON.parse(sessionStorage.getItem('hauau.cart.return.'+order)||'null');
     const requestId=pending?.guest&&sessionStorage.getItem(pending.attempt);
-    completeCartOrder(order,q.get('campaign'));q.delete('checkout');
+    completeCartOrder(order);q.delete('checkout');
     history.replaceState(requestId?{invoiceReturn:{order,requestId,session:checkout}}:null,'',location.pathname+'?'+q);
   }
   if(!user){
@@ -200,12 +307,13 @@ export async function downloadPage(user,q,stillHere,labels){
       const download=external&&['https:','http:'].includes(external.protocol)
         ?actionLink(t('downloadFile'),external.href)
         :button(t('downloadFile'),async()=>{
-          try{await receive(group.order,item,feedback,current,t,retry);}
+          try{await receive(user.uid,group.order,item,feedback,current,t,retry);}
           catch(e){
             if(!current())return;
             // The error replaces any previous save link in this row.
             revokeSaveLink(retry);
-            feedback.textContent=e.message;
+            feedback.textContent=e.code==='functions/resource-exhausted'?labels['moments.downloadLimitReached']:
+              e.code?labels['moments.downloadFailed']:e.message||labels['moments.downloadFailed'];
           }
         });
       if(!external){
@@ -216,7 +324,7 @@ export async function downloadPage(user,q,stillHere,labels){
           retry.closed=true;
           observer.disconnect();
           window.removeEventListener('pagehide',release);
-          retry.finish=null;
+          retry.finish=retry.save=null;
           revokeSaveLink(retry);
           feedback.replaceChildren();
         };

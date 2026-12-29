@@ -14,6 +14,7 @@ import '../models/media_money.dart';
 import '../services/localization_service.dart';
 import '../services/media_purchase_service.dart';
 import '../services/moments_service.dart';
+import '../services/owner_start_session.dart';
 import '../widgets/account_session_view.dart';
 import '../web/web_helpers.dart' as web;
 
@@ -28,14 +29,14 @@ String _zero(BuildContext c) => NumberFormat.currency(
   symbol: '€',
 ).format(0);
 Future<_Row> _call(String action, _Row data, {bool purchase = false}) async {
-  final auth = FirebaseAuth.instance, uid = auth.currentUser?.uid;
+  final buyer = currentOwnerLogin();
   final result = await FirebaseFunctions.instanceFor(region: 'us-central1')
       .httpsCallable(
         purchase ? 'purchaseMediaWithCredits' : 'ghostLabelAction',
         options: HttpsCallableOptions(timeout: const Duration(minutes: 5)),
       )
       .call({if (!purchase) 'action': action, ...data});
-  if (auth.currentUser?.uid != uid) throw StateError('Account changed');
+  if (currentOwnerLogin() != buyer) throw StateError('Account changed');
   return Map<String, dynamic>.from(result.data as Map);
 }
 
@@ -53,16 +54,8 @@ void openGhostSubmission(
   List<AvatarMedia> files,
 ) => _open(c, _GhostSubmission(files), owner: avatarId);
 void openGhostInbox(BuildContext c) => _open(c, const _GhostInbox());
-void _error(BuildContext c, Object error) =>
-    ScaffoldMessenger.of(c).showSnackBar(
-      SnackBar(
-        content: Text(
-          error is FirebaseFunctionsException
-              ? error.message ?? error.code
-              : error.toString(),
-        ),
-      ),
-    );
+void _error(BuildContext c, String key) =>
+    ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(_t(c, key))));
 
 class _GhostGallery extends StatefulWidget {
   const _GhostGallery(this.avatar);
@@ -74,6 +67,8 @@ class _GhostGallery extends StatefulWidget {
 class _GhostGalleryState extends State<_GhostGallery>
     with WidgetsBindingObserver {
   final rows = <_Row>[], pending = <String>{};
+  late final avatarId = widget.avatar;
+  final _deliveredDuringLoad = <String, String>{};
   Map? next;
   bool loading = true;
   Object? failure;
@@ -96,22 +91,45 @@ class _GhostGalleryState extends State<_GhostGallery>
   Future<void> _load({bool more = false}) async {
     if (more && (loading || next == null)) return;
     final rev = ++revision;
+    _deliveredDuringLoad.clear();
     setState(() {
       loading = true;
       failure = null;
     });
     try {
       final r = await _call('list', {
-        'avatarId': widget.avatar,
+        'avatarId': avatarId,
         if (more) 'after': next,
       });
       if (!mounted || revision != rev) return;
+      final incoming = (r['rows'] as List)
+          .map((v) => _Row.from(v as Map))
+          .toList();
       setState(() {
         if (!more) rows.clear();
-        rows.addAll((r['rows'] as List).map((v) => _Row.from(v as Map)));
+        rows.addAll(incoming);
+        for (final row in rows) {
+          final delivered = _deliveredDuringLoad[row['id']];
+          if (delivered != null) row['page'] = delivered;
+        }
+        _deliveredDuringLoad.clear();
         next = r['next'] as Map?;
         loading = false;
       });
+      // The listing can confirm a pending checkout before the status callback.
+      // Already owned files on initial load must not invalidate the archive.
+      if (checkouts.isNotEmpty) {
+        final uid = FirebaseAuth.instance.currentUser?.uid;
+        for (final row in incoming) {
+          final id = row['id'], page = row['page'];
+          if (uid != null &&
+              id is String &&
+              page is String &&
+              checkouts[id]?.uid == uid) {
+            _delivered(id, page);
+          }
+        }
+      }
       final times =
           rows
               .where((v) => v['revealed'] == false)
@@ -138,6 +156,28 @@ class _GhostGalleryState extends State<_GhostGallery>
   }
 
   final checkouts = <String, ({String order, String uid})>{};
+
+  // Both GHOST checkout paths store the Moment as ghost_<label id>. The
+  // redemption response may describe a retry after the first reply was lost.
+  void _delivered(String id, String page) {
+    if (mediaOrderDownloadPage(page) == null) {
+      if (mounted) _error(context, 'moments.downloadFailed');
+      return;
+    }
+    checkouts.remove(id);
+    if (mounted) {
+      setState(() {
+        if (loading) _deliveredDuringLoad[id] = page;
+        for (final current in rows.where((row) => row['id'] == id)) {
+          current['page'] = page;
+        }
+      });
+    }
+    MomentsService.notifyDelivery({
+      'momentId': 'ghost_$id',
+    }, avatarId: avatarId);
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
@@ -162,17 +202,24 @@ class _GhostGalleryState extends State<_GhostGallery>
               .call({'action': 'status', 'order': attempt.order});
       if (!mounted ||
           checkouts[id] != attempt ||
-          FirebaseAuth.instance.currentUser?.uid != attempt.uid)
+          FirebaseAuth.instance.currentUser?.uid != attempt.uid) {
         return;
+      }
       if (response.data['state'] == 'pending') return;
       checkouts.remove(id);
+      if (response.data['state'] == 'review' ||
+          response.data['state'] == 'refunded') {
+        final label = response.data['state'] == 'review'
+            ? 'payment.review'
+            : 'creatorAd.refunded';
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(_t(context, label))));
+        return;
+      }
       final page = response.data['page'];
       if (response.data['state'] == 'paid' && page is String) {
-        setState(() {
-          for (final row in rows.where((r) => r['id'] == id)) {
-            row['page'] = page;
-          }
-        });
+        _delivered(id, page);
       }
     } on FirebaseFunctionsException {
       // The next return or an explicit purchase retry can recover the same order.
@@ -235,8 +282,9 @@ class _GhostGalleryState extends State<_GhostGallery>
                         Navigator.pop(ctx);
                         final launch = web.openEditorCheckout(() async {
                           if (FirebaseAuth.instance.currentUser?.uid !=
-                              user.uid)
+                              user.uid) {
                             return null;
+                          }
                           final result =
                               await FirebaseFunctions.instanceFor(
                                 region: 'us-central1',
@@ -249,11 +297,12 @@ class _GhostGalleryState extends State<_GhostGallery>
                               });
                           if (!mounted ||
                               FirebaseAuth.instance.currentUser?.uid !=
-                                  user.uid)
+                                  user.uid) {
                             return null;
+                          }
                           final page = result.data['page'];
                           if (page is String) {
-                            setState(() => row['page'] = page);
+                            _delivered(id, page);
                             return mediaOrderDownloadPage(page);
                           }
                           checkouts[id] = (
@@ -271,8 +320,8 @@ class _GhostGalleryState extends State<_GhostGallery>
         ),
       );
       await pendingLaunch;
-    } catch (e) {
-      if (mounted) _error(context, e);
+    } catch (_) {
+      if (mounted) _error(context, 'media.purchaseFailed');
     } finally {
       if (mounted) setState(() => pending.remove(id));
     }
@@ -303,6 +352,7 @@ class _GhostGalleryState extends State<_GhostGallery>
           await Navigator.of(context).pushNamed('/sign-in');
           return;
         }
+        final buyer = currentOwnerLogin();
         final ok = await showDialog<bool>(
           context: context,
           builder: (c) => AlertDialog(
@@ -322,27 +372,27 @@ class _GhostGalleryState extends State<_GhostGallery>
             ],
           ),
         );
-        if (ok != true ||
-            !mounted ||
-            FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        if (ok != true || !mounted || currentOwnerLogin() != buyer) {
           return;
         }
         final result = await _call('', {
+          'expectedBuyerId': user.uid,
           'whiteLabelId': key,
           'expectedPoints': row['points'],
           'paymentMethod': 'ghost',
         }, purchase: true);
-        if (result['created'] == true) MomentsService.refreshTicker.value++;
-        if (mounted) {
-          setState(() {
-            for (final current in rows) {
-              if (current['id'] == key) current['page'] = result['page'];
-            }
-          });
-        }
+        if (currentOwnerLogin() != buyer) return;
+        _delivered(key, result['page'] as String);
       }
-    } catch (e) {
-      if (mounted) _error(context, e);
+    } catch (_) {
+      if (mounted) {
+        _error(
+          context,
+          preview || row['page'] != null
+              ? 'moments.downloadFailed'
+              : 'media.purchaseFailed',
+        );
+      }
     } finally {
       if (mounted) setState(() => pending.remove(key));
     }
@@ -351,7 +401,7 @@ class _GhostGalleryState extends State<_GhostGallery>
   @override
   Widget build(BuildContext c) => Scaffold(
     appBar: AppBar(
-      title: const Text('GHOST · White Labels'),
+      title: Text(c.watch<LocalizationService>().t('ghost.whiteLabels')),
       actions: [
         IconButton(
           onPressed: loading ? null : _load,
@@ -505,8 +555,8 @@ class _GhostSubmissionState extends State<_GhostSubmission> {
         );
         Navigator.pop(context);
       }
-    } catch (e) {
-      if (mounted) _error(context, e);
+    } catch (_) {
+      if (mounted) _error(context, 'avatars.details.saveFailed');
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -728,7 +778,9 @@ class _GhostInboxState extends State<_GhostInbox> {
       .snapshots();
   @override
   Widget build(BuildContext c) => Scaffold(
-    appBar: AppBar(title: const Text('GHOST REVEAL')),
+    appBar: AppBar(
+      title: Text(c.watch<LocalizationService>().t('ghost.reveal')),
+    ),
     body: FirebaseAuth.instance.currentUser == null
         ? const SizedBox()
         : StreamBuilder<QuerySnapshot<_Row>>(
@@ -771,8 +823,8 @@ class _GhostInboxState extends State<_GhostInbox> {
                               () async =>
                                   mediaOrderDownloadPage(x.get('officialPage')),
                             );
-                          } catch (e) {
-                            if (c.mounted) _error(c, e);
+                          } catch (_) {
+                            if (c.mounted) _error(c, 'moments.downloadFailed');
                           }
                         },
                       ),

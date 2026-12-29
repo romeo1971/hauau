@@ -33,12 +33,14 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.sellerWithdrawal = void 0;
+exports.reconcileSellerWithdrawals = exports.sellerWithdrawal = void 0;
 exports.payoutTariff = payoutTariff;
 exports.setPayoutTariff = setPayoutTariff;
 const admin = __importStar(require("firebase-admin"));
+const campaignCatalog_1 = require("./campaignCatalog");
 const crypto_1 = require("crypto");
 const v1_1 = require("firebase-functions/v1");
+const scheduler_1 = require("firebase-functions/v2/scheduler");
 const mediaCheckout_1 = require("./mediaCheckout");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const marketWallet_1 = require("./marketWallet");
@@ -58,10 +60,12 @@ async function setPayoutTariff(uid, input) {
         (input.direct && (input.fixedCents !== 0 || input.basisPoints !== 0)))
         throw problem('Ungültiger Auszahlungstarif.', 'invalid_tariff');
     const record = { fixedCents: input.fixedCents, basisPoints: input.basisPoints, direct: input.direct, issuer: uid, at: stamp() };
-    const ref = policyRef(), batch = ref.firestore.batch();
-    batch.set(ref, record);
-    batch.create(ref.collection('changes').doc(), record);
-    await batch.commit();
+    const ref = policyRef(), change = ref.collection('changes').doc();
+    await ref.firestore.runTransaction(async (tx) => {
+        await (0, campaignCatalog_1.requirePrincipal)(tx, uid);
+        tx.set(ref, record);
+        tx.create(change, record);
+    });
 }
 function terms(profile, tariff) {
     if (profile.sellerDisconnecting || profile.creditsFrozen || profile.payoutsFrozen || profile.sellerDebtCents)
@@ -82,24 +86,42 @@ function identifiedRejection(error) {
         code === 'transfers_not_allowed' || code === 'amount_too_large' || code === 'amount_too_small';
 }
 exports.sellerWithdrawal = v1_1.https.onCall(async (input, ctx) => {
-    var _a, _b;
+    var _a;
     const uid = (_a = ctx.auth) === null || _a === void 0 ? void 0 : _a.uid;
     if (!uid)
         throw new v1_1.https.HttpsError('unauthenticated', 'Anmeldung erforderlich.');
+    if ((input === null || input === void 0 ? void 0 : input.expectedUserId) !== undefined && input.expectedUserId !== uid)
+        throw problem('Anmeldung hat sich geändert.', 'quote_changed');
+    return runWithdrawal(uid, input, false);
+});
+async function runWithdrawal(uid, input, reconcileOnly) {
+    var _a;
     const db = admin.firestore(), user = db.collection('users').doc(uid), rows = user.collection('withdrawals');
+    const offer = user.collection('withdrawalQuotes').doc('current');
     if ((input === null || input === void 0 ? void 0 : input.action) === 'quote') {
-        const [snap, tariff] = await Promise.all([user.get(), payoutTariff()]);
-        if (!snap.exists)
-            throw new v1_1.https.HttpsError('not-found', 'Profil fehlt.');
-        if (snap.get('pendingWithdrawal'))
-            return { pending: snap.get('pendingWithdrawal') };
-        return { id: rows.doc().id, ...terms(snap.data(), tariff) };
+        return db.runTransaction(async (tx) => {
+            const [snap, policy, prior] = await tx.getAll(user, policyRef(), offer);
+            if (!snap.exists)
+                throw new v1_1.https.HttpsError('not-found', 'Profil fehlt.');
+            if (snap.get('pendingWithdrawal'))
+                return { pending: snap.get('pendingWithdrawal') };
+            const quote = terms(snap.data(), policy.data());
+            const destination = snap.get('stripeConnectAccountId');
+            if (!destination || !snap.get('payoutsEnabled') || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+                throw problem('Bitte das Auszahlungskonto bei Stripe einrichten.', 'account_unavailable');
+            const proposal = { destination, ...quote };
+            if (prior.exists && Object.entries(proposal).every(([key, value]) => prior.get(key) === value))
+                return { id: prior.get('id'), ...proposal };
+            const id = rows.doc().id;
+            tx.set(offer, { id, ...proposal });
+            return { id, ...proposal };
+        });
     }
     if ((input === null || input === void 0 ? void 0 : input.action) !== 'confirm' || typeof input.id !== 'string' || !/^[A-Za-z0-9]{20}$/.test(input.id))
         throw problem('Ungültige Auszahlungsreferenz.', 'quote_changed');
     const ref = rows.doc(input.id), stripe = (0, mediaCheckout_1.getMediaStripe)(), lease = (0, crypto_1.randomUUID)();
     const plan = await db.runTransaction(async (tx) => {
-        const [prior, snap, policy] = await tx.getAll(ref, user, policyRef());
+        const [prior, snap, policy, selected] = await tx.getAll(ref, user, policyRef(), offer);
         if (prior.exists) {
             const saved = prior.data();
             if (saved.state === 'sent' || saved.state === 'cancelled')
@@ -109,16 +131,19 @@ exports.sellerWithdrawal = v1_1.https.onCall(async (input, ctx) => {
             tx.update(ref, { lease, leaseUntil: Date.now() + 5 * 60000 });
             return saved;
         }
-        if (!snap.exists || snap.get('pendingWithdrawal') || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+        if (reconcileOnly || !snap.exists || snap.get('pendingWithdrawal') || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
             throw pending();
         const profile = snap.data(), quote = terms(profile, policy.data());
-        if (quote.gross !== input.gross || quote.fee !== input.fee || quote.direct !== input.direct)
+        if (selected.get('id') !== ref.id || selected.get('destination') !== profile.stripeConnectAccountId ||
+            input.destination !== selected.get('destination') ||
+            Object.entries(quote).some(([k, v]) => selected.get(k) !== v || input[k] !== v))
             throw problem('Auszahlungsangebot hat sich geändert. Bitte erneut öffnen.', 'quote_changed');
         const destination = profile.stripeConnectAccountId;
         if (!profile.payoutsEnabled || !destination)
             throw problem('Bitte das Auszahlungskonto bei Stripe einrichten.', 'account_unavailable');
         const data = { ...quote, destination, state: 'reserved', lease, leaseUntil: Date.now() + 5 * 60000 };
         tx.create(ref, { ...data, createdAt: stamp() });
+        tx.delete(offer);
         tx.update(user, { ...(0, centWallet_1.walletChanges)(profile, { credits: -quote.gross }), redeemableCredits: 0, pendingWithdrawal: ref.id });
         return data;
     });
@@ -140,6 +165,7 @@ exports.sellerWithdrawal = v1_1.https.onCall(async (input, ctx) => {
             return { state: 'cancelled', net: plan.net };
         }
         if (transfer.amount !== plan.net || transfer.currency !== 'eur' || transfer.destination !== plan.destination ||
+            transfer.reversed || transfer.amount_reversed ||
             transfer.transfer_group !== group || ((_a = transfer.metadata) === null || _a === void 0 ? void 0 : _a.withdrawalId) !== ref.id || ((_b = transfer.metadata) === null || _b === void 0 ? void 0 : _b.sellerId) !== uid)
             throw pending();
         tx.update(user, unlock);
@@ -150,18 +176,26 @@ exports.sellerWithdrawal = v1_1.https.onCall(async (input, ctx) => {
     });
     try {
         if (plan.state === 'sending') {
-            const matches = (await stripe.transfers.list({ transfer_group: group, limit: 2 })).data;
-            if (matches.length > 1)
+            const listed = await stripe.transfers.list({ transfer_group: group, limit: 2 });
+            const matches = listed.data;
+            if (matches.length > 1 || listed.has_more)
                 throw pending();
             if (matches[0])
                 return await finish(matches[0]);
             // No worker submits a transfer after 23h. Allow ample time for the final
             // in-flight request before releasing a reservation with no Stripe transfer.
-            const age = Date.now() - ((_b = plan.firstAttempt) !== null && _b !== void 0 ? _b : plan.started);
+            const age = Date.now() - ((_a = plan.firstAttempt) !== null && _a !== void 0 ? _a : plan.started);
             if (age >= 25 * hour)
                 return await finish();
-            if (!Number.isFinite(age) || age >= 23 * hour)
+            if (reconcileOnly || !Number.isFinite(age) || age >= 23 * hour)
                 throw pending();
+        }
+        // A worker never initiates a transfer. A reserved plan whose lease has
+        // expired never crossed the atomic dispatch barrier below.
+        if (reconcileOnly) {
+            if (plan.state === 'reserved')
+                return await finish();
+            throw pending();
         }
         let account;
         try {
@@ -176,10 +210,11 @@ exports.sellerWithdrawal = v1_1.https.onCall(async (input, ctx) => {
         // administrative holds in the same transaction as the dispatch decision.
         const canSend = await db.runTransaction(async (tx) => {
             var _a, _b, _c, _d, _e, _f;
-            const [saved, snap] = await tx.getAll(ref, user);
+            const [saved, snap, binding] = await tx.getAll(ref, user, (0, stripeAccountOwner_1.sellerAccountBinding)(plan.destination));
             if (saved.get('lease') !== lease || snap.get('pendingWithdrawal') !== ref.id || saved.get('leaseUntil') <= Date.now())
                 throw pending();
-            const ready = !await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid) && account.payouts_enabled && ((_a = account.capabilities) === null || _a === void 0 ? void 0 : _a.transfers) === 'active' &&
+            const ready = (!binding.exists || binding.get('status') === 'active' && binding.get('uid') === uid) &&
+                !await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid) && account.payouts_enabled && ((_a = account.capabilities) === null || _a === void 0 ? void 0 : _a.transfers) === 'active' &&
                 ((_d = (_c = (_b = account.settings) === null || _b === void 0 ? void 0 : _b.payouts) === null || _c === void 0 ? void 0 : _c.schedule) === null || _d === void 0 ? void 0 : _d.interval) !== 'manual' && snap.get('stripeConnectAccountId') === plan.destination &&
                 !snap.get('payoutsFrozen') && !snap.get('creditsFrozen') && !snap.get('sellerDebtCents');
             if (!ready)
@@ -211,5 +246,29 @@ exports.sellerWithdrawal = v1_1.https.onCall(async (input, ctx) => {
                 tx.update(ref, { leaseUntil: 0 });
         });
     }
+}
+exports.reconcileSellerWithdrawals = (0, scheduler_1.onSchedule)({ schedule: 'every 15 minutes', region: 'us-central1' }, async () => {
+    const db = admin.firestore(), cursor = db.doc('paymentMaintenance/withdrawals');
+    let query = db.collection('users').where('pendingWithdrawal', '>', '').orderBy('pendingWithdrawal')
+        .orderBy(admin.firestore.FieldPath.documentId()).select('pendingWithdrawal').limit(50);
+    const last = await cursor.get();
+    if (last.exists)
+        query = query.startAfter(last.get('id'), last.get('uid'));
+    const page = await query.get();
+    for (let i = 0; i < page.size; i += 5)
+        await Promise.all(page.docs.slice(i, i + 5).map(async (row) => {
+            try {
+                await runWithdrawal(row.id, { action: 'confirm', id: row.get('pendingWithdrawal') }, true);
+            }
+            catch (error) {
+                if (!(error instanceof v1_1.https.HttpsError && error.code === 'unavailable'))
+                    console.error('Seller withdrawal reconciliation pending');
+            }
+        }));
+    const tail = page.docs[page.size - 1];
+    if (page.size === 50)
+        await cursor.set({ uid: tail.id, id: tail.get('pendingWithdrawal') });
+    else if (last.exists)
+        await cursor.delete();
 });
 //# sourceMappingURL=sellerWithdrawal.js.map

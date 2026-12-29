@@ -56,7 +56,7 @@ async def initialize_bithuman():
         
         # Verwende das erste gefundene Modell
         model_path = os.path.join(models_dir, imx_files[0])
-        print(f"🎭 BitHuman: Verwende Avatar-Modell: {imx_files[0]}")
+        print("🎭 BitHuman: Avatar-Modell gewählt")
         
         # API Secret aus Umgebungsvariable
         api_secret = os.getenv('BITHUMAN_API_KEY')
@@ -72,7 +72,7 @@ async def initialize_bithuman():
         return True
         
     except Exception as e:
-        print(f"⚠️ BitHuman: Wird beim Avatar-Upload initialisiert - {e}")
+        print(f"⚠️ BitHuman: Wird beim Avatar-Upload initialisiert - {type(e).__name__}")
         runtime = None
         return True
 
@@ -84,7 +84,7 @@ async def switch_avatar(imx_filename: str):
     try:
         model_path = os.path.join("models", imx_filename)
         if not os.path.exists(model_path):
-            print(f"❌ Avatar-Modell nicht gefunden: {imx_filename}")
+            print("❌ Avatar-Modell nicht gefunden")
             return False
         
         # Stoppe aktuellen Runtime
@@ -101,11 +101,11 @@ async def switch_avatar(imx_filename: str):
             model_path=model_path,
             api_secret=api_secret,
         )
-        print(f"✅ Avatar gewechselt zu: {imx_filename}")
+        print("✅ Avatar gewechselt")
         return True
         
     except Exception as e:
-        print(f"❌ Avatar-Wechsel fehlgeschlagen: {e}")
+        print(f"❌ Avatar-Wechsel fehlgeschlagen: {type(e).__name__}")
         return False
 
 # ElevenLabs TTS
@@ -144,14 +144,14 @@ async def generate_tts(text: str) -> Optional[str]:
             with open(audio_path, "wb") as f:
                 f.write(response.content)
                 
-            print(f"✅ TTS Audio erstellt: {audio_path}")
+            print("✅ TTS Audio erstellt")
             return audio_path
         else:
             print(f"❌ ElevenLabs Fehler: {response.status_code}")
             return None
             
     except Exception as e:
-        print(f"❌ TTS Fehler: {e}")
+        print(f"❌ TTS Fehler: {type(e).__name__}")
         return None
 
 # Avatar Video Generierung
@@ -170,14 +170,14 @@ async def create_avatar_video(image_path: str, audio_path: str, output_path: str
         )
         
         if success:
-            print(f"✅ Avatar-Video erstellt: {output_path}")
+            print("✅ Avatar-Video erstellt")
             return True
         else:
             print("❌ Avatar-Video-Generierung fehlgeschlagen")
             return False
             
     except Exception as e:
-        print(f"❌ Avatar-Video Fehler: {e}")
+        print(f"❌ Avatar-Video Fehler: {type(e).__name__}")
         return False
 
 # API Endpoints
@@ -210,7 +210,7 @@ async def generate_agent_from_image(
 ):
     """Generiert Avatar Agent aus Bild über BitHuman API"""
     try:
-        print(f"🎭 Generiere Avatar Agent für: {avatar_name}")
+        print("🎭 Generiere Avatar Agent")
         
         # Stelle sicher, dass models Verzeichnis existiert
         models_dir = "models"
@@ -222,14 +222,14 @@ async def generate_agent_from_image(
             content = await image.read()
             f.write(content)
         
-        print(f"📸 Bild gespeichert: {image_path}")
+        print("📸 Bild gespeichert")
         
         # BitHuman Agent Generation API aufrufen
         # Hier würde die echte BitHuman API aufgerufen werden
         # Für jetzt simulieren wir es
         agent_id = f"agent_{avatar_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         
-        print(f"✅ Avatar Agent generiert: {agent_id}")
+        print("✅ Avatar Agent generiert")
         
         return {
             "status": "OK", 
@@ -238,8 +238,8 @@ async def generate_agent_from_image(
         }
         
     except Exception as e:
-        print(f"❌ Agent Generation Fehler: {e}")
-        raise HTTPException(status_code=500, detail=f"Agent Generation fehlgeschlagen: {str(e)}")
+        print(f"❌ Agent Generation Fehler: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Agent Generation fehlgeschlagen") from None
 
 @app.post("/upload_imx")
 async def upload_imx_file(file: UploadFile = File(...)):
@@ -250,7 +250,7 @@ async def upload_imx_file(file: UploadFile = File(...)):
 async def speak(req: SpeakRequest):
     """Startet Avatar-Sprechen mit Text"""
     try:
-        print(f"🗣️ Avatar-Sprechen: {req.text}")
+        print("🗣️ Avatar-Sprechen gestartet")
         
         # 1. TTS Audio generieren
         audio_path = await generate_tts(req.text)
@@ -283,8 +283,8 @@ async def speak(req: SpeakRequest):
         }
         
     except Exception as e:
-        print(f"❌ Speak Fehler: {e}")
-        raise HTTPException(status_code=500, detail=f"Speak fehlgeschlagen: {str(e)}")
+        print(f"❌ Speak Fehler: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Speak fehlgeschlagen") from None
 
 @app.get("/download/{filename}")
 async def download_file(filename: str):

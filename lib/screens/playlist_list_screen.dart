@@ -103,83 +103,81 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
     }
   }
 
-  Future<void> _confirmDeletePlaylist(Playlist p) async {
-    final first = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Playlist löschen?'),
-        content: const Text(
-          'Dieser Vorgang löscht die Playlist, alle zugehörigen Timeline-Einträge, Timeline-Assets und Scheduler-Einträge. Medien selbst werden nicht gelöscht. Fortfahren?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            style: TextButton.styleFrom(foregroundColor: Colors.white70),
-            child: const Text('Abbrechen'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
-            child: const Text('Ja, löschen'),
-          ),
-        ],
-      ),
-    );
-    if (first != true || !mounted) return;
+  final _busyPlaylists = <(String, String)>{};
 
-    final second = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Wirklich endgültig löschen?'),
-        content: const Text(
-          'Letzte Bestätigung: Die Playlist und alle zugehörigen Verlinkungen werden entfernt. Dieser Schritt kann nicht rückgängig gemacht werden.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            style: TextButton.styleFrom(foregroundColor: Colors.white70),
-            child: const Text('Abbrechen'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.white,
-              foregroundColor: Colors.white,
-              shadowColor: Colors.transparent,
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
-            ),
-            child: ShaderMask(
-              shaderCallback: (bounds) => Theme.of(
-                context,
-              ).extension<AppGradients>()!.magentaBlue.createShader(bounds),
-              child: const Text(
-                'Endgültig löschen',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-    if (second != true || !mounted) return;
-
+  Future<void> _confirmDeletePlaylist(
+    String avatarId,
+    String docId, {
+    BuildContext? diagnosis,
+  }) async {
+    final login = currentOwnerLogin();
+    final target = (avatarId, docId);
+    bool current() =>
+        mounted &&
+        login != null &&
+        currentOwnerLogin() == login &&
+        _getEffectiveAvatarId() == avatarId &&
+        (diagnosis?.mounted ?? true);
+    if (!current() || !_busyPlaylists.add(target)) return;
+    final loc = context.read<LocalizationService>();
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await _svc.deleteDeep(p.avatarId, p.id);
-      if (!mounted) return;
-      messenger.showSnackBar(
-        const SnackBar(content: Text('Playlist gelöscht.')),
-      );
+      for (final finalStep in [false, true]) {
+        final accepted = await showDialog<bool>(
+          context: context,
+          builder: (ctx) {
+            final t = ctx.watch<LocalizationService>().t;
+            return AlertDialog(
+              scrollable: true,
+              title: Text(
+                t(finalStep ? 'common.deleteForever' : 'playlists.delete'),
+              ),
+              content: Text(
+                finalStep
+                    ? '${t("playlists.documentId")} · $docId\n${t("common.irreversible")}'
+                    : t('playlists.deleteWarning', params: {'id': docId}),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: Text(t('buttons.cancel')),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.redAccent,
+                  ),
+                  child: Text(
+                    t(
+                      finalStep
+                          ? 'common.deleteForever'
+                          : 'avatars.details.delete',
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+        if (accepted != true || !current()) return;
+      }
+      await _svc.deleteDeep(avatarId, docId);
+      if (!current()) return;
+      if (diagnosis != null &&
+          diagnosis.mounted &&
+          ModalRoute.of(diagnosis)?.isCurrent == true) {
+        Navigator.pop(diagnosis);
+      }
+      messenger.showSnackBar(SnackBar(content: Text(loc.t('access.deleted'))));
       await _load(force: true);
-    } catch (e) {
-      if (!mounted) return;
-      messenger.showSnackBar(SnackBar(content: Text('Lösch-Fehler: $e')));
+    } catch (_) {
+      if (current()) {
+        messenger.showSnackBar(
+          SnackBar(content: Text(loc.t('avatars.details.deleteFailed'))),
+        );
+      }
+    } finally {
+      _busyPlaylists.remove(target);
     }
   }
 
@@ -458,12 +456,16 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                   color: Colors.grey.shade800,
                                   borderRadius: BorderRadius.circular(12),
                                 ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
                                   child: Center(
                                     child: Text(
-                                      'Abbrechen',
-                                      style: TextStyle(
+                                      context.read<LocalizationService>().t(
+                                        'buttons.cancel',
+                                      ),
+                                      style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w600,
                                       ),
@@ -497,12 +499,16 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                   ),
                                   borderRadius: BorderRadius.circular(12),
                                 ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
                                   child: Center(
                                     child: Text(
-                                      'Zuschneiden',
-                                      style: TextStyle(
+                                      context.read<LocalizationService>().t(
+                                        'avatars.details.cropImage',
+                                      ),
+                                      style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w700,
                                       ),
@@ -542,10 +548,9 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
       if (decoded == null) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
+            SnackBar(
               content: Text(
-                'Dieses Bildformat wird im Web-Cropping nicht unterstützt. '
-                'Bitte JPEG/PNG verwenden oder mobil zuschneiden.',
+                context.read<LocalizationService>().t('gallery.cropFormat'),
               ),
             ),
           );
@@ -636,12 +641,16 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                   color: Colors.grey.shade800,
                                   borderRadius: BorderRadius.circular(12),
                                 ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
                                   child: Center(
                                     child: Text(
-                                      'Abbrechen',
-                                      style: TextStyle(
+                                      context.read<LocalizationService>().t(
+                                        'buttons.cancel',
+                                      ),
+                                      style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w600,
                                       ),
@@ -675,12 +684,16 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                   ),
                                   borderRadius: BorderRadius.circular(12),
                                 ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
                                   child: Center(
                                     child: Text(
-                                      'Zuschneiden',
-                                      style: TextStyle(
+                                      context.read<LocalizationService>().t(
+                                        'avatars.details.cropImage',
+                                      ),
+                                      style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w700,
                                       ),
@@ -728,19 +741,22 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
   }
 
   Future<bool?> _confirmCoverRemoval() {
+    final loc = context.read<LocalizationService>();
     return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Cover löschen?'),
-        content: const Text('Soll das Cover-Bild gelöscht werden?'),
+        title: Text(loc.t('playlists.removeCover')),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Abbrechen'),
+            child: Text(loc.t('buttons.cancel')),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Löschen', style: TextStyle(color: Colors.red)),
+            child: Text(
+              loc.t('avatars.details.delete'),
+              style: const TextStyle(color: Colors.red),
+            ),
           ),
         ],
       ),
@@ -786,7 +802,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
         SnackBar(
           content: Text(
             remove
-                ? 'Cover-Bild gelöscht'
+                ? context.read<LocalizationService>().t('access.deleted')
                 : context.read<LocalizationService>().t(
                     'avatars.details.savedTitle',
                   ),
@@ -798,7 +814,11 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            remove ? 'Fehler beim Löschen: $e' : 'Fehler beim Upload: $e',
+            context.read<LocalizationService>().t(
+              remove
+                  ? 'avatars.details.deleteFailed'
+                  : 'avatars.details.saveFailed',
+            ),
           ),
         ),
       );
@@ -819,9 +839,11 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
     try {
       return _buildScheduleSummary(p);
     } catch (_) {
-      return const Text(
-        'Scheduler kann nicht angezeigt werden',
-        style: TextStyle(fontSize: 11, color: Colors.amber),
+      return Text(
+        context.read<LocalizationService>().t(
+          'campaignAdmin.previewUnavailable',
+        ),
+        style: const TextStyle(fontSize: 11, color: Colors.amber),
       );
     }
   }
@@ -856,7 +878,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final loc = context.read<LocalizationService>();
+    final loc = context.watch<LocalizationService>();
     final showDraft =
         !_creating &&
         (_creation.value == _CreationState.saving ||
@@ -874,17 +896,41 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
         ),
         actions: [
           IconButton(
-            tooltip: 'Diagnose',
+            tooltip: loc.t('playlists.diagnostics'),
             onPressed: () async {
               final messenger = ScaffoldMessenger.of(context);
               try {
                 final avatarId = _getEffectiveAvatarId();
                 if (avatarId.isEmpty) return;
+                final login = currentOwnerLogin();
+                bool active() =>
+                    mounted &&
+                    login != null &&
+                    login == currentOwnerLogin() &&
+                    _getEffectiveAvatarId() == avatarId;
+                String problem(dynamic raw) {
+                  if (raw == 'idMismatch') return loc.t('playlists.mismatch');
+                  final parts = raw.toString().split(': ');
+                  if (parts.length == 1) {
+                    return loc.t(
+                      'playlists.invalid',
+                      params: {'field': parts.first},
+                    );
+                  }
+                  return loc.t(
+                    'playlists.invalidValue',
+                    params: {
+                      'field': parts.first,
+                      'value': parts.skip(1).join(': '),
+                    },
+                  );
+                }
+
                 final issues = await _svc.validate(avatarId);
-                if (!mounted) return;
+                if (!active()) return;
                 if (issues.isEmpty) {
                   messenger.showSnackBar(
-                    const SnackBar(content: Text('Keine Probleme gefunden')),
+                    SnackBar(content: Text(loc.t('playlists.noProblems'))),
                   );
                   return;
                 }
@@ -892,7 +938,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                 showDialog(
                   context: context,
                   builder: (ctx) => AlertDialog(
-                    title: const Text('Playlist-Diagnose'),
+                    title: Text(loc.t('playlists.diagnostics')),
                     content: SizedBox(
                       width: 480,
                       child: SingleChildScrollView(
@@ -909,36 +955,43 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    'ID: $id',
+                                    '${loc.t("playlists.documentId")} · $docId',
                                     style: const TextStyle(
                                       fontWeight: FontWeight.w600,
                                     ),
                                   ),
-                                  Text(
-                                    'Doc: $docId',
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      color: Colors.white70,
+                                  if (id != docId)
+                                    Text(
+                                      'id · $id',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: Colors.white70,
+                                      ),
                                     ),
-                                  ),
                                   const SizedBox(height: 4),
                                   ...problems
-                                      .map((p) => Text('• $p'))
+                                      .map((p) => Text('• ${problem(p)}'))
                                       .cast<Widget>(),
                                   const SizedBox(height: 8),
-                                  Row(
+                                  Wrap(
+                                    runSpacing: 8,
                                     children: [
                                       ElevatedButton.icon(
                                         onPressed: () async {
+                                          final target = (avatarId, docId);
+                                          if (!active() ||
+                                              !_busyPlaylists.add(target)) {
+                                            return;
+                                          }
                                           final messenger =
                                               ScaffoldMessenger.of(context);
-                                          final nav = Navigator.of(ctx);
+                                          final route = ModalRoute.of(ctx);
                                           try {
                                             final res = await _svc.repair(
                                               avatarId,
                                               docId,
                                             );
-                                            if (!mounted) return;
+                                            if (!active()) return;
                                             final remaining =
                                                 res['problems'] as List?;
                                             messenger.showSnackBar(
@@ -946,125 +999,56 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                                 content: Text(
                                                   remaining != null &&
                                                           remaining.isNotEmpty
-                                                      ? remaining.join('\n')
-                                                      : 'Repariert: ${res['status']}',
+                                                      ? remaining
+                                                            .map(problem)
+                                                            .join('\n')
+                                                      : loc.t(
+                                                          res['status'] ==
+                                                                  'fixed'
+                                                              ? 'avatars.details.savedTitle'
+                                                              : 'avatars.details.saveFailed',
+                                                        ),
                                                 ),
                                               ),
                                             );
-                                            nav.pop();
+                                            if (route?.isCurrent == true &&
+                                                ctx.mounted) {
+                                              Navigator.pop(ctx);
+                                            }
                                             await _load(force: true);
-                                          } catch (e) {
-                                            if (!mounted) return;
+                                          } catch (_) {
+                                            if (!active()) return;
                                             messenger.showSnackBar(
                                               SnackBar(
                                                 content: Text(
-                                                  'Repair-Fehler: $e',
+                                                  loc.t(
+                                                    'avatars.details.saveFailed',
+                                                  ),
                                                 ),
                                               ),
                                             );
+                                          } finally {
+                                            _busyPlaylists.remove(target);
                                           }
                                         },
                                         icon: const Icon(Icons.build),
-                                        label: const Text('Fixen'),
+                                        label: Text(loc.t('playlists.repair')),
                                       ),
                                       const SizedBox(width: 8),
                                       OutlinedButton.icon(
-                                        onPressed: () async {
-                                          final messenger =
-                                              ScaffoldMessenger.of(context);
-                                          final nav = Navigator.of(ctx);
-                                          final confirm = await showDialog<bool>(
-                                            context: context,
-                                            builder: (c2) => AlertDialog(
-                                              title: const Text(
-                                                'Löschen bestätigen',
-                                              ),
-                                              content: Text(
-                                                'Playlist "$id" wirklich löschen?',
-                                              ),
-                                              actions: [
-                                                TextButton(
-                                                  onPressed: () =>
-                                                      Navigator.pop(c2, false),
-                                                  style: TextButton.styleFrom(
-                                                    foregroundColor:
-                                                        Colors.white70,
-                                                  ),
-                                                  child: const Text(
-                                                    'Abbrechen',
-                                                  ),
-                                                ),
-                                                ElevatedButton(
-                                                  onPressed: () =>
-                                                      Navigator.pop(c2, true),
-                                                  style: ElevatedButton.styleFrom(
-                                                    backgroundColor:
-                                                        Colors.white,
-                                                    foregroundColor:
-                                                        Colors.white,
-                                                    shadowColor:
-                                                        Colors.transparent,
-                                                    padding:
-                                                        const EdgeInsets.symmetric(
-                                                          horizontal: 24,
-                                                          vertical: 12,
-                                                        ),
-                                                    shape: RoundedRectangleBorder(
-                                                      borderRadius:
-                                                          BorderRadius.circular(
-                                                            8,
-                                                          ),
-                                                    ),
-                                                  ),
-                                                  child: ShaderMask(
-                                                    shaderCallback: (bounds) =>
-                                                        const LinearGradient(
-                                                          colors: [
-                                                            AppColors.magenta,
-                                                            AppColors.lightBlue,
-                                                          ],
-                                                        ).createShader(bounds),
-                                                    child: const Text(
-                                                      'Löschen',
-                                                      style: TextStyle(
-                                                        color: Colors.white,
-                                                        fontWeight:
-                                                            FontWeight.w600,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          );
-                                          if (confirm == true) {
-                                            try {
-                                              await _svc.delete(
-                                                avatarId,
-                                                docId,
-                                              );
-                                              if (!mounted) return;
-                                              messenger.showSnackBar(
-                                                const SnackBar(
-                                                  content: Text('Gelöscht.'),
-                                                ),
-                                              );
-                                              nav.pop();
-                                              await _load(force: true);
-                                            } catch (e) {
-                                              if (!mounted) return;
-                                              messenger.showSnackBar(
-                                                SnackBar(
-                                                  content: Text(
-                                                    'Lösch-Fehler: $e',
-                                                  ),
-                                                ),
-                                              );
-                                            }
+                                        onPressed: () {
+                                          if (active()) {
+                                            _confirmDeletePlaylist(
+                                              avatarId,
+                                              docId,
+                                              diagnosis: ctx,
+                                            );
                                           }
                                         },
                                         icon: const Icon(Icons.delete_outline),
-                                        label: const Text('Löschen'),
+                                        label: Text(
+                                          loc.t('avatars.details.delete'),
+                                        ),
                                       ),
                                     ],
                                   ),
@@ -1081,7 +1065,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                         style: TextButton.styleFrom(
                           foregroundColor: Colors.white70,
                         ),
-                        child: const Text('Schließen'),
+                        child: Text(loc.t('campaignShop.close')),
                       ),
                     ],
                   ),
@@ -1089,7 +1073,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
               } catch (e) {
                 if (!mounted) return;
                 messenger.showSnackBar(
-                  SnackBar(content: Text('Diagnosefehler: $e')),
+                  SnackBar(content: Text(loc.t('gallery.loadError'))),
                 );
               }
             },
@@ -1196,11 +1180,11 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                     child: rows.isEmpty && !showDraft
                         ? ListView(
                             physics: const AlwaysScrollableScrollPhysics(),
-                            children: const [
-                              SizedBox(height: 120),
+                            children: [
+                              const SizedBox(height: 120),
                               Center(
                                 child: Text(
-                                  'Keine Playlists vorhanden',
+                                  loc.t('playlists.empty'),
                                   style: TextStyle(color: Colors.white70),
                                 ),
                               ),
@@ -1243,7 +1227,13 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                             ),
                                             const SizedBox(height: 4),
                                             Text(
-                                              'Anzeigezeit: ${p.showAfterSec}s nach Chat-Start',
+                                              loc.t(
+                                                'playlists.delay',
+                                                params: {
+                                                  'seconds': p.showAfterSec
+                                                      .toString(),
+                                                },
+                                              ),
                                               style: const TextStyle(
                                                 fontSize: 12,
                                                 color: Colors.white70,
@@ -1359,8 +1349,9 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                                                     .circle,
                                                               ),
                                                           child: IconButton(
-                                                            tooltip:
-                                                                'Cover löschen',
+                                                            tooltip: loc.t(
+                                                              'playlists.removeCover',
+                                                            ),
                                                             padding:
                                                                 EdgeInsets.zero,
                                                             constraints:
@@ -1395,7 +1386,8 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                                       child: OutlinedButton(
                                                         onPressed: () =>
                                                             _confirmDeletePlaylist(
-                                                              p,
+                                                              p.avatarId,
+                                                              p.id,
                                                             ),
                                                         style: OutlinedButton.styleFrom(
                                                           padding:
@@ -1425,8 +1417,10 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                                               MaterialTapTargetSize
                                                                   .shrinkWrap,
                                                         ),
-                                                        child: const Text(
-                                                          'Playlist löschen',
+                                                        child: Text(
+                                                          loc.t(
+                                                            'playlists.delete',
+                                                          ),
                                                         ),
                                                       ),
                                                     ),
@@ -1529,9 +1523,11 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                                                 ).createShader(
                                                                   b,
                                                                 ),
-                                                            child: const Text(
-                                                              'Scheduler',
-                                                              style: TextStyle(
+                                                            child: Text(
+                                                              loc.t(
+                                                                'playlists.schedule',
+                                                              ),
+                                                              style: const TextStyle(
                                                                 fontWeight:
                                                                     FontWeight
                                                                         .w600,

@@ -1,7 +1,9 @@
 import * as admin from 'firebase-admin';
+import {randomUUID} from 'node:crypto';
 import {FileMetadata} from '@google-cloud/storage';
 import {storageObjectPath} from './mediaDeletion';
 import {mediaKey,validMediaId} from './mediaPricing';
+import {ghostAccessRevoked,revokedPurchase} from './mediaBuyerAccess';
 
 const collection='mediaLibraryDeliveries';
 export const libraryRef=(uid:string,moment:string)=>admin.firestore().collection(collection)
@@ -9,11 +11,57 @@ export const libraryRef=(uid:string,moment:string)=>admin.firestore().collection
 export function libraryPage(id:string){return '/promotion.html?order='+id+'&file=0';}
 export async function savedLibraryOriginal(uid:string,moment:string){return (await libraryRef(uid,moment).get()).data();}
 
+// A direct checkout owns a separate, server-registered original. Invalidate
+// its old bearer URL as well as future owner reads, even on webhook replay.
+export async function revokeCheckoutOriginal(uid:string,momentId:string,orderKey:string){
+  const row=await savedLibraryOriginal(uid,momentId);
+  if(!row||row.basis!=='checkout_original')return;
+  const prefix='users/'+uid+'/moments/';
+  const parts=String(row.path).slice(prefix.length).split('/');
+  if(row.uid!==uid||row.momentId!==momentId||row.stagedOrderKey&&row.stagedOrderKey!==orderKey||
+    !row.path.startsWith(prefix)||parts.length!==2||!parts[1].startsWith(momentId+'_original_')||!row.generation)
+    throw Error('Checkout copy mismatch');
+  const file=admin.storage().bucket().file(row.path,{generation:row.generation});
+  try{
+    const [meta]=await file.getMetadata();
+    if(String(meta.generation)!==row.generation||meta.crc32c!==row.crc32c)throw Error('Checkout generation mismatch');
+    const tokens=(m:FileMetadata)=>String(m.metadata?.firebaseStorageDownloadTokens||'').split(',').filter(Boolean);
+    if(meta.metadata?.hauauAccessRevoked==='true'&&tokens(meta).length<=1)return;
+    const token=randomUUID();
+    const [updated]=await file.setMetadata({metadata:{firebaseStorageDownloadTokens:token,hauauAccessRevoked:'true'}});
+    if(tokens(updated).some(value=>value!==token)){
+      // Some storage implementations append tokens on PATCH. Reapply the
+      // metadata on the exact same bytes without an intervening delete.
+      const current=file.bucket.file(row.path);
+      await file.copy(current,{preconditionOpts:{ifGenerationMatch:row.generation},
+        metadata:{...meta.metadata,firebaseStorageDownloadTokens:token,hauauAccessRevoked:'true'}});
+      const [copy]=await current.getMetadata();
+      if(copy.crc32c!==row.crc32c||tokens(copy).some(value=>value!==token))throw Error('Checkout link still active');
+      await libraryRef(uid,momentId).update({generation:String(copy.generation)});
+    }
+  }catch(error){
+    if(Number((error as {code?:number}).code)!==404)throw error;
+  }
+}
+
 export async function registerLibraryOriginal(uid:string,momentId:string,path:string,meta:FileMetadata,name:string,
-  basis:'checkout_original'|'historical_copy',priorCount=0,maxDownloads=5,receiptId?:string){
+  basis:'checkout_original'|'historical_copy',priorCount=0,maxDownloads=5,receiptId?:string,stagedOrderKey?:string){
   if(!meta.generation||!meta.crc32c||!Number.isSafeInteger(Number(meta.size)))throw Error('Unvollständige Dateiinformationen.');
   const ref=libraryRef(uid,momentId);
-  await ref.firestore.runTransaction(async tx=>{
+  const direct=basis==='checkout_original'&&stagedOrderKey&&momentId.startsWith('cs_')?stagedOrderKey:undefined;
+  const revoked=await ref.firestore.runTransaction(async tx=>{
+    const withdrawn=!!direct&&await revokedPurchase(tx,{momentId,stagedOrderKey:direct},momentId,undefined,uid);
+    if (basis === 'historical_copy') {
+      if ((await tx.get(ref.firestore.doc('accountErasures/'+uid))).exists) throw Error('Account unavailable');
+      // An editable Moment cannot adopt an uncommitted recovery file.
+      if (path.startsWith('users/'+uid+'/moments/') && path.includes('/verified/recovery-')) {
+        if (!receiptId) throw Error('Missing historical receipt');
+        const receipt = await tx.get(ref.firestore.doc('users/'+uid+'/purchased_media/'+receiptId));
+        if (storageObjectPath(receipt.get('storedUrl'),admin.storage().bucket().name) !== path) {
+          throw Error('Historical recovery unavailable');
+        }
+      }
+    }
     const saved=await tx.get(ref);
     if(saved.exists){
       if(saved.get('uid')!==uid||saved.get('path')!==path||saved.get('crc32c')!==meta.crc32c||saved.get('size')!==Number(meta.size)||
@@ -21,7 +69,7 @@ export async function registerLibraryOriginal(uid:string,momentId:string,path:st
         throw Error('Gesicherte Originaldatei hat sich geändert.');
       // A byte-identical repair of the buyer's copy can create a new GCS generation.
       if(saved.get('generation')!==String(meta.generation))tx.update(ref,{generation:String(meta.generation)});
-      return;
+      return withdrawn;
     }
     if (basis === 'historical_copy' && !path.startsWith('users/'+uid+'/moments/')) {
       if (!receiptId) throw Error('Missing historical receipt');
@@ -36,8 +84,13 @@ export async function registerLibraryOriginal(uid:string,momentId:string,path:st
       }
     }
     tx.create(ref,{uid,momentId,path,generation:String(meta.generation),size:Number(meta.size),crc32c:meta.crc32c,...(meta.md5Hash&&{md5Hash:meta.md5Hash}),name,
-      basis,priorCount,maxDownloads,...(receiptId&&{receiptId})});
+      basis,priorCount,maxDownloads,...(receiptId&&{receiptId}),...(direct&&{stagedOrderKey:direct})});
+    return withdrawn;
   });
+  if(revoked&&direct){
+    await revokeCheckoutOriginal(uid,momentId,direct);
+    throw Error('purchase-revoked');
+  }
   return ref.id;
 }
 
@@ -72,8 +125,13 @@ export async function preserveHistoricalCopies(uid:string, receiptId:string, ava
   });
 }
 
+export async function libraryRevoked(tx:FirebaseFirestore.Transaction,uid:string,row:FirebaseFirestore.DocumentData){
+  return await revokedPurchase(tx,row,row.momentId,undefined,uid)||await ghostAccessRevoked(tx,uid,row);
+}
+
 export async function libraryClaim(uid:string,id:string){
   const row=await admin.firestore().collection(collection).doc(id).get();
+  if(row.get('uid')===uid&&await row.ref.firestore.runTransaction(tx=>libraryRevoked(tx,uid,row.data()!),{readOnly:true}))return null;
   return row.get('uid')===uid?{order:id,items:[{index:0,name:row.get('name'),...(row.get('musicLicense.schema')==='gema-single-v1'&&{musicTdmReserved:true})}]}:null;
 }
 export async function resolveLibraryFile(uid:string,data:{id?:unknown;collection?:unknown}){
@@ -99,7 +157,14 @@ export async function resolveLibraryFile(uid:string,data:{id?:unknown;collection
   const r=receipt.data()!,momentId=r.momentId??(data.collection==='moments'?data.id:r.stripeSessionId??receipt.id);
   if(!validMediaId(momentId))return null;
   const existing=await libraryRef(uid,momentId).get();
-  if(existing.exists)return libraryPage(existing.id);
+  if(existing.exists){
+    if(existing.get('uid')!==uid||existing.get('momentId')!==momentId||
+      await buyer.firestore.runTransaction(tx=>libraryRevoked(tx,uid,existing.data()!),{readOnly:true}))
+      throw Error('purchase-revoked');
+    return libraryPage(existing.id);
+  }
+  if(await buyer.firestore.runTransaction(tx=>revokedPurchase(tx,r,momentId,undefined,uid),{readOnly:true}))
+    throw Error('purchase-revoked');
   if(r.deliveryEvidenceVersion===1)throw Error('Die gesicherte Originaldatei wird bereitgestellt.');
   if(r.cartOrder){
     const cart=await buyer.firestore.collection('campaignMediaOrders').doc(r.cartOrder).get();
@@ -119,8 +184,13 @@ export async function resolveLibraryFile(uid:string,data:{id?:unknown;collection
   const moment=await buyer.collection('moments').doc(momentId).get(),m=moment.data()||{},bucket=admin.storage().bucket();
   // Earlier receipts can point at a buyer copy or at a versioned original. A
   // client-editable Moment never grants access to another user's storage.
-  const path=[r.storedUrl,m.storedUrl,r.mediaUrl||r.originalUrl,r.delivery?.mediaUrl].map(url=>storageObjectPath(url,bucket.name)).find(p=>p&&
+  let path=[r.storedUrl,m.storedUrl,r.mediaUrl||r.originalUrl,r.delivery?.mediaUrl].map(url=>storageObjectPath(url,bucket.name)).find(p=>p&&
     (p.startsWith('users/'+uid+'/moments/'+r.avatarId+'/')||r.delivery?.sourceGeneration&&storageObjectPath(r.delivery.mediaUrl,bucket.name)===p));
+  if (!path) {
+    const {recoverRetiredLink}=await import('./mediaMoment');
+    const restored=await recoverRetiredLink(receipt,r.delivery?.mediaUrl || r.mediaUrl || r.originalUrl);
+    path=storageObjectPath(restored,bucket.name);
+  }
   if(!path)return null;
   const buyerCopy=path.startsWith('users/'+uid+'/moments/'+r.avatarId+'/');
   const version=r.restoredSourceGeneration??r.delivery?.sourceGeneration;

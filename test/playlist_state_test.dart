@@ -401,6 +401,10 @@ void main() {
       expect(results, isEmpty);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
+      expect(find.text('Ungespeicherte Änderungen'), findsOneWidget);
+      expect(results, isEmpty);
+      await tester.tap(find.text('Verwerfen'));
+      await tester.pumpAndSettle();
       expect(results, [true]);
       expect(db.transactions, 2);
       expect(row['name'], 'Weekly');
@@ -533,7 +537,9 @@ void main() {
       expect(p.coverOriginalFileName, 'pic');
       expect((await svc.list('a')).map((p) => p.id), ['x', 'neighbor']);
       final issue = (await svc.validate('a')).single;
+      expect(issue['id'], 'neighbor');
       expect(issue['docId'], 'x');
+      expect(issue['problems'], contains('idMismatch'));
       expect((await svc.repair('a', issue['docId']))['status'], 'fixed');
       expect(original['id'], 'x');
       expect(original['specialSchedules'].single['origin'], 'legacy');

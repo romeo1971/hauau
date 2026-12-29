@@ -4,6 +4,7 @@ import {authorizedMaintenance,verifiedToken} from './avatarHttpAccess';
 import {verifyLiveVoice} from './avatarTraining';
 import {chatMembership} from './circles';
 import {liveVoiceChat} from './chatCapabilities';
+import {livePlaybackModel} from './serviceCredits';
 import {activeProjectId} from './config';
 import {mediaKey,validMediaId} from './mediaPricing';
 import {projectChatPlayback} from './publicAvatarDirectory';
@@ -60,7 +61,8 @@ export async function speechAccess(uid:string, data:Record<string,unknown>, acti
       if (!settings.agentId || (data.agent_id != null && settings.agentId !== data.agent_id)) return deny();
       const grants = await tx.get(db.collection('liveAvatarPayments').doc(owner).collection('requests')
         .where('agentId','==',settings.agentId));
-      if (!grants.docs.some(g => g.get('avatarId') === avatar && g.get('state') === 'ready')) return deny();
+      const models = grants.docs.filter(g => g.get('avatarId') === avatar && g.get('state') === 'ready').map(g => g.get('model'));
+      if (!livePlaybackModel(row.get('liveAvatar.model'),models)) return deny();
     }
     const turn = data.turn_id;
     let delivery = member;

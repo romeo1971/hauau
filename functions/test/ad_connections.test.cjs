@@ -65,7 +65,26 @@ test('admin role, sanitized credentials, rotation, change of accounts and stale 
   assert.ok(reads>2);
   assert.deepEqual(init.countries,['DE']);
   assert.equal((await getAutomaticConnection('meta')).token,'test-token-one');
-  const rotate=await act('admin',{...create,token:'test-token-two',previousVersion:init.version});
+  const parent=admin.firestore().doc('campaignAdConnections/meta');
+  const first=(await parent.get()).data();
+  const secret=parent.collection('emulatorTokens').doc(first.secretVersion);
+  const sealed=(await secret.get()).get('token');
+  assert.match(sealed,/^hauau-ad-v1 /);
+  assert.ok(!sealed.includes(create.token)&&!JSON.stringify(first).includes(create.token));
+  assert.ok(first.sealKey&&!JSON.stringify(init).includes(first.sealKey));
+  const unchanged=await act('admin',{...create,token:'',previousVersion:init.version});
+  assert.equal((await parent.get()).get('sealKey'),first.sealKey);
+  assert.equal((await getAutomaticConnection('meta',init.revision)).token,create.token);
+  await parent.update({sealKey:admin.firestore.FieldValue.delete()});
+  await assert.rejects(getAutomaticConnection('meta'),{code:'failed-precondition'});
+  await secret.set({token:'legacy-value'});
+  assert.equal((await getAutomaticConnection('meta')).token,'legacy-value');
+  await parent.update({sealKey:first.sealKey});
+  await assert.rejects(getAutomaticConnection('meta'),{code:'failed-precondition'});
+  await secret.set({token:sealed.slice(0,20)+(sealed[20]==='a'?'b':'a')+sealed.slice(21)});
+  await assert.rejects(getAutomaticConnection('meta'),{code:'failed-precondition'});
+  await secret.set({token:sealed});
+  const rotate=await act('admin',{...create,token:'test-token-two',previousVersion:unchanged.version});
   assert.equal(rotate.revision,init.revision);assert.notEqual(rotate.version,init.version);
   assert.equal((await getAutomaticConnection('meta',init.revision)).token,'test-token-two');
   const next=await act('admin',{...create,token:'test-token-three',payor:'Neue Firma',previousVersion:rotate.version});
@@ -75,7 +94,13 @@ test('admin role, sanitized credentials, rotation, change of accounts and stale 
   assert.equal(await getAutomaticRevision('meta'),next.revision);
   await assert.rejects(act('admin',{...create,previousVersion:init.version}),{code:'aborted'});
   const listed=JSON.stringify(await act('admin',{action:'list'}));
-  assert.ok(!listed.includes('test-token'));assert.ok(!listed.includes('secretVersion'));
+  assert.ok(!listed.includes('test-token'));assert.ok(!listed.includes('secretVersion'));assert.ok(!listed.includes('sealKey'));
+  let orphan;
+  await assert.rejects(saveAdConnection('admin','meta',{...create,previousVersion:next.version},{
+    add:async(_channel,payload)=>{orphan=payload;throw Error('response lost');},
+  }),/response lost/);
+  assert.ok(orphan.startsWith('hauau-ad-v1 ')&&!orphan.includes(create.token));
+  assert.equal((await parent.get()).get('version'),next.version);
   http.mock.mockImplementation(async()=>{throw Error('do-not-leak');});
   await assert.rejects(act('admin',{...create,previousVersion:next.version}),e=>!e.message.includes('do-not-leak')&&e.code==='failed-precondition');
   assert.equal((await getAutomaticConnection('meta')).token,'test-token-three');
@@ -85,6 +110,56 @@ test('admin role, sanitized credentials, rotation, change of accounts and stale 
   const validate=async(_channel,_input,_token)=>verifyAdConnection('tiktok',tiktok,'t',async path=>tiktokResponse(path));
   const saves=await Promise.allSettled([1,2].map(()=>saveAdConnection('admin','tiktok',{token:'test-tt',previousVersion:null},store,validate)));
   assert.equal(saves.filter(x=>x.status==='fulfilled').length,1);assert.equal(writes,1);
+});
+
+test('revocation while verifying the provider or storing a token cannot rotate the connection or its revision',async t=>{
+  const db=admin.firestore(),uid='revocable-operator',role=db.doc('campaignAdmins/'+uid);
+  const guard=db.doc('creditPackageOrders/'+uid),erasure=db.doc('accountErasures/'+uid);
+  const ref=db.doc('campaignAdConnections/meta'),original=await ref.get();
+  const history=ref.collection('revisions');
+  const revisions=async()=> (await history.get()).docs.map(row=>[row.id,row.updateTime.toMillis()]);
+  const before=await revisions();
+  let disabled=false,writes=0;
+  t.mock.method(admin.auth(),'getUser',async id=>({uid:id,disabled,emailVerified:true,email:'operator@example.invalid'}));
+  const config=await verifyAdConnection('meta',meta,'fixture',async(path,params)=>metaResponse(path,params));
+  const input={token:'dummy-only',previousVersion:original.get('version')??null};
+  const store={add:async()=>{writes++;return 'new';},read:async()=>assert.fail('read')};
+  const list=()=>manageAdConnections.run({auth:{uid},data:{action:'list'}});
+  for(const revoke of [()=>role.delete(),()=>guard.set({deletionUntil:Date.now()+60000}),
+    ()=>erasure.set({phase:'avatars'}),async()=>{disabled=true;}]){
+    await role.set({appointedBy:'issuer'});
+    assert.equal((await list()).connections.length,2);
+    await assert.rejects(saveAdConnection(uid,'meta',input,store,async()=>{await revoke();return config;}),
+      {code:'permission-denied'});
+    await assert.rejects(list(),{code:'permission-denied'});
+    assert.equal(writes,0);
+    assert.deepEqual((await ref.get()).data(),original.data());
+    assert.deepEqual(await revisions(),before);
+    await guard.delete();await erasure.delete();disabled=false;
+  }
+  await role.set({appointedBy:'issuer'});
+  const discarded=[];
+  const late={...store,add:async()=>{await role.delete();return 'unpublished';},
+    discard:async(...args)=>discarded.push(args)};
+  await assert.rejects(saveAdConnection(uid,'meta',input,late,async()=>config),{code:'permission-denied'});
+  assert.deepEqual(discarded,[['meta','unpublished']]);
+  await role.set({appointedBy:'issuer'});
+  await assert.rejects(saveAdConnection(uid,'meta',input,{...late,add:async()=>{
+    await role.delete();return original.get('secretVersion');
+  }},async()=>config),{code:'permission-denied'});
+  assert.equal(discarded.length,1);
+  const lock=ref.collection('locks').doc('rotation');
+  assert.equal((await lock.get()).exists,false);
+  await role.set({appointedBy:'issuer'});
+  await assert.rejects(saveAdConnection(uid,'meta',input,{...late,discard:async()=>{throw Error('offline');}},async()=>config),/offline/);
+  assert.equal((await lock.get()).get('unpublished'),'unpublished');
+  await lock.update({until:0});
+  await role.set({appointedBy:'issuer'});
+  await assert.rejects(saveAdConnection(uid,'meta',input,{...late,add:async()=>{throw Error('stop after recovery');}},async()=>config),/stop after recovery/);
+  assert.deepEqual(discarded,[['meta','unpublished'],['meta','unpublished']]);
+  assert.equal((await lock.get()).exists,false);
+  assert.deepEqual((await ref.get()).data(),original.data());
+  assert.deepEqual(await revisions(),before);
 });
 
 test('direct Firestore clients cannot read configured credentials, inspect historical tokens or bypass admin validation',async()=>{

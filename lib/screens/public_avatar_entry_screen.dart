@@ -1,5 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
 
 import '../screens/explore_screen.dart';
 import '../services/public_avatar_service.dart';
@@ -22,33 +24,30 @@ class _PublicAvatarEntryState extends State<PublicAvatarEntryScreen> {
   }
 
   Future<String?> _resolveAvatarId(String slug) async {
-    try {
-      // 1) Primär: slugs-Collection (slug -> avatarId), wie in deiner DB-Struktur
-      final slugDoc = await FirebaseFirestore.instance
-          .collection('slugs')
-          .doc(slug)
-          .get();
-      if (slugDoc.exists) {
-        final data = slugDoc.data();
-        final avatarId = data?['avatarId'] as String?;
-        if (avatarId != null && avatarId.isNotEmpty) {
-          return avatarId;
-        }
+    // 1) Primär: slugs-Collection (slug -> avatarId), wie in deiner DB-Struktur
+    final slugDoc = await FirebaseFirestore.instance
+        .collection('slugs')
+        .doc(slug)
+        .get();
+    if (slugDoc.exists) {
+      final data = slugDoc.data();
+      final avatarId = data?['avatarId'] as String?;
+      if (avatarId != null && avatarId.isNotEmpty) {
+        return avatarId;
       }
-
-      // 2) Fallback: direkt im Avatar-Dokument (falls slug dort gespeichert ist)
-      return await PublicAvatarService.resolveSlug(slug);
-    } catch (_) {
-      return null;
     }
+
+    // 2) Fallback: direkt im Avatar-Dokument (falls slug dort gespeichert ist)
+    return PublicAvatarService.resolveSlug(slug);
   }
 
   @override
   Widget build(BuildContext context) {
+    final future = _resolved;
     return Scaffold(
       backgroundColor: Colors.black,
       body: FutureBuilder<String?>(
-        future: _resolved,
+        future: future,
         builder: (context, snapshot) {
           if (snapshot.connectionState == ConnectionState.waiting) {
             return const Center(
@@ -58,11 +57,33 @@ class _PublicAvatarEntryState extends State<PublicAvatarEntryScreen> {
             );
           }
 
-          if (!snapshot.hasData || snapshot.data == null) {
-            return const Center(
-              child: Text(
-                'Avatar nicht gefunden',
-                style: TextStyle(color: Colors.white),
+          if (snapshot.hasError || !snapshot.hasData) {
+            final loc = context.watch<LocalizationService>();
+            return Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    loc.t(
+                      snapshot.hasError
+                          ? 'auth.errorNetworkFailed'
+                          : 'access.missing',
+                    ),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  if (snapshot.hasError)
+                    TextButton(
+                      onPressed: () {
+                        if (identical(_resolved, future)) {
+                          setState(
+                            () => _resolved = _resolveAvatarId(widget.slug),
+                          );
+                        }
+                      },
+                      child: Text(loc.t('creatorLanding.retry')),
+                    ),
+                ],
               ),
             );
           }

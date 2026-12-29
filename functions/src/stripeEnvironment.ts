@@ -50,6 +50,7 @@ export async function ownsStripeSession(session: Stripe.Checkout.Session, stripe
   if (!md || !['credits_purchase','storage_subscription','media_purchase','campaign_cart','hauau_promotion','ghost_cash'].includes(md.type)) {
     return false;
   }
+  if (md.type==='hauau_promotion' && md.checkoutProject && md.checkoutProject!==activeProjectId()) return false;
   if (account) {
     const table = md.type === 'media_purchase' ? 'mediaCheckoutOrders' : md.type === 'campaign_cart' ? 'campaignMediaOrders' : null;
     if (!table || !/^[a-f0-9]{64}$/.test(md.orderKey || '')) return false;

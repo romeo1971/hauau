@@ -448,10 +448,18 @@ async function releaseDynamics(before, after) {
         }
     }
 }
+// The directory marker is publicly readable. Group public profile edits
+// without publishing an avatar id or any details about private profiles.
+function profileGroup(id) {
+    let group = 0;
+    for (let i = 0; i < id.length; i++)
+        group = (31 * group + id.charCodeAt(i)) & 255;
+    return group;
+}
 exports.notifyPublicAvatarChange = (0, firestore_2.onDocumentWritten)({
     document: 'avatars/{avatarId}', region, retry: true,
 }, async (event) => {
-    var _a, _b, _c, _d, _e, _f, _g;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j;
     const id = event.params.avatarId;
     const oldNames = (0, avatarAccess_1.privateNames)((_a = event.data) === null || _a === void 0 ? void 0 : _a.before.data()), newNames = (0, avatarAccess_1.privateNames)((_b = event.data) === null || _b === void 0 ? void 0 : _b.after.data());
     const sourceKeys = [...nameFields, 'shortBio', 'greetingText', 'imageTimeline.explorerVisible', 'training.heroVideoUrl'];
@@ -478,12 +486,19 @@ exports.notifyPublicAvatarChange = (0, firestore_2.onDocumentWritten)({
     if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged || guestCandidateChanged || nameChanged) {
         const db = admin.firestore();
         const changes = db.doc('publicAvatarDirectory/changes');
-        const revision = { revision: firestore_1.FieldValue.serverTimestamp() };
+        const group = before && after && ((_g = event.data) === null || _g === void 0 ? void 0 : _g.before.get('userId')) === ((_h = event.data) === null || _h === void 0 ? void 0 : _h.after.get('userId'))
+            ? profileGroup(id) : null;
         await db.runTransaction(async (tx) => {
             var _a;
-            const stamp = (await tx.get(changes)).get('revision');
+            const current = await tx.get(changes);
+            const stamp = current.get('revision');
+            // Other writers can merge a new global revision into the same marker.
+            // Only a group stamped in this exact commit is specific to one profile.
+            const scoped = stamp && current.get('profileRevision') && stamp.isEqual(current.get('profileRevision'));
+            const revision = { revision: firestore_1.FieldValue.serverTimestamp(),
+                ...(stamp && group !== null && { previousRevision: stamp, profileGroup: group, profileRevision: firestore_1.FieldValue.serverTimestamp() }) };
             const update = (_a = event.data) === null || _a === void 0 ? void 0 : _a.after.updateTime;
-            const covered = update && stamp && (stamp.seconds > update.seconds ||
+            const covered = update && stamp && (!scoped || group === current.get('profileGroup')) && (stamp.seconds > update.seconds ||
                 (stamp.seconds === update.seconds && stamp.nanoseconds >= update.nanoseconds));
             if (!nameChanged) {
                 if (!covered)
@@ -502,7 +517,7 @@ exports.notifyPublicAvatarChange = (0, firestore_2.onDocumentWritten)({
                 tx.set(changes, revision);
         });
     }
-    if (((_g = event.data) === null || _g === void 0 ? void 0 : _g.before.exists) && event.data.after.exists && !event.data.after.get('deletionReceipt')) {
+    if (((_j = event.data) === null || _j === void 0 ? void 0 : _j.before.exists) && event.data.after.exists && !event.data.after.get('deletionReceipt')) {
         await releaseDynamics(event.data.before, event.data.after);
     }
 });

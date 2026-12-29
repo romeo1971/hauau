@@ -77,8 +77,8 @@ exports.manageMediaMusicRights = (0, https_1.onCall)({ region: 'us-central1', me
         if (expectedUrl !== raw.url)
             throw new https_1.HttpsError('aborted', 'The source file changed.');
         const key = (0, mediaPricing_1.mediaKey)([avatarId, mediaType, documentId]);
-        const version = (0, mediaPricing_1.sourceVersion)({ key, sellerId: auth.uid, mediaUrl: raw.url, sourceCreatedAt: snapshot.createTime });
-        const path = raw.storagePath || raw.url;
+        const version = (0, mediaPricing_1.sourceVersion)({ key, sellerId: auth.uid, mediaUrl: (0, mediaPricing_1.identityUrl)(raw), sourceCreatedAt: snapshot.createTime });
+        const path = raw.storagePath || (0, mediaPricing_1.identityUrl)(raw);
         const bucketName = admin.app().options.storageBucket;
         const managedPath = bucketName ? (0, mediaMoment_1.sourcePath)({ avatarId, sellerId: auth.uid }, raw.url) : null;
         if (bucketName && !managedPath && (0, mediaDeletion_1.storageObjectPath)(raw.url, bucketName) != null) {

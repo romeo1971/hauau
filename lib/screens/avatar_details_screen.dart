@@ -660,7 +660,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   static const int _creditsPerLiveAvatarGeneration = 250;
   final List<File> _newImageFiles = [];
   final List<File> _newVideoFiles = [];
-  final List<File> _newTextFiles = [];
+  final List<XFile> _newTextFiles = [];
+  final _pendingTextPaths = <Object, String>{};
+  final _pendingTextUrls = <String, String>{};
   String? _activeAudioUrl; // ausgewählte Stimmprobe
   String? _profileImageUrl; // Hero-Image
   String? _profileLocalPath; // Hero-Image (lokal, noch nicht hochgeladen)
@@ -1007,21 +1009,26 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     if (!mounted) return;
 
     bool dontShowAgain = false;
+    final loc = context.read<LocalizationService>();
 
     await showDialog(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
           backgroundColor: const Color(0xFF1A1A1A),
+          scrollable: true,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
           ),
           title: Stack(
+            alignment: Alignment.center,
             children: [
-              const Center(
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
                 child: Text(
-                  'Startseiten-Galerie',
-                  style: TextStyle(
+                  loc.t('avatars.details.homeGallery'),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
                     color: Colors.white,
                     fontSize: 20,
                     fontWeight: FontWeight.bold,
@@ -1033,6 +1040,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 right: -8,
                 child: IconButton(
                   icon: const Icon(Icons.close, color: Colors.white54),
+                  tooltip: loc.t('campaignShop.close'),
                   onPressed: () => Navigator.of(context).pop(),
                 ),
               ),
@@ -1051,9 +1059,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                             .extension<AppGradients>()!
                             .magentaBlue
                             .createShader(bounds),
-                        child: const Text(
-                          'Aktivierte Bilder',
-                          style: TextStyle(
+                        child: Text(
+                          loc.t('avatars.details.enabledImages'),
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
                             color: Colors.white,
                             fontSize: 12,
                             height: 1.5,
@@ -1062,13 +1071,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                         ),
                       ),
                     ),
-                    const TextSpan(
-                      text:
-                          '\nrotieren auf Deiner Startseite\nim 2-Sekunden-Takt.\n\n'
-                          'Das verhindert schnelles Wegswipen (Nutzer verlässt Seite) '
-                          'und motiviert Besucher, mit Dir in Kontakt zu treten.\n\n'
-                          'Mehr Bilder = mehr Interesse!',
-                      style: TextStyle(
+                    TextSpan(
+                      text: "\n${loc.t('avatars.details.galleryHint')}",
+                      style: const TextStyle(
                         color: Colors.white70,
                         fontSize: 12,
                         height: 1.5,
@@ -1125,10 +1130,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                           : null,
                     ),
                     const SizedBox(width: 8),
-                    const Flexible(
+                    Flexible(
                       child: Text(
-                        'Diesen Dialog nicht mehr anzeigen',
-                        style: TextStyle(
+                        loc.t('avatars.details.hideDialog'),
+                        style: const TextStyle(
                           color: Colors.white70,
                           fontSize: 11,
                           height: 1.0,
@@ -1164,9 +1169,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   shaderCallback: (bounds) => Theme.of(
                     context,
                   ).extension<AppGradients>()!.magentaBlue.createShader(bounds),
-                  child: const Text(
-                    'Verstanden',
-                    style: TextStyle(
+                  child: Text(
+                    loc.t('playlist.timeline.gotIt'),
+                    style: const TextStyle(
                       color: Colors.white,
                       fontSize: 16,
                       fontWeight: FontWeight.w600,
@@ -1693,6 +1698,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   Future<void> _createSlugFlow() async {
     if (_avatarData == null) return;
+    final loc = context.read<LocalizationService>();
     final TextEditingController ctrl = TextEditingController();
     // Vorschlag aus Vorname/Nickname/Nachname
     final parts = <String>[];
@@ -1733,6 +1739,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         List<String> suggestions = buildSuggestions();
         return StatefulBuilder(
           builder: (ctx2, setDlg) => AlertDialog(
+            scrollable: true,
             backgroundColor: const Color(0xFF1A1A1A),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(12),
@@ -1741,18 +1748,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               shaderCallback: (b) => Theme.of(
                 ctx2,
               ).extension<AppGradients>()!.magentaBlue.createShader(b),
-              child: const Text(
-                'Avatar URL anlegen',
-                style: TextStyle(color: Colors.white),
+              child: Text(
+                loc.t('avatars.details.createUrl'),
+                style: const TextStyle(color: Colors.white),
               ),
             ),
             content: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Wähle deinen eindeutigen Namen (nur einmal festlegbar):',
-                  style: TextStyle(color: Colors.white70, fontSize: 13),
+                Text(
+                  loc.t('avatars.details.chooseUrl'),
+                  style: const TextStyle(color: Colors.white70, fontSize: 13),
                 ),
                 const SizedBox(height: 10),
                 Wrap(
@@ -1794,11 +1801,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   controller: ctrl,
                   autofocus: true,
                   style: const TextStyle(color: Colors.white),
-                  decoration: const InputDecoration(
-                    labelText: 'Name',
-                    labelStyle: TextStyle(color: Colors.white70),
-                    hintText: 'z. B. ralf-matten',
-                    hintStyle: TextStyle(color: Colors.white38),
+                  decoration: InputDecoration(
+                    labelText: loc.t('common.name'),
+                    labelStyle: const TextStyle(color: Colors.white70),
+                    hintText: 'ralf-matten',
+                    hintStyle: const TextStyle(color: Colors.white38),
                   ),
                   onChanged: (v) {
                     final s = _slugify(v);
@@ -1813,7 +1820,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   },
                 ),
                 const SizedBox(height: 8),
-                Row(
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     ElevatedButton(
                       onPressed: checking
@@ -1855,21 +1865,20 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                               height: 16,
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
-                          : const Text('Prüfen'),
+                          : Text(loc.t('avatars.details.checkName')),
                     ),
-                    const SizedBox(width: 10),
                     if (checked && available)
-                      const Text(
-                        'Verfügbar',
-                        style: TextStyle(
+                      Text(
+                        loc.t('avatars.details.availableName'),
+                        style: const TextStyle(
                           color: Color(0xFF00FF94),
                           fontWeight: FontWeight.w700,
                         ),
                       )
                     else if (checked && !available)
-                      const Text(
-                        'Schon vergeben',
-                        style: TextStyle(
+                      Text(
+                        loc.t('avatars.details.usedName'),
+                        style: const TextStyle(
                           color: Colors.redAccent,
                           fontWeight: FontWeight.w700,
                         ),
@@ -1892,8 +1901,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                     ),
                     IconButton(
                       tooltip: (checked && available)
-                          ? 'URL kopieren'
-                          : 'Bitte zuerst prüfen',
+                          ? loc.t('creatorLanding.copy')
+                          : loc.t('avatars.details.checkFirst'),
                       onPressed: (checked && available)
                           ? () async {
                               final url =
@@ -1901,7 +1910,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                               await Clipboard.setData(ClipboardData(text: url));
                               if (context.mounted) {
                                 ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('Kopiert')),
+                                  SnackBar(
+                                    content: Text(
+                                      loc.t('campaignShop.linkCopied'),
+                                    ),
+                                  ),
                                 );
                               }
                             }
@@ -1927,16 +1940,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   ],
                 ),
                 const SizedBox(height: 10),
-                const Text(
-                  'Achtung: Diese URL ist endgültig und kann später NICHT geändert werden.',
-                  style: TextStyle(color: Colors.white70, fontSize: 12),
+                Text(
+                  loc.t('avatars.details.permanentUrl'),
+                  style: const TextStyle(color: Colors.white70, fontSize: 12),
                 ),
               ],
             ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx2, false),
-                child: const Text('Abbrechen'),
+                child: Text(
+                  context.read<LocalizationService>().t('buttons.cancel'),
+                ),
               ),
               ElevatedButton(
                 onPressed: (checked && available)
@@ -1975,9 +1990,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                         } catch (_) {
                           if (mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
+                              SnackBar(
                                 content: Text(
-                                  'Dieser Name wurde soeben vergeben. Bitte anderen wählen.',
+                                  loc.t('avatars.details.urlConflict'),
                                 ),
                               ),
                             );
@@ -1985,7 +2000,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                         }
                       }
                     : null,
-                child: const Text('Sichern'),
+                child: Text(loc.t('avatars.details.saveTooltip')),
               ),
             ],
           ),
@@ -1993,22 +2008,26 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       },
     );
     if (ok == true && mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Avatar URL gespeichert')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(loc.t('avatars.details.savedUrl'))),
+      );
     }
   }
 
   Future<void> _showSlugInfo() async {
     final s = _avatarSlug;
     if (s == null || s.isEmpty) return;
+    final loc = context.read<LocalizationService>();
     final url = 'https://www.hauau.de/#/avatar/$s';
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1A1A1A),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        title: const Text('Avatar URL', style: TextStyle(color: Colors.white)),
+        title: Text(
+          loc.t('avatars.details.avatarUrl'),
+          style: const TextStyle(color: Colors.white),
+        ),
         content: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -2020,13 +2039,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               ),
             ),
             IconButton(
-              tooltip: 'In Zwischenablage kopieren',
+              tooltip: loc.t('creatorLanding.copy'),
               onPressed: () async {
                 await Clipboard.setData(ClipboardData(text: url));
                 if (mounted) {
-                  ScaffoldMessenger.of(
-                    context,
-                  ).showSnackBar(const SnackBar(content: Text('Kopiert')));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(loc.t('campaignShop.linkCopied'))),
+                  );
                 }
               },
               icon: ShaderMask(
@@ -2041,7 +2060,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Schließen'),
+            child: Text(loc.t('campaignShop.close')),
           ),
         ],
       ),
@@ -2397,9 +2416,15 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         final url = 'https://www.hauau.de/#/avatar/$s';
         await Clipboard.setData(ClipboardData(text: url));
         if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('Kopiert')));
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                context.read<LocalizationService>().t(
+                  'campaignShop.linkCopied',
+                ),
+              ),
+            ),
+          );
         }
       },
       onTabChanged: _switchProfileTab,
@@ -2758,22 +2783,23 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   */
 
   Widget _buildRoleDropdown() {
+    final loc = context.watch<LocalizationService>();
     final items = <Map<String, String>>[
-      {'key': 'explicit', 'label': 'Explicit Content'},
-      {'key': 'live_coach', 'label': 'Live Coach'},
-      {'key': 'trauer', 'label': 'Trauerbegleitung'},
-      {'key': 'love_coach', 'label': 'Love Coach'},
-      {'key': 'verkaeufer', 'label': 'Verkäufer'},
-      {'key': 'berater', 'label': 'Berater'},
-      {'key': 'freund', 'label': 'Freund'},
-      {'key': 'lehrer_coach', 'label': 'Lehrer/Coach'},
-      {'key': 'pfarrer', 'label': 'Pfarrer (Beichte)'},
-      {'key': 'psychiater', 'label': 'Psychiater'},
-      {'key': 'seelsorger', 'label': 'Seelsorger'},
-      {'key': 'medizinisch', 'label': 'Medizinischer Berater'},
+      {'key': 'explicit', 'label': loc.t('avatars.details.explicit')},
+      {'key': 'live_coach', 'label': loc.t('avatars.details.liveCoach')},
+      {'key': 'trauer', 'label': loc.t('avatars.details.grief')},
+      {'key': 'love_coach', 'label': loc.t('avatars.details.loveCoach')},
+      {'key': 'verkaeufer', 'label': loc.t('avatars.details.sales')},
+      {'key': 'berater', 'label': loc.t('avatars.details.advisor')},
+      {'key': 'freund', 'label': loc.t('avatars.details.friend')},
+      {'key': 'lehrer_coach', 'label': loc.t('avatars.details.teacher')},
+      {'key': 'pfarrer', 'label': loc.t('avatars.details.priest')},
+      {'key': 'psychiater', 'label': loc.t('avatars.details.psychiatrist')},
+      {'key': 'seelsorger', 'label': loc.t('avatars.details.spiritual')},
+      {'key': 'medizinisch', 'label': loc.t('avatars.details.medical')},
     ];
     return CustomDropdown<String>(
-      label: 'Rolle',
+      label: loc.t('avatars.details.role'),
       value: _role,
       items: items
           .map(
@@ -3136,6 +3162,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     if (_voicesLoading) {
       return const LinearProgressIndicator(minHeight: 3);
     }
+    final loc = context.watch<LocalizationService>();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -3150,49 +3177,57 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text(
-              _useOwnVoice ? 'Eigene Stimme' : 'Externe Stimme',
-              style: const TextStyle(color: Colors.white70, fontSize: 14),
+            Expanded(
+              child: Text(
+                loc.t('voiceSelection'),
+                style: const TextStyle(color: Colors.white70, fontSize: 14),
+              ),
             ),
-            MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                onTap: _voiceSelectionSaving
-                    ? null
-                    : () => _saveVoiceSelection(useOwnVoice: !_useOwnVoice),
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        _useOwnVoice ? 'Eigene' : 'Externe',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
+            Flexible(
+              child: MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  onTap: _voiceSelectionSaving
+                      ? null
+                      : () => _saveVoiceSelection(useOwnVoice: !_useOwnVoice),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            _useOwnVoice
+                                ? loc.t('avatars.details.ownVoice')
+                                : loc.t('avatars.details.externalVoice'),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                            ),
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 6),
-                      ShaderMask(
-                        shaderCallback: (bounds) => const LinearGradient(
-                          colors: [AppColors.magenta, AppColors.lightBlue],
-                        ).createShader(bounds),
-                        child: Icon(
-                          _useOwnVoice
-                              ? Icons.check_circle
-                              : Icons.circle_outlined,
-                          color: Colors.white,
-                          size: 18,
+                        const SizedBox(width: 6),
+                        ShaderMask(
+                          shaderCallback: (bounds) => const LinearGradient(
+                            colors: [AppColors.magenta, AppColors.lightBlue],
+                          ).createShader(bounds),
+                          child: Icon(
+                            _useOwnVoice
+                                ? Icons.check_circle
+                                : Icons.circle_outlined,
+                            color: Colors.white,
+                            size: 18,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -3203,7 +3238,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         // Dropdown nur wenn "Externe Stimme" aktiv
         if (!_useOwnVoice)
           CustomDropdown<String>(
-            label: 'ElevenLabs Stimme',
+            label: loc.t('avatars.details.elevenVoiceSelectTitle'),
             enabled: !_voiceSelectionSaving,
             value:
                 _elevenVoices.any(
@@ -3211,10 +3246,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 )
                 ? _selectedVoiceId
                 : null,
-            hint: 'Stimme wählen',
+            hint: loc.t('avatars.details.voiceSelectLabel'),
             items: _elevenVoices.map((v) {
               final id = (v['voice_id'] ?? v['voiceId'] ?? '') as String;
-              final name = (v['name'] ?? 'Stimme') as String;
+              final name =
+                  (v['name'] ?? loc.t('avatars.details.voiceFallbackName'))
+                      as String;
               return DropdownMenuItem<String>(
                 value: id,
                 child: Text(name, style: const TextStyle(color: Colors.white)),
@@ -3443,7 +3480,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
     // Lokale (neu hinzugefügte) Textdateien – noch nicht hochgeladen
     for (final f in _newTextFiles) {
-      final name = pathFromLocalFile(f.path);
+      final name = f.name;
       items.add(
         _NamedItem(
           name: name,
@@ -4183,12 +4220,14 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           );
         });
         _showSystemSnack(
-          'Rolle gespeichert - wird beim nächsten Training berücksichtigt',
+          context.read<LocalizationService>().t('avatars.details.roleSaved'),
         );
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
-        _showSystemSnack('Fehler beim Speichern der Rolle: $e');
+        _showSystemSnack(
+          context.read<LocalizationService>().t('avatars.details.saveFailed'),
+        );
       }
     }
   }
@@ -4403,6 +4442,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   String _fileNameFromUrl(String url) {
+    final imported = RegExp(
+      r'/texts/import_[A-Za-z0-9]{20}_(.+)$',
+    ).firstMatch(Uri.tryParse(url)?.pathSegments.join('/') ?? '');
+    if (imported != null) return imported.group(1)!;
     // Verhindert kurzzeitig den technischen Pfad (Zahlenname), bis Mapping geladen ist
     final digest = _voiceSampleKey(url);
     if (digest != null) {
@@ -4470,8 +4513,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
   }
 
-  Future<void> _openLocalFile(File f) async {
-    final uri = Uri.file(f.path);
+  Future<void> _openLocalFile(XFile f) async {
+    final uri = kIsWeb ? Uri.parse(f.path) : Uri.file(f.path);
     if (await canLaunchUrl(uri)) {
       await launchUrl(uri, mode: LaunchMode.platformDefault);
     }
@@ -4484,7 +4527,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     ).showSnackBar(SnackBar(content: Text(message)));
   }
 
-  Future<void> _confirmDeleteLocalText(File f) async {
+  Future<void> _confirmDeleteLocalText(XFile f) async {
+    if (_isSaving) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -4496,7 +4540,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         content: Text(
           context.read<LocalizationService>().t(
             'avatars.details.confirmRemoveFileContent',
-            params: {'name': pathFromLocalFile(f.path)},
+            params: {'name': f.name},
           ),
         ),
         actions: [
@@ -4534,14 +4578,26 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         ],
       ),
     );
-    if (ok == true && mounted) {
+    if (ok == true && mounted && !_isSaving) {
       setState(() => _newTextFiles.remove(f));
     }
   }
 
   Future<void> _confirmDeleteRemoteText(String url) async {
     final avatar = _avatarData;
-    if (avatar == null || _isSaving || !_removingTextFiles.add(url)) return;
+    final login = currentOwnerLogin();
+    if (avatar == null ||
+        login == null ||
+        avatar.userId != login.uid ||
+        _isSaving ||
+        !_removingTextFiles.add(url)) {
+      return;
+    }
+    bool current() =>
+        mounted &&
+        currentOwnerLogin() == login &&
+        _avatarData?.id == avatar.id &&
+        _avatarData?.userId == login.uid;
     try {
       final locSvc = context.read<LocalizationService>();
       final ok = await showDialog<bool>(
@@ -4590,7 +4646,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ],
         ),
       );
-      if (ok == true && mounted && _avatarData?.id == avatar.id) {
+      if (ok == true && current()) {
         // Fortschritts-Notifier entfernt (nicht genutzt)
         await _showBlockingProgress<void>(
           title: locSvc.t('avatars.details.deletingTitle'),
@@ -4599,7 +4655,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           task: () async {
             try {
               await _manageMemoryFiles(avatar.id, 'delete', url: url);
-              if (!mounted || _avatarData?.id != avatar.id) return;
+              if (!current()) return;
               setState(() {
                 _textFileUrls.remove(url);
                 _avatarData = _avatarData!.copyWith(
@@ -4607,8 +4663,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 );
               });
             } catch (_) {
-              if (mounted)
+              if (current()) {
                 _showSystemSnack(locSvc.t('avatars.details.deleteFailed'));
+              }
             }
           },
         );
@@ -4989,15 +5046,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     return url;
   }
 
-  String pathFromLocalFile(String p) {
-    try {
-      final parts = p.split('/');
-      return parts.isNotEmpty ? parts.last : p;
-    } catch (_) {
-      return p;
-    }
-  }
-
   String _slugify(String input) {
     var text = input.trim().toLowerCase();
     // Verwende die ersten ~3 Schlüsselwörter (max.)
@@ -5329,9 +5377,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     return await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
-            title: const Text('⚠️ Neues Hero-Video?'),
-            content: const Text(
-              'Durch das Setzen eines neuen Hero-Videos wird das generierte Basic Dynamics Video gelöscht.\n\nMöchtest du fortfahren?',
+            title: Text(
+              ctx.watch<LocalizationService>().t('avatars.deleteGenerated'),
+            ),
+            content: Text(
+              ctx.watch<LocalizationService>().t('avatars.replaceHero'),
             ),
             actions: [
               TextButton(
@@ -5342,7 +5392,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               ),
               TextButton(
                 onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Fortfahren'),
+                child: Text(
+                  ctx.watch<LocalizationService>().t('avatars.setup.next'),
+                ),
               ),
             ],
           ),
@@ -5527,9 +5579,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       final base = dotenv.env['BITHUMAN_BASE_URL']?.trim();
       if (base == null || base.isEmpty) {
         _showSystemSnack(
-          context.read<LocalizationService>().t(
-            'avatars.details.bithumanBaseUrlMissing',
-          ),
+          context.read<LocalizationService>().t('training.failed'),
         );
         return;
       }
@@ -5626,10 +5676,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               );
               if (ok) _applyAvatar(updated);
             } else {
-              final b = await fRes.stream.bytesToString();
-              throw Exception(
-                'Figure create fehlgeschlagen: ${fRes.statusCode} ${b.isNotEmpty ? b : ''}',
-              );
+              await fRes.stream.drain<void>();
+              throw StateError(locSvc.t('training.failed'));
             }
           }
 
@@ -5676,21 +5724,16 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               ),
             );
           } else {
-            final body = await streamed.stream.bytesToString();
+            await streamed.stream.drain<void>();
             if (!mounted) return;
-            _showSystemSnack(
-              'Generierung fehlgeschlagen: ${streamed.statusCode} ${body.isNotEmpty ? body : ''}',
-            );
+            _showSystemSnack(locSvc.t('training.failed'));
           }
         },
       );
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       _showSystemSnack(
-        context.read<LocalizationService>().t(
-          'avatars.details.errorGeneric',
-          params: {'msg': '$e'},
-        ),
+        context.read<LocalizationService>().t('training.failed'),
       );
     } finally {
       if (mounted) setState(() => _isGeneratingAvatar = false);
@@ -6061,6 +6104,14 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         currentOwnerLogin() == login;
     if (!current()) return;
     unawaited(VideoTrimService.resumeSourceCleanup(login));
+    void showRecoveryError() {
+      if (mounted && current()) {
+        _showSystemSnack(
+          context.read<LocalizationService>().t('gallery.recoveryError'),
+        );
+      }
+    }
+
     try {
       final recovery = GalleryUploadRecovery(
         avatarId: avatarId,
@@ -6068,6 +6119,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       );
       final files = await recovery.resume(
         profileOnly: true,
+        onRecoveryError: showRecoveryError,
         onProfileCommitted: (update) {
           if (current()) _applyProfileMediaUpdate(avatarId, update);
         },
@@ -6090,6 +6142,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
     } on FirebaseException {
       // The reservation remains available on the next connected visit.
+      showRecoveryError();
     }
   }
 
@@ -6651,16 +6704,22 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<void> _onAddTexts() async {
+    if (_isSaving) return;
+    final avatar = _avatarData;
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['txt', 'md', 'rtf'],
       allowMultiple: true,
+      withData: kIsWeb,
     );
-    if (result != null) {
+    if (result != null &&
+        mounted &&
+        !_isSaving &&
+        avatar != null &&
+        avatar.id == _avatarData?.id &&
+        avatar.userId == FirebaseAuth.instance.currentUser?.uid) {
       setState(() {
-        for (final f in result.files) {
-          if (f.path != null) _newTextFiles.add(File(f.path!));
-        }
+        _newTextFiles.addAll(result.xFiles);
         _updateDirty();
       });
     }
@@ -6771,6 +6830,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Widget _buildInputFields() {
+    final loc = context.watch<LocalizationService>();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -6801,8 +6861,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             // firstNamePublic Toggle
             Tooltip(
               message: (_avatarData?.firstNamePublic ?? false)
-                  ? 'Wird im Chat angezeigt'
-                  : 'Wird nicht im Chat angezeigt',
+                  ? loc.t('avatars.details.shownInChat')
+                  : loc.t('avatars.details.hiddenInChat'),
               child: GestureDetector(
                 onTap: () async {
                   final previous = _avatarData;
@@ -6921,8 +6981,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             // nicknamePublic Toggle
             Tooltip(
               message: (_avatarData?.nicknamePublic ?? false)
-                  ? 'Wird im Chat angezeigt'
-                  : 'Wird nicht im Chat angezeigt',
+                  ? loc.t('avatars.details.shownInChat')
+                  : loc.t('avatars.details.hiddenInChat'),
               child: GestureDetector(
                 onTap: () async {
                   final previous = _avatarData;
@@ -7041,8 +7101,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             // lastNamePublic Toggle
             Tooltip(
               message: (_avatarData?.lastNamePublic ?? false)
-                  ? 'Wird im Chat angezeigt'
-                  : 'Wird nicht im Chat angezeigt',
+                  ? loc.t('avatars.details.shownInChat')
+                  : loc.t('avatars.details.hiddenInChat'),
               child: GestureDetector(
                 onTap: () async {
                   final previous = _avatarData;
@@ -7214,7 +7274,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                             (_cityController.text.trim().isEmpty &&
                                     _postalCodeController.text.trim().isEmpty &&
                                     _countryController.text.trim().isEmpty)
-                                ? 'Deine Adresse'
+                                ? loc.t('profile.address')
                                 : _buildRegionSummary(),
                             style: TextStyle(
                               color:
@@ -7330,6 +7390,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Widget _buildDeleteAvatarTile() {
+    final t = context.watch<LocalizationService>().t;
     return Theme(
       data: Theme.of(context).copyWith(
         dividerColor: Colors.white24,
@@ -7338,13 +7399,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       child: ExpansionTile(
         initiallyExpanded: false,
         leading: const Icon(Icons.delete_forever, color: Colors.red),
-        title: const Text(
-          'Avatar löschen',
-          style: TextStyle(color: Colors.red),
+        title: Text(
+          t('avatars.deleteTitle'),
+          style: const TextStyle(color: Colors.red),
         ),
-        subtitle: const Text(
-          'Den Avatar vollständig löschen – inklusive aller Verknüpfungen.',
-          style: TextStyle(color: Colors.white70),
+        subtitle: Text(
+          t('avatars.deleteSummary'),
+          style: const TextStyle(color: Colors.white70),
         ),
         children: [
           Padding(
@@ -7352,7 +7413,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             child: Align(
               alignment: Alignment.centerLeft,
               child: Text(
-                'Achtung: Dieser Vorgang entfernt alle Avatardaten, Medien, Playlists und Timeline‑Einträge. Deine gespeicherten Momente bleiben erhalten.',
+                t('avatars.deleteWarning'),
                 style: TextStyle(color: Colors.white.withValues(alpha: 0.8)),
               ),
             ),
@@ -7370,7 +7431,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                       side: const BorderSide(color: Colors.red),
                       foregroundColor: Colors.red,
                     ),
-                    child: const Text('Avatar endgültig löschen'),
+                    child: Text(t('common.deleteForever')),
                   ),
                 ),
               ],
@@ -7395,73 +7456,79 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<void> _confirmAvatarDeletion(AvatarData target) async {
+    final login = currentOwnerLogin();
+    bool current() =>
+        mounted &&
+        login?.uid == target.userId &&
+        currentOwnerLogin() == login &&
+        _avatarData?.id == target.id;
+    if (!current()) return;
+    final t = context.read<LocalizationService>().t;
     final ok1 = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Avatar löschen?'),
-        content: const Text(
-          'Willst du diesen Avatar wirklich vollständig löschen?',
-        ),
+        scrollable: true,
+        title: Text(t('avatars.deleteTitle')),
+        content: Text(t('avatars.deleteQuestion')),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Abbrechen'),
+            child: Text(t('buttons.cancel')),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Ja, löschen'),
+            child: Text(t('avatars.details.delete')),
           ),
         ],
       ),
     );
-    if (ok1 != true || !mounted || _avatarData?.id != target.id) return;
+    if (ok1 != true || !mounted || !current()) return;
 
     final ok2 = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Wirklich endgültig löschen?'),
-        content: const Text(
-          'Dieser Vorgang kann nicht rückgängig gemacht werden.',
-        ),
+        scrollable: true,
+        title: Text(t('common.deleteForever')),
+        content: Text(t('common.irreversible')),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Abbrechen'),
+            child: Text(t('buttons.cancel')),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Endgültig löschen',
-              style: TextStyle(color: Colors.red),
+            child: Text(
+              t('common.deleteForever'),
+              style: const TextStyle(color: Colors.red),
             ),
           ),
         ],
       ),
     );
-    if (ok2 != true || !mounted || _avatarData?.id != target.id) return;
+    if (ok2 != true || !mounted || !current()) return;
 
     try {
       final success = await AvatarService().deleteAvatar(target.id);
-      if (!mounted) return;
+      if (!mounted || currentOwnerLogin() != login) return;
       if (success) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(const SnackBar(content: Text('Avatar gelöscht')));
+        ).showSnackBar(SnackBar(content: Text(t('access.deleted'))));
         Navigator.pushNamedAndRemoveUntil(
           context,
           '/avatar-list',
           (r) => false,
         );
       } else {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Löschen fehlgeschlagen')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(t('avatars.details.deleteFailed'))),
+        );
       }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Fehler: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(t('avatars.details.deleteFailed'))),
+      );
     }
   }
 
@@ -7569,7 +7636,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           // Kollisionen vermeiden innerhalb der aktuellen Session-Liste
           final existingNames = <String>{
             ..._textFileUrls.map(_fileNameFromUrl),
-            ..._newTextFiles.map((f) => pathFromLocalFile(f.path)),
+            ..._newTextFiles.map((f) => f.name),
           };
           filename = _uniqueFileName(filename, existingNames);
 
@@ -7578,6 +7645,28 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
         // 1) Upload neue Dateien und URLs sammeln
         final avatarId = _avatarData!.id;
+        final uid = _avatarData!.userId;
+        void requireCurrentOwner() {
+          if (!mounted ||
+              _avatarData?.id != avatarId ||
+              _avatarData?.userId != uid ||
+              FirebaseAuth.instance.currentUser?.uid != uid) {
+            throw StateError('Avatar changed');
+          }
+        }
+
+        requireCurrentOwner();
+        String textPath(Object source, String name) {
+          requireCurrentOwner();
+          return _pendingTextPaths.putIfAbsent((uid, avatarId, source), () {
+            final id = FirebaseFirestore.instance
+                .collection('avatars')
+                .doc()
+                .id;
+            return 'avatars/$avatarId/texts/import_${id}_$name';
+          });
+        }
+
         final allImages = [..._imageUrls];
         final allVideos = [..._videoUrls];
         final allTexts = [..._textFileUrls];
@@ -7653,14 +7742,17 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
         // Freitext als sichtbare Datei hochladen (in Liste aufnehmen)
         if (freeText.isNotEmpty && freeTextLocalFileName != null) {
-          final storageCopyPath =
-              'avatars/$avatarId/texts/$freeTextLocalFileName';
-          final copyUrl = await FirebaseStorageService.uploadTextBytes(
-            Uint8List.fromList(utf8.encode(freeText)),
-            customPath: storageCopyPath,
-          );
+          final storageCopyPath = textPath(freeText, freeTextLocalFileName);
+          final copyUrl =
+              _pendingTextUrls[storageCopyPath] ??
+              await FirebaseStorageService.uploadTextBytes(
+                Uint8List.fromList(utf8.encode(freeText)),
+                customPath: storageCopyPath,
+              );
           if (copyUrl != null) {
-            allTexts.add(copyUrl);
+            requireCurrentOwner();
+            _pendingTextUrls[storageCopyPath] = copyUrl;
+            if (!allTexts.contains(copyUrl)) allTexts.add(copyUrl);
             changedTextUrls.add(copyUrl);
           } else {
             throw StateError(locSvc.t('avatars.details.saveFailed'));
@@ -7679,29 +7771,45 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             progress: txtProgress,
             task: () async {
               for (int i = 0; i < _newTextFiles.length; i++) {
-                final baseName = p.basename(_newTextFiles[i].path);
+                final file = _newTextFiles[i];
+                final baseName = p.basename(file.name);
                 final safeName = baseName.endsWith('.txt')
                     ? baseName
                     : '$baseName.txt';
-                final storagePath = 'avatars/$avatarId/texts/$safeName';
-                final url = await FirebaseStorageService.uploadWithProgress(
-                  _newTextFiles[i],
-                  'texts',
-                  customPath: storagePath,
-                  onProgress: (v) {
-                    final perFile = 1.0 / _newTextFiles.length;
-                    txtProgress.value = (i * perFile) + (v * perFile);
-                  },
-                );
-                if (url == null)
-                  throw StateError(locSvc.t('avatars.details.saveFailed'));
-                changedTextUrls.add(url);
-                if (!allTexts.contains(url)) {
-                  allTexts.add(url);
-                  if (mounted) {
-                    setState(() => _textFileUrls.add(url));
-                  }
+                final bytes = kIsWeb ? await file.readAsBytes() : null;
+                final version = bytes == null
+                    ? await sha256.bind(file.openRead()).first
+                    : sha256.convert(bytes);
+                final storagePath = textPath((
+                  file,
+                  version.toString(),
+                ), safeName);
+                void progress(double v) {
+                  final perFile = 1.0 / _newTextFiles.length;
+                  txtProgress.value = (i * perFile) + (v * perFile);
                 }
+
+                final url =
+                    _pendingTextUrls[storagePath] ??
+                    await (bytes == null
+                        ? FirebaseStorageService.uploadWithProgress(
+                            File(file.path),
+                            'texts',
+                            customPath: storagePath,
+                            onProgress: progress,
+                          )
+                        : FirebaseStorageService.uploadTextBytes(
+                            bytes,
+                            customPath: storagePath,
+                            onProgress: progress,
+                          ));
+                if (url == null) {
+                  throw StateError(locSvc.t('avatars.details.saveFailed'));
+                }
+                requireCurrentOwner();
+                _pendingTextUrls[storagePath] = url;
+                changedTextUrls.add(url);
+                if (!allTexts.contains(url)) allTexts.add(url);
               }
             },
           );
@@ -7753,8 +7861,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         };
 
         // Save the profile before the server indexes the selected files.
+        requireCurrentOwner();
         final original = _avatarData!;
-        final updated = original.copyWith(
+        var updated = original.copyWith(
           replaceProfile: true,
           firstName: _firstNameController.text.trim(),
           nickname: _nicknameController.text.trim().isEmpty
@@ -7793,6 +7902,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             ok = await _avatarService.updateAvatar(
               updated,
               previous: original,
+              importedTextUrls: changedTextUrls,
+              onTextsSaved: (urls) =>
+                  updated = updated.copyWith(textFileUrls: urls),
               fields: {
                 'firstName',
                 'nickname',
@@ -7843,6 +7955,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             ),
           );
           // Lokale Daten aktualisieren
+          requireCurrentOwner();
+          _pendingTextUrls.clear();
+          _pendingTextPaths.clear();
           _applyAvatar(updated);
           if (!mounted) return;
           if (_textAreaController.text.trim() == freeText)
@@ -7858,8 +7973,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 changedUrls: changedTextUrls,
               ),
             );
-          } catch (_) {
-            if (mounted) _offerMemoryRetry(updated.id);
+          } catch (error) {
+            if (mounted) _offerMemoryRetry(updated.id, error);
             return;
           }
           if (!mounted) return;
@@ -7973,29 +8088,44 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
   }
 
-  void _offerMemoryRetry(String avatarId) {
+  void _offerMemoryRetry(String avatarId, Object error) {
+    final login = currentOwnerLogin();
+    bool current() =>
+        mounted &&
+        login != null &&
+        login == currentOwnerLogin() &&
+        _avatarData?.id == avatarId &&
+        _avatarData?.userId == login.uid;
+    if (!current()) return;
     final loc = context.read<LocalizationService>();
+    final details = error is FirebaseFunctionsException ? error.details : error;
+    final files = details is Map && details['reason'] == 'text-import'
+        ? details['files']
+        : null;
+    final names = files is List ? files.whereType<String>().join(', ') : '';
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          '${loc.t('avatars.details.textFilesTitle')}: ${loc.t('avatars.details.saveFailed')}',
+          '${loc.t('avatars.details.textFilesTitle')}: ${loc.t('avatars.details.saveFailed')}'
+          '${names.isEmpty ? '' : '\n$names'}',
         ),
         action: SnackBarAction(
           label: MaterialLocalizations.of(
             context,
           ).refreshIndicatorSemanticLabel,
           onPressed: () async {
-            if (!mounted || _avatarData?.id != avatarId) return;
+            if (!current()) return;
             try {
               await _showBlockingProgress<void>(
                 title: loc.t('avatars.details.savingTitle'),
                 message: loc.t('avatars.details.textsTransferMessage'),
                 task: () => _manageMemoryFiles(avatarId, 'syncAll'),
               );
-              if (mounted)
+              if (current()) {
                 _showSystemSnack(loc.t('avatars.details.textsSavedContent'));
-            } catch (_) {
-              if (mounted) _offerMemoryRetry(avatarId);
+              }
+            } catch (error) {
+              if (current()) _offerMemoryRetry(avatarId, error);
             }
           },
         ),
@@ -8009,6 +8139,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     String? url,
     Set<String>? changedUrls,
   }) async {
+    final login = currentOwnerLogin();
     List<int>? profileDateOffsets;
     if (action == 'syncAll') {
       // The server renders the profile from its current snapshot. Preserve
@@ -8051,6 +8182,14 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           'min_chunk_tokens': _minChunkTokens.round(),
         });
     if (result.data['complete'] != true) {
+      // The removal is final. Retry only the surviving files that still
+      // need rebuilding from their originals, never the delete itself.
+      if (action == 'delete' && result.data['removed'] == true) {
+        if (currentOwnerLogin() == login) {
+          _offerMemoryRetry(avatarId, result.data);
+        }
+        return;
+      }
       throw StateError('Memory processing incomplete');
     }
   }
@@ -8943,6 +9082,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<void> _confirmRegionSelection() async {
+    final loc = context.read<LocalizationService>();
     // Eingabe bereinigen: abschließende Kommata/Spaces entfernen
     final raw = _regionInputController.text.trim().replaceAll(
       RegExp(r'[,\s]+$'),
@@ -8958,14 +9098,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       await showDialog(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('Land fehlt'),
-          content: const Text(
-            'Bitte gib das zugehörige Land ein (z.B. Deutschland).',
-          ),
+          title: Text(loc.t('avatars.details.countryLabel')),
+          content: Text(loc.t('avatars.details.countryDropdownHint')),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text('OK'),
+              child: Text(loc.t('avatars.details.ok')),
             ),
           ],
         ),
@@ -8987,14 +9125,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       await showDialog(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('Keine Adresse gefunden'),
-          content: const Text(
-            'Zu den eingegebenen Werten gibt es leider keine Adresse. Bitte überprüfe deine Eingabe.',
-          ),
+          title: Text(loc.t('profile.address')),
+          content: Text(loc.t('avatars.details.regionNotFound')),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text('OK'),
+              child: Text(loc.t('avatars.details.ok')),
             ),
           ],
         ),
@@ -9014,13 +9150,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         country.toLowerCase() == 'germany' ||
         country.toUpperCase() == 'DE';
     if (isDE && inputPostal.isNotEmpty && inputPostal.length != 5) {
-      await _showRegionError('Ungültige PLZ für Deutschland.');
+      await _showRegionError(loc.t('avatars.details.postalCountry'));
       return;
     }
 
     // Länderweite PLZ-Validierung (z. B. BD = 4-stellig)
     if (!_postalValidForCountry(inputPostal, countryCode)) {
-      await _showRegionError('Die PLZ passt nicht zum gewählten Land.');
+      await _showRegionError(loc.t('avatars.details.postalCountry'));
       return;
     }
 
@@ -9031,7 +9167,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           (inputPostal == postal) &&
           (normInputCity == normResolvedCity || normResolvedCity.isEmpty);
       if (!bothMatch) {
-        await _showRegionError('Die Stadt passt nicht zur PLZ.');
+        await _showRegionError(loc.t('avatars.details.postalCity'));
         return;
       }
     } else {
@@ -9044,7 +9180,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
       // Wenn PLZ im gewählten Land ungültig ist → Abbruch
       if (postal.isNotEmpty && canonicalCity.isEmpty) {
-        await _showRegionError('Die PLZ passt nicht zum gewählten Land.');
+        await _showRegionError(loc.t('avatars.details.postalCountry'));
         return;
       }
 
@@ -9058,7 +9194,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 : (_normalizeCityForCompare(inputCityRaw) ==
                       _normalizeCityForCompare(canonicalCity)));
         if (!bothMatch) {
-          await _showRegionError('Die Stadt passt nicht zur PLZ.');
+          await _showRegionError(loc.t('avatars.details.postalCity'));
           return;
         }
       } else {
@@ -9071,7 +9207,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             _normalizeCityForCompare(cityCompare).isEmpty ||
             normInputCity == _normalizeCityForCompare(cityCompare);
         if (!(postalOk || cityOk)) {
-          await _showRegionError('Die Stadt passt nicht zur PLZ.');
+          await _showRegionError(loc.t('avatars.details.postalCity'));
           return;
         }
       }
@@ -9094,12 +9230,14 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     await showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Adresse unplausibel'),
+        title: Text(ctx.watch<LocalizationService>().t('profile.address')),
         content: Text(message),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('OK'),
+            child: Text(
+              ctx.watch<LocalizationService>().t('avatars.details.ok'),
+            ),
           ),
         ],
       ),
@@ -9314,7 +9452,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          '✅ Standard-Parameter für "${_dynamicsData[dynamicsId]?['name'] ?? dynamicsId}" wiederhergestellt',
+          context.read<LocalizationService>().t(
+            'avatars.details.resetDynamics',
+            params: {
+              'name': '${_dynamicsData[dynamicsId]?['name'] ?? dynamicsId}',
+            },
+          ),
         ),
         duration: const Duration(seconds: 2),
       ),
@@ -9359,20 +9502,34 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('Video löschen?'),
+          title: Text(
+            context.watch<LocalizationService>().t('avatars.deleteGenerated'),
+          ),
           content: Text(
-            'Möchtest du das generierte Video für "$dynamicsName" wirklich löschen?\n\n'
-            '${dynamicsId == 'basic' ? 'Im Chat wird dann nur das Hero-Image angezeigt.' : ''}',
+            [
+              context.watch<LocalizationService>().t(
+                'avatars.details.confirmDeleteFileContent',
+                params: {'name': dynamicsName},
+              ),
+              if (dynamicsId == 'basic')
+                context.watch<LocalizationService>().t('avatars.heroFallback'),
+            ].join('\n\n'),
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, false),
-              child: const Text('Abbrechen'),
+              child: Text(
+                context.read<LocalizationService>().t('buttons.cancel'),
+              ),
             ),
             TextButton(
               onPressed: () => Navigator.pop(context, true),
               style: TextButton.styleFrom(foregroundColor: Colors.red),
-              child: const Text('Löschen'),
+              child: Text(
+                context.watch<LocalizationService>().t(
+                  'avatars.details.delete',
+                ),
+              ),
             ),
           ],
         ),
@@ -9441,6 +9598,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // 🚀 Live Avatar mit bitHuman generieren
   Future<void> _generateLiveAvatar(String model) async {
     if (_avatarData == null) return;
+    final loc = context.read<LocalizationService>();
 
     // Verhindere mehrfaches Starten
     if (_isGeneratingLiveAvatar) {
@@ -9454,10 +9612,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     if (heroImageUrl == null || heroImageUrl.isEmpty) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Bitte zuerst ein Hero-Image hochladen.'),
+          SnackBar(
+            content: Text(loc.t('avatars.details.needImage')),
             backgroundColor: Colors.orange,
-            duration: Duration(seconds: 3),
+            duration: const Duration(seconds: 3),
           ),
         );
       }
@@ -9467,10 +9625,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     if (heroAudioUrl == null || heroAudioUrl.isEmpty) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Bitte zuerst eine Hero-Audio hochladen.'),
+          SnackBar(
+            content: Text(loc.t('avatars.details.needAudio')),
             backgroundColor: Colors.orange,
-            duration: Duration(seconds: 3),
+            duration: const Duration(seconds: 3),
           ),
         );
       }
@@ -9480,7 +9638,14 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     final avatarId = _avatarData!.id;
     final firestore = FirebaseFirestore.instance;
     final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
+    if (uid == null || _avatarData?.userId != uid) return;
+    final route = ModalRoute.of(context);
+    bool current() =>
+        mounted &&
+        route?.isActive != false &&
+        FirebaseAuth.instance.currentUser?.uid == uid &&
+        _avatarData?.userId == uid &&
+        _avatarData?.id == avatarId;
     setState(() => _isGeneratingLiveAvatar = true);
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -9491,10 +9656,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       if (!await prefs.setString(key, requestId)) {
         throw StateError('Generation request could not be saved');
       }
-      if (!mounted ||
-          FirebaseAuth.instance.currentUser?.uid != uid ||
-          _avatarData?.id != avatarId)
-        return;
+      bool activeRequest() => current() && prefs.getString(key) == requestId;
+      if (!activeRequest()) return;
       final ok = await CreditsService.trySpendCredits(
         credits: _creditsPerLiveAvatarGeneration,
         actionType: 'liveAvatar',
@@ -9502,15 +9665,16 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         metadata: {'model': model},
         generationRequestId: requestId,
       );
+      if (FirebaseAuth.instance.currentUser?.uid != uid) return;
       if (!ok) {
-        if (mounted) {
+        if (activeRequest() && mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: const Text('Zu wenig Credits für Live Avatar.'),
+              content: Text(loc.t('training.insufficient')),
               backgroundColor: Colors.redAccent,
               duration: const Duration(seconds: 4),
               action: SnackBarAction(
-                label: 'Credits kaufen',
+                label: loc.t('campaignShop.buyCredits'),
                 textColor: Colors.white,
                 onPressed: () {
                   Navigator.of(context).pushNamed('/credits-shop');
@@ -9522,17 +9686,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         return;
       }
 
-      if (mounted) {
+      if (activeRequest() && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('🚀 Live Avatar wird generiert... (1-3 Minuten)'),
+          SnackBar(
+            content: Text(loc.t('avatars.details.liveStart')),
             backgroundColor: Colors.blue,
-            duration: Duration(seconds: 3),
+            duration: const Duration(seconds: 3),
           ),
         );
       }
 
-      // BitHuman Agent erstellen (mit gewähltem Model)
+      // Hand off a paid request even if the editor just closed. Only the
+      // initiating editor polls it. The server settles abandoned requests.
       final claim = await BitHumanService.createAgent(
         avatarId: avatarId,
         requestId: requestId,
@@ -9544,8 +9709,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         avatarId,
         requestId,
         claim,
+        current: activeRequest,
       );
-      if (FirebaseAuth.instance.currentUser?.uid != uid) return;
+      if (!activeRequest()) return;
       final status = generation.status;
       final agentId = generation.agentId;
       if (status == 'superseded') {
@@ -9557,30 +9723,26 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         await prefs.remove(key);
       }
       if (status == 'ready' && agentId != null) {
-        if (mounted && _avatarData?.id == avatarId) {
-          setState(() => _liveAvatarAgentId = agentId);
-        }
+        setState(() => _liveAvatarAgentId = agentId);
 
         // The server commits the avatar and its completed payment together.
         if (prefs.getString(key) == requestId) await prefs.remove(key);
 
-        if (mounted) {
+        if (current() && mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: const Text('✅ Live Avatar erfolgreich erstellt!'),
+              content: Text(loc.t('avatars.details.liveDone')),
               backgroundColor: Colors.green,
               duration: const Duration(seconds: 5),
             ),
           );
         }
       } else {
-        if (mounted) {
+        if (current() && mounted) {
           final message = switch (status) {
-            'refunded' =>
-              'Die Erstellung ist fehlgeschlagen. Die Credits wurden zurückgebucht.',
-            'failed' => 'Die Erstellung ist fehlgeschlagen.',
-            _ =>
-              'Der Auftrag läuft noch. Du kannst seinen Status hier erneut abrufen.',
+            'refunded' => loc.t('avatars.details.liveRefunded'),
+            'failed' => loc.t('training.failed'),
+            _ => loc.t('training.pending'),
           };
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -9592,7 +9754,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         }
       }
     } catch (_) {
-      if (mounted) {
+      if (current() && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
@@ -9616,7 +9778,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           context: context,
           builder: (ctx) => AlertDialog(
             title: Text(title),
-            content: Text('$credits Credits'),
+            content: Text(
+              "$credits ${ctx.watch<LocalizationService>().t('campaignShop.creditUnit')}",
+            ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
@@ -9641,15 +9805,15 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         _generatingDynamics.contains(dynamicsId)) {
       return;
     }
+    final loc = context.read<LocalizationService>();
     if ((_getHeroVideoUrl() ?? '').isEmpty) {
-      _showSystemSnack('Bitte zuerst ein Hero-Video hochladen und definieren.');
+      _showSystemSnack(loc.t('avatars.details.needVideo'));
       return;
     }
     if ((_getHeroImageUrl() ?? '').isEmpty) {
-      _showSystemSnack('Bitte zuerst ein Hero-Image hochladen.');
+      _showSystemSnack(loc.t('avatars.details.needImage'));
       return;
     }
-    final loc = context.read<LocalizationService>();
     final waiter = Object();
     _dynamicsWaiters[dynamicsId] = waiter;
     final source = jsonEncode([_getHeroImageUrl(), _getHeroVideoUrl()]);
@@ -9929,7 +10093,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text('Abbrechen'),
+              child: Text(
+                context.read<LocalizationService>().t('buttons.cancel'),
+              ),
             ),
             ElevatedButton(
               onPressed: () {

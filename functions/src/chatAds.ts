@@ -2,7 +2,7 @@ import * as admin from 'firebase-admin';
 import {createHash, randomUUID} from 'node:crypto';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {mediaKey, validMediaId} from './mediaPricing';
-import {privateChatDeadline} from './avatarPublication';
+import {chatMembership} from './circles';
 import {AgentAdsBidError, reserveChatAd, reportDisplayedChatAd} from './chatAdProvider';
 
 const months = () => admin.firestore().collection('agentAdsMonths');
@@ -19,18 +19,48 @@ export const chatAdPlacement = onCall({region: 'us-central1', secrets: ['AGENTAD
   if (!key || process.env.FUNCTIONS_EMULATOR === 'true') return {};
   const db = admin.firestore();
   const chat = db.collection('avatarUserChats').doc(auth.uid + '_' + data.avatarId);
-  const turn = await chat.collection('turns').doc(data.turnId).get();
-  if (turn.get('state') !== 'done' || !turn.createTime) return {};
-  const period = turn.createTime.toDate().toISOString().slice(0, 7);
-  const row = months().doc(period).collection('turns').doc(mediaKey([auth.uid, data.avatarId, data.turnId]));
-  if (data.action === 'displayed') {
-    if (typeof data.ticket !== 'string' || data.ticket.length !== 36) return {};
-    const trackingId = await db.runTransaction(async tx => {
-      const record = await tx.get(row);
-      if (!record.exists || record.get('ticket') !== data.ticket || record.get('displayed')) return null;
+  const displayed = data.action === 'displayed';
+  if (displayed ? typeof data.ticket !== 'string' || data.ticket.length !== 36
+    : typeof data.session !== 'string' || !turnPattern.test(data.session)) return {};
+  const placement = await db.runTransaction(async tx => {
+    const turn = await tx.get(chat.collection('turns').doc(data.turnId));
+    if (turn.get('state') !== 'done' || !turn.createTime || !validMediaId(turn.get('revision'))) return null;
+    if (!displayed && (!turn.updateTime || Date.now() - turn.updateTime.toMillis() > 10 * 60_000)) return null;
+    const period = turn.createTime.toDate().toISOString().slice(0, 7);
+    const row = months().doc(period).collection('turns').doc(mediaKey([auth.uid, data.avatarId, data.turnId]));
+    const [previous, avatar, question, reply, guard] = await tx.getAll(row, db.collection('avatars').doc(data.avatarId),
+      chat.collection('messages').doc('u-' + data.turnId), chat.collection('messages').doc('a-' + data.turnId),
+      db.collection('creditPackageOrders').doc(auth.uid));
+    if (guard.get('deletionUntil') > Date.now()) return null;
+    if (displayed ? previous.get('ticket') !== data.ticket || previous.get('displayed') : previous.exists) return null;
+    if (!question.exists || !reply.exists || question.get('sender') !== 'user' || reply.get('sender') !== 'avatar' ||
+        question.get('user_id') !== auth.uid || question.get('avatar_id') !== data.avatarId ||
+        reply.get('user_id') !== auth.uid || reply.get('avatar_id') !== data.avatarId ||
+        typeof question.get('content') !== 'string' || typeof reply.get('content') !== 'string' ||
+        createHash('sha256').update(question.get('content')).digest('hex') !== turn.get('digest') ||
+        !reply.createTime?.isEqual(reply.updateTime!)) return null;
+    const query: string = question.get('content');
+    const response: string = reply.get('content');
+    if (!query.trim() || !response.trim()) return null;
+    // Both the bid and its later impression must still belong to the exact
+    // Circle revision which authorized the completed chat turn.
+    try {
+      await chatMembership(tx, avatar, auth.uid, turn.get('circleId'), turn.get('revision'));
+    } catch (error) {
+      if (error instanceof HttpsError && ['permission-denied', 'failed-precondition'].includes(error.code)) return null;
+      throw error;
+    }
+    if (displayed) {
       tx.update(row, {displayed: true, displayedAt: admin.firestore.FieldValue.serverTimestamp()});
-      return record.get('trackingId') as string | null;
-    });
+      return {row, trackingId: previous.get('trackingId') as string | null};
+    }
+    tx.create(row, {requestedAt: admin.firestore.FieldValue.serverTimestamp(), delivered: false, displayed: false,
+      providerAttempted: true});
+    return {row, input: {query, response}};
+  });
+  if (!placement) return {};
+  const {row, input, trackingId} = placement;
+  if (!input) {
     if (trackingId) {
       // An ambiguous acknowledgement must not trigger another billable event.
       let eventStatus = 'unconfirmed';
@@ -39,26 +69,6 @@ export const chatAdPlacement = onCall({region: 'us-central1', secrets: ['AGENTAD
     }
     return {};
   }
-  if (!turn.updateTime || Date.now() - turn.updateTime.toMillis() > 10 * 60_000 ||
-      typeof data.session !== 'string' || !turnPattern.test(data.session)) return {};
-  const input = await db.runTransaction(async tx => {
-    const [previous, avatar, question, reply] = await tx.getAll(row, db.collection('avatars').doc(data.avatarId),
-      chat.collection('messages').doc('u-' + data.turnId), chat.collection('messages').doc('a-' + data.turnId));
-    if (previous.exists || !avatar.exists || avatar.get('deleting') ||
-        (avatar.get('userId') !== auth.uid && !(await privateChatDeadline(avatar, tx)))) return null;
-    if (!question.exists || !reply.exists || question.get('sender') !== 'user' || reply.get('sender') !== 'avatar' ||
-        reply.get('user_id') !== auth.uid || reply.get('avatar_id') !== data.avatarId ||
-        typeof question.get('content') !== 'string' || typeof reply.get('content') !== 'string' ||
-        createHash('sha256').update(question.get('content')).digest('hex') !== turn.get('digest') ||
-        !reply.createTime?.isEqual(reply.updateTime!)) return null;
-    const query: string = question.get('content');
-    const response: string = reply.get('content');
-    if (!query.trim() || !response.trim()) return null;
-    tx.create(row, {requestedAt: admin.firestore.FieldValue.serverTimestamp(), delivered: false, displayed: false,
-      providerAttempted: true});
-    return {query, response};
-  });
-  if (!input) return {};
   let bid: Awaited<ReturnType<typeof reserveChatAd>>;
   try { bid = await reserveChatAd(key, input, mediaKey([auth.uid, data.session])); }
   catch (error) {

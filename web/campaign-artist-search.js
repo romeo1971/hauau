@@ -1,21 +1,18 @@
 import {el,node,button,call} from './promotion-client.js';
-import {curationLabels} from './campaign-media-view.js';
 
-const de={
-  tag:'Tag',first:'Vorname',last:'Nachname',nick:'Spitzname',email:'E-Mail des Owners',emailShort:'E-Mail',
-  add:'Weiteren Filter wählen',choose:'Suchfeld wählen',remove:'Filter entfernen',edit:'Filter bearbeiten',
-  tagHint:'Vollständiger Tag',nameHint:'Wert oder Anfang eingeben',find:'Suchen',
-  since:'Letzter Login des Owners ab',minimum:'Mindestanzahl Herzen',enableHearts:'Nach Herzen filtern',
-  size:'Avatare pro Seite',page:'Seite',of:'von',hits:'Treffer',empty:'Keine passenden Avatare gefunden.',
-  loading:'Avatare werden gesucht …',indexing:'Die Suche wird vorbereitet. Die Treffer erscheinen automatisch.',
-  retry:'Erneut suchen',heart:'Herz',hearts:'Herzen',login:'Letzter Login',unknown:'unbekannt',random:'Zufälligen Treffer öffnen',
-  update:'Bitte zuerst die neue Avatar-Suchfunktion in dieser Umgebung veröffentlichen.'
-};
-const fields=['tag','first','last','nick','email'];
-
-export function artistSearch({collapse,createRow}){
+export function artistSearch({collapse,createRow,locale,adminError}){
+  const desk=el('desk'),choices=el('artistChoices'),picks=[...choices.children];
+  const fields=picks.map(pick=>pick.dataset.field);
   const form=el('artistSearch'),input=el('search'),results=el('artistResults'),footer=el('artistPages');
-  const labels={...de},facets=new Map(),drafts=new Map(),cache=new Map();
+  const labels={};
+  for(const [key,value] of Object.entries(locale)){
+    if(key.startsWith('campaignAdmin.artist.'))labels[key.slice('campaignAdmin.artist.'.length)]=value;
+  }
+  const facets=new Map(),drafts=new Map(),cache=new Map();
+  for(const pick of picks){
+    const field=pick.dataset.field;
+    pick.onclick=()=>selectField(field);
+  }
   const dateFormat=new Intl.DateTimeFormat(document.documentElement.lang||'de');
   let active=fields[0],criteria,current=null,total=0,turn=0,timer,busy=false;
   let indexStart,waitingPage,pollDelay=1000;
@@ -26,7 +23,7 @@ export function artistSearch({collapse,createRow}){
       minHearts:el('useArtistHearts').checked?Number(el('artistHearts').value):0,loginSince:date?new Date(date+'T00:00:00').getTime():0};
   }
   function enabled(){
-    el('artistSubmit').disabled=!(facets.size||active&&input.value.trim()||el('artistSince').value||el('useArtistHearts').checked);
+    el('artistSubmit').disabled=desk.hasAttribute('aria-busy')||!(facets.size||active&&input.value.trim()||el('artistSince').value||el('useArtistHearts').checked);
   }
   function selectField(field){
     if(active)drafts.set(active,input.value);
@@ -34,7 +31,7 @@ export function artistSearch({collapse,createRow}){
     drawFields();input.focus();
   }
   function drawFields(){
-    const applied=el('artistApplied'),choices=el('artistChoices');applied.replaceChildren();choices.replaceChildren();
+    const applied=el('artistApplied');applied.replaceChildren();
     const remaining=fields.filter(field=>!facets.has(field));
     if(!active){
       active=remaining[0]??Array.from(facets.keys()).pop();
@@ -49,11 +46,14 @@ export function artistSearch({collapse,createRow}){
       chip.className='artist-applied';edit.setAttribute('aria-pressed',String(active===field));edit.setAttribute('aria-label',labels.edit+' · '+labels[field]+' '+value);
       remove.setAttribute('aria-label',labels.remove+' · '+labels[field]);chip.append(edit,remove);applied.append(chip);
     }
+    choices.hidden=!remaining.length;
     choices.setAttribute('aria-label',facets.size?labels.add:labels.choose);
-    for(const f of remaining){
-      const pick=button(f==='email'?labels.emailShort:labels[f],()=>selectField(f));
+    for(const pick of picks){
+      const f=pick.dataset.field;
+      pick.hidden=facets.has(f);
+      pick.textContent=f==='email'?labels.emailShort:labels[f];
       if(f==='email'){pick.title=labels[f];pick.setAttribute('aria-label',labels[f]);}
-      pick.setAttribute('aria-pressed',String(active===f));choices.append(pick);
+      pick.setAttribute('aria-pressed',String(active===f));
     }
     el('artistField').textContent=labels[active];input.inputMode=active==='email'?'email':'search';
     input.placeholder=active==='tag'?labels.tagHint:labels.nameHint;enabled();
@@ -128,7 +128,7 @@ export function artistSearch({collapse,createRow}){
       const page={...data,number,time:Date.now()};cache.delete(number);cache.set(number,page);
       if(cache.size>6)cache.delete(cache.keys().next().value);render(page);
     }catch(e){
-      if(token===turn)footer.replaceChildren(node('span',e.message),button(labels.retry,()=>load(number,edge,cursor)));
+      if(token===turn)footer.replaceChildren(node('span',adminError(e)),button(labels.retry,()=>load(number,edge,cursor)));
     }finally{if(token===turn)busy=false;}
   }
   function search(){
@@ -157,14 +157,13 @@ export function artistSearch({collapse,createRow}){
   input.oninput=enabled;
   form.onsubmit=e=>{
     e.preventDefault();
+    if(desk.hidden||el('discover').hidden||desk.hasAttribute('aria-busy'))return;
     if(active&&input.value.trim()){facets.set(active,input.value.trim());drafts.delete(active);active='';input.value='';drawFields();}
     search();
   };
   el('artistSize').onchange=()=>{if(criteria&&form.reportValidity())search();};
   toggleHearts();drawFields();
   return async function discover(){
-    const locale=await curationLabels();
-    for(const k of Object.keys(labels))labels[k]=locale['campaignAdmin.artist.'+k]||de[k];
     for(const item of form.querySelectorAll('[data-artist-label]'))item.textContent=labels[item.dataset.artistLabel];
     describeDate();
     const hearts=el('useArtistHearts'),size=el('artistSize');

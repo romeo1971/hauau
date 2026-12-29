@@ -27,7 +27,7 @@ COPY pubspec.yaml pubspec.lock ./
 COPY lib/ lib/
 COPY assets/ assets/
 COPY web/ web/
-COPY scripts/build_web_release.sh scripts/finalize_web_release.py scripts/
+COPY scripts/build_web_release.sh scripts/finalize_web_release.py scripts/standalone_labels.py scripts/
 
 # Get Flutter dependencies
 RUN flutter pub get

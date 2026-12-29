@@ -39,19 +39,29 @@ const node_crypto_1 = require("node:crypto");
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const avatarHttpAccess_1 = require("./avatarHttpAccess");
-const mediaPricing_1 = require("./mediaPricing");
 const config_1 = require("./config");
 const placement = 'hauau-web-chat-unter-eingabe';
 const gravity = new api_1.Gravity({ production: false, alwaysReturn: true, supportsSpec: false, enableFrames: false });
-function trackingUrl(value) {
+function landingPage(value, ...measurements) {
     if (typeof value !== 'string')
         return;
     try {
         const url = new URL(value);
-        if (url.protocol === 'https:' && !url.username && !url.password)
-            return url.href;
+        if (url.protocol !== 'https:' || url.username || url.password)
+            return;
+        // Never use a tracking redirect as the destination of a test click.
+        for (const raw of measurements) {
+            if (typeof raw !== 'string' || !URL.canParse(raw))
+                continue;
+            const link = new URL(raw);
+            if (link.hostname === url.hostname && link.pathname === url.pathname)
+                return;
+        }
+        url.search = '';
+        url.hash = '';
+        return url.href;
     }
-    catch ( /* Missing tracking data makes this ad unusable. */_a) { /* Missing tracking data makes this ad unusable. */ }
+    catch ( /* A text-only test ad can still be displayed. */_a) { /* A text-only test ad can still be displayed. */ }
     return undefined;
 }
 exports.gravityChatAd = (0, https_1.onRequest)({ region: 'us-central1', cors: true, invoker: 'public',
@@ -66,7 +76,11 @@ exports.gravityChatAd = (0, https_1.onRequest)({ region: 'us-central1', cors: tr
         res.sendStatus(405);
         return;
     }
-    const { userId, avatarId, turnId, locale, timezone } = (_a = req.body) !== null && _a !== void 0 ? _a : {};
+    const { userId, avatarId, turnId, action = 'reserve' } = (_a = req.body) !== null && _a !== void 0 ? _a : {};
+    if (action !== 'reserve' && action !== 'displayed') {
+        res.sendStatus(400);
+        return;
+    }
     if (typeof turnId !== 'string' || !/^[\w-]{16,80}$/.test(turnId)) {
         res.sendStatus(400);
         return;
@@ -85,6 +99,11 @@ exports.gravityChatAd = (0, https_1.onRequest)({ region: 'us-central1', cors: tr
     // Both Hauau chat backends claim the turn before starting their LLM call.
     const input = await db.runTransaction(async (tx) => {
         const [receipt, question, previous] = await tx.getAll(turn, chat.collection('messages').doc('u-' + turnId), reservation);
+        if (action === 'displayed') {
+            if (previous.exists && !previous.get('displayedAt') && receipt.get('state') === 'done')
+                tx.update(reservation, { displayedAt: admin.firestore.FieldValue.serverTimestamp() });
+            return null;
+        }
         if (!receipt.exists)
             return { pending: true };
         if (!['processing', 'done'].includes(receipt.get('state')) || previous.exists ||
@@ -104,24 +123,25 @@ exports.gravityChatAd = (0, https_1.onRequest)({ region: 'us-central1', cors: tr
         res.status(202).json({ status: 'pending' });
         return;
     }
+    // Authorize and deduplicate internally. The test provider sees only
+    // fixtures, never the incoming socket, headers, chat or identity.
     const result = await gravity.getAds({
-        headers: { 'user-agent': req.get('user-agent') || '' }, socket: req.socket,
+        ip: '192.0.2.1',
         body: { gravity_context: {
-                user: { id: (0, mediaPricing_1.mediaKey)(['gravity-user', access.uid]) },
-                sessionId: (0, mediaPricing_1.mediaKey)(['gravity-chat', access.uid, avatarId]),
-                device: { ua: req.get('user-agent') || '', locale: typeof locale === 'string' ? locale.slice(0, 40) : '',
-                    timezone: typeof timezone === 'string' ? timezone.slice(0, 80) : '' },
+                user: { id: 'hauau-test-user' },
+                sessionId: 'hauau-test-session',
+                device: { ua: 'Hauau-Test/1.0', locale: 'en-US', timezone: 'UTC' },
             } },
     }, [{ role: 'user', content: 'hauau test' }], [{ placement: 'below_response', placement_id: placement }]);
     const ad = result.ads[0];
-    const clickUrl = trackingUrl(ad === null || ad === void 0 ? void 0 : ad.clickUrl), impressionUrl = trackingUrl(ad === null || ad === void 0 ? void 0 : ad.impUrl);
+    const destination = landingPage(ad === null || ad === void 0 ? void 0 : ad.url, ad === null || ad === void 0 ? void 0 : ad.clickUrl, ad === null || ad === void 0 ? void 0 : ad.impUrl);
     const headline = ((_b = ad === null || ad === void 0 ? void 0 : ad.title) === null || _b === void 0 ? void 0 : _b.trim()) || ((_c = ad === null || ad === void 0 ? void 0 : ad.brandName) === null || _c === void 0 ? void 0 : _c.trim()) || ((_d = ad === null || ad === void 0 ? void 0 : ad.adText) === null || _d === void 0 ? void 0 : _d.trim());
     console.info('Gravity test ad', { providerStatus: result.status, ads: result.ads.length });
-    if (!headline || !clickUrl || !impressionUrl) {
+    if (!headline) {
         res.status(200).json({ providerStatus: result.status });
         return;
     }
     res.json({ providerStatus: result.status, creative: { headline, description: (_e = ad.adText) !== null && _e !== void 0 ? _e : '', cta: (_f = ad.cta) !== null && _f !== void 0 ? _f : '',
-            brand: (_g = ad.brandName) !== null && _g !== void 0 ? _g : '', clickUrl }, impressionUrl });
+            brand: (_g = ad.brandName) !== null && _g !== void 0 ? _g : '', ...(destination && { destination }) } });
 });
 //# sourceMappingURL=gravityChatAd.js.map

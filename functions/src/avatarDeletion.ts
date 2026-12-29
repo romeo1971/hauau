@@ -1,11 +1,15 @@
 import * as admin from 'firebase-admin';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
-import { Pinecone } from '@pinecone-database/pinecone';
+import { Errors, Pinecone } from '@pinecone-database/pinecone';
 import { mediaKey, validMediaId } from './mediaPricing';
 import { copyPurchasedAsset, PurchasedAsset, recoverPurchasedCopy, sourcePath } from './mediaMoment';
 import { assertTrainingIdle, clearTrainingContent, removeOwnedClone } from './avatarTraining';
+import {retireAvatarComments} from './commentErasure';
+import { revokedPurchase } from './mediaBuyerAccess';
 import { libraryRef, preserveHistoricalCopies, savedLibraryOriginal } from './libraryDelivery';
-import { storageObjectPath } from './mediaDeletion';
+import { releaseAvatarUploads, storageObjectPath } from './mediaDeletion';
+import {recordedIndexes} from './memorySourceVisibility';
+import {removeKnowledge} from './knowledgeIndex';
 import { checkExpiredBuyerCheckouts, openBuyerCheckouts } from './mediaCheckoutReservation';
 
 // Receipts survive a seller deletion. Finish any delivery that still depends
@@ -22,6 +26,8 @@ async function protectPurchases(db: FirebaseFirestore.Firestore, id: string, own
     const path = sourcePath({avatarId:id, sellerId:owner}, original);
     const linked = data.momentId ?? data.stripeSessionId ?? row.id;
     if (!validMediaId(linked)) throw new Error('Invalid purchased moment reference');
+    if (linked.startsWith('cs_') && await db.runTransaction(
+      tx=>revokedPurchase(tx,data,linked,undefined,buyer.id),{readOnly:true})) continue;
     const moment = await buyer.collection('moments').doc(linked).get();
     const buyerCopy = async (url: unknown) => {
       const path = storageObjectPath(url, bucket.name);
@@ -217,17 +223,23 @@ export const prepareAccountDeletion = onCall({region:'us-central1',timeoutSecond
   return {ready:true,guard};
 });
 
-async function removeMemory(uid: string, id: string, pinecone: Pinecone, indexes: Set<string>) {
+async function removeMemory(uid: string, id: string, pinecone: Pinecone, indexes: Set<string>,
+    recorded:ReadonlySet<string> = new Set()) {
   const base = process.env.PINECONE_INDEX || 'avatars-index';
   const part = (value: string) => value.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0,24);
   const perAvatar = [base, part(uid), part(id)].join('-').slice(0,45);
   const namespace = uid + '_' + id;
   for (const name of new Set([perAvatar, base, process.env.PINECONE_INDEX || 'sunriza',
-      process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data'])) {
-    if (!indexes.has(name)) continue;
+      process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data', ...recorded])) {
+    if (!recorded.has(name) && !indexes.has(name)) continue;
     const index = pinecone.index(name);
-    if ((await index.describeIndexStats()).namespaces?.[namespace]) {
+    // Both inventory and namespace statistics can lag a partial write. For a
+    // recorded target require a successful delete or explicit absence.
+    if (!recorded.has(name) && !(await index.describeIndexStats()).namespaces?.[namespace]) continue;
+    try {
       await index.namespace(namespace).deleteAll();
+    } catch (error) {
+      if (!(error instanceof Errors.PineconeNotFoundError)) throw error;
     }
   }
 }
@@ -250,6 +262,45 @@ export async function removeChatMemory(uid:string, id:string) {
   await removeMemory(uid,id,pc,new Set((await pc.listIndexes()).indexes?.map(index=>index.name)));
 }
 
+// Explicit avatar deletion locks publication first. Retire only this owner's
+// pages and signal existing guest tabs before potentially slow provider work.
+async function retireAvatarPages(uid:string,id:string) {
+  const db=admin.firestore();
+  const pages=db.collection('ownerCampaigns').where('avatarId','==',id)
+    .orderBy(admin.firestore.FieldPath.documentId()).select('pageKind','creator','status','publishedRevision').limit(100);
+  let query=pages;
+  for(;;){
+    const page=await db.runTransaction(async tx=>{
+      const rows=await tx.get(query);
+      for(const row of rows.docs){
+        if(row.get('pageKind')!=='creator'||row.get('creator')!==uid||row.get('status')==='creatorDeleted')continue;
+        // Keep the address reserved and retain the separate paid booking records.
+        tx.update(row.ref,{published:false,status:'creatorDeleted',items:[],page:admin.firestore.FieldValue.delete(),
+          updatedAt:admin.firestore.FieldValue.serverTimestamp()});
+        tx.set(db.collection('creatorLandingStatus').doc(row.id),{
+          state:'deleted',revision:Number(row.get('publishedRevision')||0)+1,
+        });
+      }
+      return rows;
+    });
+    for(const row of page.docs){
+      if(row.get('pageKind')==='creator'&&row.get('creator')===uid){
+        await db.recursiveDelete(row.ref.collection('landingTranslations'));
+      }
+    }
+    if(page.size<100)break;
+    query=pages.startAfter(page.docs[99]);
+  }
+  const drafts=db.collection('users').doc(uid).collection('creatorLandingPages').where('avatarId','==',id).select();
+  for await (const row of drafts.stream() as unknown as AsyncIterable<FirebaseFirestore.QueryDocumentSnapshot>) {
+    await db.recursiveDelete(row.ref.collection('landingTranslations'));
+    // A concurrent retry may have removed this draft and freed its private ID.
+    await db.runTransaction(async tx=>{
+      if((await tx.get(row.ref)).get('avatarId')===id)tx.delete(row.ref);
+    });
+  }
+}
+
 export async function eraseOwnedAvatar(uid:string,id:string,options:{retainComments?:boolean}={}) {
   const db = admin.firestore();
   const root = db.collection('avatars').doc(id);
@@ -263,12 +314,16 @@ export async function eraseOwnedAvatar(uid:string,id:string,options:{retainComme
     if (!(await tx.get(root.collection('imports').where('until','>',Date.now()).limit(1))).empty) {
       throw new HttpsError('failed-precondition','Document import pending');
     }
-    tx.update(root, {deleting:true, isPublic:false});
+    // Account erasure releases uploads once, after all avatars and purchases.
+    // Preserve the original cutoff if that job resumes an individual deletion.
+    tx.update(root, {deleting:true, isPublic:false,
+      ...(!current.get('deleting')&&{uploadCutoff:options.retainComments?null:current.updateTime!})});
     if (current.get('isPublic') === true) {
       tx.set(db.doc('publicAvatarDirectory/changes'), {revision:admin.firestore.FieldValue.serverTimestamp()});
     }
     return 'check';
   });
+  if(!options.retainComments)await retireAvatarPages(uid,id);
   // A slug can be reassigned concurrently. Never delete its new binding or
   // replace a user's list with a stale snapshot.
   const slugs = db.collection('slugs').where('avatarId','==',id).select();
@@ -291,6 +346,9 @@ export async function eraseOwnedAvatar(uid:string,id:string,options:{retainComme
   // A missing historical file must not strand the server-owned voice.
   await removeOwnedClone(uid, id);
   await protectPurchases(db, id, uid);
+  // Account erasure already walks all of the account's comments, including
+  // those without an author avatar. A single avatar must never touch those.
+  if (!options.retainComments) await retireAvatarComments(db,uid,id);
   await clearTrainingContent(uid,id);
   const chats = db.collection('avatarUserChats');
   const users = new Set([uid]);
@@ -312,9 +370,13 @@ export async function eraseOwnedAvatar(uid:string,id:string,options:{retainComme
     if (validMediaId(user)) users.add(user);
   }
   const pc = new Pinecone({apiKey:process.env.PINECONE_API_KEY!});
-  const indexes = new Set((await pc.listIndexes()).indexes?.map(index => index.name));
+  const inventory = (await pc.listIndexes()).indexes;
+  if (!Array.isArray(inventory) || inventory.some(index => !index?.name)) throw Error('Memory index list incomplete');
+  const indexes = new Set(inventory.map(index => index.name));
+  const recorded = await recordedIndexes(root,uid);
+  await removeKnowledge(root,uid,pc,indexes,recorded);
   for (const user of users) {
-    await removeMemory(user, id, pc, indexes);
+    await removeMemory(user, id, pc, indexes, user === uid ? recorded : undefined);
     const privateState = db.collection('users').doc(user).collection('avatars').doc(id);
     if (user === uid) await db.recursiveDelete(privateState);
     else {
@@ -354,6 +416,11 @@ export async function eraseOwnedAvatar(uid:string,id:string,options:{retainComme
 
 async function releaseAvatarFiles(root:FirebaseFirestore.DocumentReference,id:string,receipt:string) {
   const bucket = admin.storage().bucket();
+  const avatar=await root.get();
+  if(avatar.get('deletionReceipt')===receipt&&!avatar.get('userId'))return {deleted:true};
+  if(!avatar.get('deleting')||avatar.get('buyerCopiesConfirmed')!==receipt||
+      !validMediaId(avatar.get('userId'))||mediaKey([avatar.get('userId'),id])!==receipt)throw Error('Deletion changed');
+  if(avatar.get('uploadCutoff')!==null)await releaseAvatarUploads(avatar,bucket);
   await bucket.deleteFiles({prefix:'avatars/' + id + '/'});
   // Legacy chat uploads are keyed by this same avatar ID (storage.rules).
   // Keep the trailing slash so similarly named avatars cannot be matched.

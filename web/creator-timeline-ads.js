@@ -1,3 +1,4 @@
+import {campaignError} from './campaign-language.js';
 import {invoke,node} from './promotion-client.js';
 import {getAuth} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
 
@@ -8,6 +9,8 @@ export function creatorTimelineAds({id,labels,uid}){
   panel.append(node('summary',t('title')),forms,notice);forms.append(body);
   const scope='hauau.timelineAd.'+uid+'.'+id, fmt=new Intl.NumberFormat(document.documentElement.lang,{style:'currency',currency:'EUR'});
   const euro=c=>fmt.format(c/100);
+  const number=n=>n.toLocaleString(document.documentElement.lang);
+  const seconds=ms=>(ms/1000).toLocaleString(document.documentElement.lang,{minimumFractionDigits:1,maximumFractionDigits:1})+' s';
   let busy=false,ready=false,model,rows=[],draft;
   try{draft=JSON.parse(sessionStorage.getItem(scope));}catch{}
   const fresh=()=>({id:crypto.randomUUID(),slot:''});
@@ -23,7 +26,7 @@ export function creatorTimelineAds({id,labels,uid}){
   async function run(work){
     if(busy||!current())return;
     busy=true;forms.disabled=true;notice.textContent='';
-    try{await work();}catch(e){if(current())notice.textContent=e.message;}
+    try{await work();}catch(e){if(current())notice.textContent=campaignError(e,labels,true);}
     finally{busy=false;forms.disabled=false;if(!ready&&current()&&!body.childElementCount)body.append(button(l('creatorAd.refresh'),load));}
   }
   function button(text,work){
@@ -52,7 +55,7 @@ export function creatorTimelineAds({id,labels,uid}){
       const sync=()=>{Object.assign(draft,{slot:track.value,followUp:audience.value==='followUp'});remember();};
       form.addEventListener('input',sync);
       form.append(field(l('campaignShop.audio'),track),field(t('audience'),audience),
-        node('p','1.000 '+t('view')+' · '+(model.quote?euro(model.quote.cents):l('campaignShop.pricePending'))));
+        node('p',number(1000)+' '+t('view')+' · '+(model.quote?euro(model.quote.cents):l('campaignShop.pricePending'))));
       const save=node('button',l('creatorLanding.save'));save.type='submit';form.append(save);
       form.onsubmit=e=>{e.preventDefault();run(async()=>{
         sync();
@@ -73,7 +76,7 @@ export function creatorTimelineAds({id,labels,uid}){
     const section=node('section');
     const pack=row.packageSize===1000;
     const amount=pack?(row.quote||model.quote)?.cents:row.budget;
-    const description=pack?[((row.packageSize-(row.remaining??row.packageSize)).toLocaleString())+' / 1.000 '+t('view')]:
+    const description=pack?[number(row.packageSize-(row.remaining??row.packageSize))+' / '+number(row.packageSize)+' '+t('view')]:
       [day(row.start)+' – '+day(row.end-1)+' UTC'];
     section.append(node('h3',row.item),node('p',[l(states[row.state]),...description,row.target||t('all'),
       ...(row.followUp?[t('followUp')]:[]),amount==null?l('campaignShop.pricePending'):euro(amount)].join(' · ')));
@@ -91,7 +94,7 @@ export function creatorTimelineAds({id,labels,uid}){
         });
         pay.disabled=true;approve.onchange=()=>pay.disabled=!approve.checked;
         const terms=node('a',l('campaignShop.terms'));terms.href='/terms.html';terms.target='_blank';terms.rel='noopener';
-        section.append(node('p',euro(quote.cents)+' / 1.000 '+t('view')+' · ≥ 1 s'),terms,approval,pay);
+        section.append(node('p',euro(quote.cents)+' / '+number(1000)+' '+t('view')+' · ≥ 1 s'),terms,approval,pay);
       }
     }
     if(row.state==='active')action(t('pause'),'pause');
@@ -109,7 +112,7 @@ export function creatorTimelineAds({id,labels,uid}){
     if(row.state==='draft'||!pack&&['active','paused'].includes(row.state))action(t('stop'),'stop');
     const metrics=node('div');
     const figures=m=>[['delivered','delivered'],['view','view'],['reach','reach'],['click','click'],['play','play'],['listeners','listeners'],['complete','complete']]
-      .map(([k,name])=>t(name)+' '+(m[k]||0)).concat([t('listened')+' '+((m.listenedMs||0)/1000).toFixed(1)+' s']).join(' · ');
+      .map(([k,name])=>t(name)+' '+number(m[k]||0)).concat([t('listened')+' '+seconds(m.listenedMs||0)]).join(' · ');
     section.append(node('p',figures(row.metrics)),node('p',t('spent')+' '+euro(row.spent)+(pack?'':' · '+l('creatorAd.refunded')+' '+euro(row.returned))),metrics);
     const from=input('date',day(row.start)),to=input('date',day(row.end?row.end-1:Date.now())),metric=node('select'),chart=node('table');
     for(const k of ['view','reach','click','listeners','play','complete','listenedMs','spent','delivered']){
@@ -122,7 +125,7 @@ export function creatorTimelineAds({id,labels,uid}){
         const tr=chart.insertRow(),date=node('th',d.date),bar=node('meter'),n=d[k]||0;
         date.scope='row';bar.min=0;bar.max=max;bar.value=n;bar.setAttribute('aria-label',metric.selectedOptions[0].text);
         tr.append(date);tr.insertCell().append(bar);
-        tr.insertCell().textContent=k==='spent'?euro(n):k==='listenedMs'?(n/1000).toFixed(1)+' s':String(n);
+        tr.insertCell().textContent=k==='spent'?euro(n):k==='listenedMs'?seconds(n):number(n);
       }
     }
     metric.onchange=plot;

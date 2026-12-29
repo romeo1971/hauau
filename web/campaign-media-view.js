@@ -1,11 +1,21 @@
 import {el,node,invoke} from './promotion-client.js';
 import {styleMediaDialog,bindMediaDismiss} from './campaign-look.js';
 
-let messages,labels={};
-export function curationLabels(){
-  messages??=fetch('assets/assets/lang/'+encodeURIComponent(document.documentElement.lang)+'.json')
-    .then(response=>response.ok?response.json():{}).catch(()=>({})).then(result=>(labels=result));
-  return messages;
+import {landingCatalog} from './campaign-language.js';
+
+let labels={};
+export async function curationLabels(){
+  const language=document.documentElement.lang;
+  try{
+    labels=await landingCatalog(language);
+    if(!labels['campaignAdmin.find'])throw Error('catalog');
+  }catch(error){
+    if(language==='de')throw error;
+    labels=await landingCatalog('de');
+    document.documentElement.lang='de';
+    document.documentElement.dir='ltr';
+  }
+  return labels;
 }
 
 const decodeBytes=encoded=>Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
@@ -124,8 +134,8 @@ export function mediaViewer(){
   function failure(message){
     body.replaceChildren(node('p',message));retry.hidden=false;
   }
-  const loading=()=>labels['campaignAdmin.previewLoading']||'Vorschau wird geladen …';
-  const unavailable=()=>labels['campaignAdmin.previewUnavailable']||'Vorschau nicht verfügbar.';
+  const loading=()=>labels['campaignAdmin.previewLoading'];
+  const unavailable=()=>labels['campaignAdmin.previewUnavailable'];
 
   function fresh(id){
     const entry=recent.get(id);
@@ -180,7 +190,7 @@ export function mediaViewer(){
           recent.delete(id);
           if(error.code==='functions/permission-denied'||error.code==='functions/unauthenticated'){
             scope++;clearRecent();pending.clear();
-            if(dialog.open){detach();failure(error.message);}
+            if(dialog.open){detach();failure(labels['campaignAdmin.denied']);}
           }
         }
         throw error;
@@ -277,7 +287,7 @@ export function mediaViewer(){
           const showing=dialog.open&&body.contains(entry.media);
           prepared=null;recent.delete(id);
           if(error.code==='functions/permission-denied'||error.code==='functions/unauthenticated'){
-            scope++;clearRecent();pending.clear();if(dialog.open){detach();failure(error.message);}
+            scope++;clearRecent();pending.clear();if(dialog.open){detach();failure(labels['campaignAdmin.denied']);}
           }else if(showing){show();}
         }).finally(()=>{
           entry.completing=null;
@@ -342,7 +352,7 @@ export function mediaViewer(){
         if(!entry||turn!==token||!dialog.open)return;
         if(entry.details){
           const info=[item.category,...(item.tags||[])].filter(Boolean).join(' · ');
-          body.replaceChildren(...(info?[node('p',info)]:[]),node('p',labels['campaignAdmin.documentNoPreview']||'Für dieses Dokument ist kein Vorschaubild hinterlegt.'));
+          body.replaceChildren(...(info?[node('p',info)]:[]),node('p',labels['campaignAdmin.documentNoPreview']));
         }else if(entry.media.error || (entry.media.tagName==='IMG' && entry.media.complete && !entry.media.naturalWidth)){
           recent.delete(displayId);failure(unavailable());
         }else{
@@ -351,7 +361,7 @@ export function mediaViewer(){
           if(entry!==cached)play(entry.media);
         }
       }catch(error){
-        if(turn===token&&dialog.open){detach();failure(error.code==='functions/internal'?unavailable():error.message);}
+        if(turn===token&&dialog.open){detach();failure(['functions/permission-denied','functions/unauthenticated'].includes(error.code)?labels['campaignAdmin.denied']:unavailable());}
       }
     }
     trigger.onclick=show;

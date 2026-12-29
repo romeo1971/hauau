@@ -1,4 +1,4 @@
-import { ownedStripeAccount } from './stripeAccountOwner';
+import { accountDeletionPending,ownedStripeAccount } from './stripeAccountOwner';
 import * as admin from 'firebase-admin';
 import {https} from 'firebase-functions/v1';
 import type Stripe from 'stripe';
@@ -109,14 +109,34 @@ export async function payConfirmedCredits(uid: string, request: Request, feePerc
   if (!transfer) {
     if (Date.now() - plan.startedAt >= 23 * 60 * 60 * 1000) {
       // Stripe can forget idempotency keys after 24 hours. Never resend an uncertain request beyond that window.
-      transfer = (await stripe.transfers.list({transfer_group:key, limit:1})).data[0];
-      if (!transfer) throw refused('Status der bisherigen Auszahlung muss abgeglichen werden');
+      const matches=await stripe.transfers.list({transfer_group:key,limit:2});
+      if(matches.data.length!==1||matches.has_more)throw refused('Status der bisherigen Auszahlung muss abgeglichen werden');
+      transfer=matches.data[0];
     } else {
       await ownedStripeAccount(stripe, plan.destination, plan.sellerId);
+      const completed=await db.runTransaction(async tx=>{
+        const [profile,saved]=await tx.getAll(db.collection('users').doc(plan.sellerId),ref);
+        if(saved.get('complete'))return true;
+        if(profile.get('stripeConnectAccountId')!==plan.destination||
+           profile.get('sellerDisconnecting')||profile.get('payoutsFrozen')||profile.get('creditsFrozen')||
+           profile.get('sellerDebtCents')||await accountDeletionPending(tx,plan.sellerId))
+          throw refused('Auszahlungskonto oder Freigabe hat sich geändert.');
+        return false;
+      },{readOnly:true});
+      if(completed)return {success:true};
       transfer = await stripe.transfers.create({amount:plan.net, currency:'eur', destination:plan.destination,
         transfer_group:key, metadata:{buyerId:uid, sellerId:plan.sellerId, avatarId:plan.avatarId,
           mediaId:plan.mediaId, transactionId:plan.transactionId}}, {idempotencyKey:key});
     }
+  }
+  if(!previousUnkeyed){
+    const destination=typeof transfer.destination==='string'?transfer.destination:transfer.destination?.id;
+    if(transfer.transfer_group!==key||destination!==plan.destination||transfer.currency!=='eur'||
+        transfer.amount!==plan.net||transfer.reversed||transfer.amount_reversed||
+        transfer.metadata?.sellerId!==plan.sellerId||transfer.metadata?.buyerId!==uid||
+        transfer.metadata?.mediaId!==plan.mediaId||transfer.metadata?.avatarId!==plan.avatarId||
+        transfer.metadata?.transactionId!==plan.transactionId)
+      throw refused('Status der bisherigen Auszahlung muss abgeglichen werden');
   }
   const transferId = transfer.id;
   await db.runTransaction(async tx => {

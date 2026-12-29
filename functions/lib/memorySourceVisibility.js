@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.memorySourceId = memorySourceId;
+exports.recordedIndexes = recordedIndexes;
 exports.profileFile = profileFile;
 exports.reviewedFact = reviewedFact;
 exports.rawFileGuards = rawFileGuards;
@@ -11,6 +12,32 @@ const firestore_1 = require("firebase-admin/firestore");
 const avatarProfileFacts_1 = require("./avatarProfileFacts");
 function memorySourceId(path) {
     return (0, node_crypto_1.createHash)('sha256').update(path).digest('hex');
+}
+// Read the server's import ledger after revocation, before removing source records.
+// Destinations of owner imports never apply to a visitor's chat.
+async function recordedIndexes(root, uid) {
+    var _a, _b, _c, _d, _e, _f;
+    const result = new Set();
+    const add = (name) => {
+        if (typeof name === 'string' && name)
+            result.add(name);
+    };
+    const sources = root.collection('memorySources').where('uid', '==', uid)
+        .select('index', 'pending.index', 'pending.indexes', 'cleanup', 'removeIndexes', 'remaining');
+    for await (const source of sources.stream()) {
+        const data = source.data();
+        add(data.index);
+        add((_a = data.pending) === null || _a === void 0 ? void 0 : _a.index);
+        for (const name of (_c = (_b = data.pending) === null || _b === void 0 ? void 0 : _b.indexes) !== null && _c !== void 0 ? _c : [])
+            add(name);
+        for (const item of (_d = data.cleanup) !== null && _d !== void 0 ? _d : [])
+            add(item.index);
+        for (const name of (_e = data.removeIndexes) !== null && _e !== void 0 ? _e : [])
+            add(name);
+        for (const name of (_f = data.remaining) !== null && _f !== void 0 ? _f : [])
+            add(name);
+    }
+    return result;
 }
 function profileFile(meta) {
     return meta.source === 'profile' || meta.file_name === 'profile.txt' ||
@@ -41,7 +68,7 @@ function legacyFileMemory(meta) {
         (meta.source === 'app' && typeof meta.doc_id === 'string') ||
         (meta.type === 'text' && meta.description === 'app');
 }
-async function visibleAvatarMemory(uid, avatarId, matches) {
+async function visibleAvatarMemory(uid, avatarId, matches, origins) {
     const avatar = (0, firestore_1.getFirestore)().collection('avatars').doc(avatarId);
     const docs = avatar.collection('memorySources');
     const ids = new Set();
@@ -93,6 +120,9 @@ async function visibleAvatarMemory(uid, avatarId, matches) {
         if (meta.source_id !== undefined) {
             const state = byId.get(String(meta.source_id));
             if (typeof meta.revision !== 'string' || (state === null || state === void 0 ? void 0 : state.uid) !== uid || state.revision !== meta.revision || state.revoked)
+                return false;
+            // Fallback replay may have left the same revision in an incomplete primary.
+            if (state.index && origins && origins.get(item) !== state.index)
                 return false;
         }
         const pathId = typeof meta.file_path === 'string' ? memorySourceId(meta.file_path) : undefined;

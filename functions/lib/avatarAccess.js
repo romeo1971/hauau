@@ -53,6 +53,7 @@ const util_1 = require("util");
 const mediaPricing_1 = require("./mediaPricing");
 const mediaDeletion_1 = require("./mediaDeletion");
 const heroPoster_1 = require("./heroPoster");
+const avatarMediaRevocation_1 = require("./avatarMediaRevocation");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const derive = (0, util_1.promisify)(crypto_1.scrypt);
 const denied = () => new https_1.HttpsError('permission-denied', 'Access denied.');
@@ -366,6 +367,7 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
                 throw new https_1.HttpsError('failed-precondition', 'A profile photo is required.');
             }
             if (avatar.get('isPublic') !== data.visible) {
+                await (0, avatarMediaRevocation_1.stageRevocation)(tx, avatar, !data.visible);
                 const previous = avatar.get('publicationEpoch');
                 const epoch = Math.max(Date.now(), Number.isSafeInteger(previous) ? previous + 1 : 0);
                 tx.update(ref, { isPublic: data.visible, publicationEpoch: epoch, updatedAt: Date.now() });
@@ -411,11 +413,13 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
                 tx.create(marker, { ready: false, stage: 'favorites', after: null });
             return { ok: true };
         }
-        if (action === 'setPassword' || action === 'settings') {
+        if (action === 'setPassword' || action === 'settings' || action === 'retryLinks') {
             if (!owner || avatar.get('isPublic') === true)
                 throw denied();
-            if (action === 'settings')
-                return { version, protected: !!credential.get('hash') };
+            if (action === 'settings' || action === 'retryLinks') {
+                const job = await tx.get(ref.collection('privateAccess').doc('mediaRevocation'));
+                return { version, protected: !!credential.get('hash'), linksPending: job.exists };
+            }
             if (typeof password !== 'string' || data.version !== version)
                 throw new https_1.HttpsError('failed-precondition', 'Reload the current password settings.');
             if (!password && !credential.get('hash'))
@@ -424,6 +428,7 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
                 return { version };
             const salt = (0, crypto_1.randomBytes)(16).toString('hex'), next = (0, crypto_1.randomUUID)();
             const hash = password ? (await derive(password, salt, 64)).toString('hex') : null;
+            await (0, avatarMediaRevocation_1.stageRevocation)(tx, avatar, !!hash);
             if (credential.get('hash'))
                 tx.set(ref.collection('passwordVersions').doc(version), { protected: true });
             tx.set(secret, { version: next, salt, hash });
@@ -503,6 +508,20 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
         }
         return gallery;
     });
+    if (auth && ((action === 'visibility' && data.visible === false && result.state === 'saved') ||
+        (action === 'setPassword' && result.state !== 'missing' && uid && password) ||
+        (action === 'retryLinks' && result.linksPending))) {
+        // The visibility/password transaction already committed. A Storage
+        // interruption must not ask the owner to submit that change again.
+        try {
+            const done = await (0, avatarMediaRevocation_1.finishRevocation)(ref, auth.uid, undefined, Date.now() + 8000);
+            if (!done || action === 'retryLinks')
+                return { ...result, linksPending: !done };
+        }
+        catch (_e) {
+            return { ...result, linksPending: true };
+        }
+    }
     const gallery = result.state === 'verify' ? result.gallery : result.state === 'granted' ? result : null;
     const clip = (_b = gallery === null || gallery === void 0 ? void 0 : gallery.media) === null || _b === void 0 ? void 0 : _b.find((item) => item.type === 'video');
     if (gallery) {
@@ -530,7 +549,7 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
                     String(meta.generation), result.cacheVersion];
                 info.videoCacheKey = (0, crypto_1.createHmac)('sha256', await videoRoot(db)).update(JSON.stringify(scope)).digest('base64');
             }
-            catch (_e) {
+            catch (_f) {
                 // Keep playback available. Do not log the key, media path or viewer.
                 console.warn('avatarAccess: private video cache key unavailable');
             }

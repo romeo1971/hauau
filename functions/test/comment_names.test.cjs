@@ -53,14 +53,14 @@ test('old snapshots, ambiguous names, historical receipts and protected discussi
   const before = await db.getAll(root, reply, legacy, unknown);
   const {names} = await change(other, input);
   assert.deepEqual(names[root.id], {displayName:'Struppi'});
-  assert.deepEqual(names[reply.id], {displayName:'Mira', mine:true, replyToName:'Struppi'});
+  assert.deepEqual(names[reply.id], {displayName:'Mira', mine:true, replyToName:'Struppi',replyToId:root.id});
   assert.equal(names[legacy.id].displayName, '');
   assert.equal(names[unknown.id].displayName, '');
   assert.equal((await change(author, input)).names[legacy.id].displayName, 'Struppi');
   for (const displayName of ['Updated', 'Mira', 'Newest']) {
     await author.update({displayName});
     const result = await change(other, {action:'visibleNames', ids:[reply.id,reply.id]});
-    assert.deepEqual(result.names, {[reply.id]:{displayName:'Mira',mine:true,replyToName:displayName}});
+    assert.deepEqual(result.names, {[reply.id]:{displayName:'Mira',mine:true,replyToName:displayName,replyToId:root.id}});
   }
   const after = await db.getAll(root, reply, legacy, unknown);
   assert.ok(after.every((d,i)=>d.updateTime.isEqual(before[i].updateTime)));
@@ -87,14 +87,14 @@ test('visible IDs only, no name copies for new rows, correct @ for nested and se
   await other.update({displayName:'Changed'});
   const read=(...ids)=>change(author,{action:'visibleNames',ids});
   assert.deepEqual((await read(nested.id,self.id)).names,{
-    [nested.id]:{displayName:'Current',mine:true,replyToName:'Changed'},
-    [self.id]:{displayName:'Current',mine:true,replyToName:'Current',mentionsMe:true}
+    [nested.id]:{displayName:'Current',mine:true,replyToName:'Changed',replyToId:reply.id},
+    [self.id]:{displayName:'Current',mine:true,replyToName:'Current',mentionsMe:true,replyToId:nested.id}
   });
   // An older receipt only bound the exact target in its digest.
   await proof.ref.update({replyTo:admin.firestore.FieldValue.delete()});
   await nested.update({displayName:'Old',profileName:true,replyToName:'Wrong'});
   const historical=await change(other,{action:'visibleNames',ids:[nested.id],candidates:[self.id,reply.id]});
-  assert.deepEqual(historical.names[nested.id],{displayName:'Current',replyToName:'Changed',mentionsMe:true});
+  assert.deepEqual(historical.names[nested.id],{displayName:'Current',replyToName:'Changed',mentionsMe:true,replyToId:reply.id});
   await author.update({displayName:null,firstName:'Private'});
   assert.equal((await read(root.id)).names[root.id].displayName,'');
   await reply.delete();
@@ -102,7 +102,7 @@ test('visible IDs only, no name copies for new rows, correct @ for nested and se
   assert.equal((await read(nested.id)).names[nested.id].replyToName,'');
 });
 
-test('a deleted author retains only the final label even when a profile reappears',async()=>{
+test('a deleted author and mentions stay anonymous even when a profile reappears',async()=>{
   const {author,other,threads,change}=await fixture();
   const root=threads.doc(),reply=threads.doc();
   await change(author,{action:'comment',requestId:root.id,text:'Original'});
@@ -110,6 +110,10 @@ test('a deleted author retains only the final label even when a profile reappear
   await root.update({displayName:'Final',authorDeleted:true});
   await author.update({displayName:'Another name'});
   const result=await change(other,{action:'visibleNames',ids:[root.id,reply.id]});
-  assert.deepEqual(result.names[root.id],{displayName:'Final'});
-  assert.deepEqual(result.names[reply.id],{displayName:'Mira',mine:true,replyToName:'Final'});
+  assert.deepEqual(result.names[root.id],{displayName:'',authorDeleted:true});
+  assert.deepEqual(result.names[reply.id],{displayName:'Mira',mine:true,replyToName:'',replyToDeleted:true,replyToId:root.id});
+  await assert.rejects(change(other,{action:'comment',requestId:threads.doc().id,
+    rootId:root.id,text:'Blocked'}),{code:'failed-precondition'});
+  await change(other,{action:'comment',requestId:threads.doc().id,
+    rootId:root.id,replyTo:reply.id,text:'Valid answer to an active member'});
 });

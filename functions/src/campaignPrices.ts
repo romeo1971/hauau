@@ -1,5 +1,7 @@
 import * as admin from 'firebase-admin';
 import {HttpsError} from 'firebase-functions/v2/https';
+import {campaignRole} from './campaignCatalog';
+import {accountDeletionPending} from './stripeAccountOwner';
 
 export function preparedAudioPrice(text: string, answerId: string | null): number {
   const rate = 2;
@@ -67,6 +69,9 @@ export async function setPrices(uid: string, raw: Prices, revision: number) {
   const values = validatePrices(raw);
   const ref = priceRef();
   return ref.firestore.runTransaction(async tx => {
+    if (await accountDeletionPending(tx,uid) || await campaignRole(uid,tx)==='none') {
+      throw new HttpsError('permission-denied','admin-required');
+    }
     const current = await prices(tx);
     if (current.revision !== revision) throw new HttpsError('aborted', 'Prices changed. Reload.');
     const row = {values, revision: revision + 1, by: uid, at: admin.firestore.FieldValue.serverTimestamp()};

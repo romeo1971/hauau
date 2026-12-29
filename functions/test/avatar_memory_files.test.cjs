@@ -28,6 +28,12 @@ test('retry keeps the confirmed file revision, and confirmed removal cleans hist
   const run = (action, data={}, uid=owner) => manageAvatarMemoryFiles.run({auth:{uid},
     data:{avatarId:avatar.id, action, ...data}});
   const active = avatar.collection('memorySources').doc(memorySourceId(diary.name));
+  // Direct/worker imports of this text have different source IDs. Their
+  // previous targets are absent from both the file and provider inventories.
+  await avatar.collection('memorySources').doc('partial').set({uid:owner,
+    pending:{index:'old-fallback',indexes:['old-primary','old-fallback']}});
+  await avatar.collection('memorySources').doc('worker').set({uid:owner,index:'old-worker'});
+  await avatar.collection('memorySources').doc('foreign').set({uid:'visitor',index:'foreign'});
   const uploaded = [], deleted = [];
   let failText = '', failCleanup = false, failRetired = false;
   t.mock.method(PineconeService.prototype, 'memoryNamespace', async () => ({
@@ -81,7 +87,12 @@ test('retry keeps the confirmed file revision, and confirmed removal cleans hist
   assert.deepEqual((await avatar.get()).get('textFileUrls'), [url(survivor),url(legacy)]);
   assert.ok(!(await diary.exists())[0]);
   assert.ok((await survivor.exists())[0]);
-  assert.deepEqual(new Set(deleted.map(entry=>entry.name)), new Set([historical,'sunriza','sunriza26-avatar-data']));
+  assert.deepEqual(new Set(deleted.map(entry=>entry.name)), new Set([historical,'sunriza','sunriza26-avatar-data',
+    'old-primary','old-fallback','old-worker']));
+  for (const index of ['old-primary','old-fallback','old-worker']) {
+    assert.ok(deleted.some(({name,filter})=>name===index &&
+        filter.$and?.[2]?.$or?.[0]?.file_path?.$eq===diary.name && filter.$and[0].$or[1].raw_generation.$lt>0));
+  }
   assert.ok(deleted.some(({name,filter}) => name === historical &&
     filter.source_id?.$eq === active.id && [first, second].every(revision => filter.revision.$in.includes(revision))));
   assert.equal((await active.get()).get('cleanup'),undefined);
@@ -91,8 +102,39 @@ test('retry keeps the confirmed file revision, and confirmed removal cleans hist
   await run('delete',{url:url(legacy)});
   assert.deepEqual((await avatar.get()).get('textFileUrls'), [url(survivor)]);
   assert.ok((await legacy.exists())[0]);
+  const old=bucket.file('users/'+owner+'/uploads/texts/old-'+avatar.id+'.txt');
+  await old.save('legacy only');
+  const legacyProfile=db.collection('users').doc(owner).collection('avatars').doc();
+  await legacyProfile.set({userId:owner,id:legacyProfile.id,textFileUrls:[
+    'https://firebasestorage.googleapis.com/v0/b/'+bucket.name+'/o/'+encodeURIComponent(old.name)+'?alt=media',
+  ]});
+  await avatar.update({textFileUrls:[url(survivor),url(old)]});
+  await run('delete',{url:url(old)});
+  assert.equal((await old.exists())[0],true);
+  assert.deepEqual((await avatar.get()).get('textFileUrls'),[url(survivor)]);
+  await avatar.collection('documents').doc().set({type:'document',storagePath:survivor.name});
+  await run('delete',{url:url(survivor)});
+  assert.equal((await survivor.exists())[0],true);
+  assert.deepEqual((await avatar.get()).get('textFileUrls'),[]);
   await assert.rejects(run('delete',{url:'gs://'+bucket.name+'/users/not-the-owner/uploads/texts/name.txt'}),
     {code:'failed-precondition'});
+});
+
+test('full memory sync moves unchanged FAQ vectors after an index switch without a write event',async t=>{
+  process.env.PINECONE_API_KEY='local-fixture';
+  const original=process.env.PINECONE_INDEX;
+  t.after(()=>{if(original===undefined)delete process.env.PINECONE_INDEX;else process.env.PINECONE_INDEX=original;});
+  const avatar=admin.firestore().collection('avatars').doc(),uid='faq-owner',stores=[],removals=[];
+  await avatar.set({userId:uid});
+  await avatar.collection('preparedAnswers').doc('faq').set({ownerId:uid,question:'Question',answer:'Reply',
+    revision:1,scopeKey:'avatar',updatedAt:admin.firestore.Timestamp.now()});
+  t.mock.method(PineconeService.prototype,'storeDocumentWithIndex',async(index,id)=>stores.push([index,id]));
+  t.mock.method(PineconeService.prototype,'deleteFactVector',async(index,ns,id)=>removals.push([index,ns,id]));
+  const run=()=>manageAvatarMemoryFiles.run({auth:{uid},data:{avatarId:avatar.id,action:'syncAll',changedUrls:[]}});
+  process.env.PINECONE_INDEX='old';await run();
+  process.env.PINECONE_INDEX='new';await run();await run();
+  assert.deepEqual(stores,[['old','faq'],['new','faq']]);
+  assert.deepEqual(removals,[['old','prepared/v1/'+avatar.id,'faq']]);
 });
 
 test('file chunking merges the final overlap once, including Unicode text', () => {
@@ -108,6 +150,41 @@ test('file chunking merges the final overlap once, including Unicode text', () =
   for (const invalid of [{overlap:201},{overlap:500},{size:199},{size:2001},{minimum:501},{minimum:1.5}]) {
     assert.throws(()=>fileChunks('x',{...settings,...invalid}),{code:'invalid-argument'});
   }
+});
+
+test('imported profile.txt survives sync, removal and regeneration under a different system path',async t=>{
+  process.env.PINECONE_API_KEY='local-fixture';
+  const db=admin.firestore(), avatar=db.collection('avatars').doc(), uid='profile-'+avatar.id;
+  const bucket=admin.storage().bucket(),prefix=avatar.path+'/texts/';
+  const original=bucket.file(prefix+'profile.txt'),generated=bucket.file(prefix+'system/profile.txt');
+  const sameName=bucket.file(prefix+'import_12345678901234567890_profile.txt');
+  const url=file=>'gs://'+bucket.name+'/'+file.name;
+  await Promise.all([db.doc('ownerStorage/'+uid).set({initialized:true}),original.save('diary'),sameName.save('notes'),
+    avatar.set({userId:uid,firstName:'A',textFileUrls:[url(sameName)]})]);
+  const run=data=>manageAvatarMemoryFiles.run({auth:{uid},data:{avatarId:avatar.id,action:'syncAll',profileDateOffsets:[0,0],...data}});
+  const content=async file=>(await file.download())[0].toString();
+  const indexed=new Set();
+  t.mock.method(PineconeService.prototype,'generateTextEmbeddings',async texts=>texts.map(()=>[1,2]));
+  t.mock.method(PineconeService.prototype,'memoryNamespace',async()=>({
+    upsert:async rows=>rows.forEach(row=>indexed.add(row.metadata.file_path)),deleteMany:async()=>{},
+  }));
+  t.mock.method(Pinecone.prototype,'listIndexes',async()=>({indexes:[]}));
+  t.mock.method(Pinecone.prototype,'index',()=>({namespace:()=>({deleteMany:async()=>{}})}));
+  await run();
+  assert.equal(await content(original),'diary');
+  assert.equal(await content(generated),'Name: A');
+  assert.deepEqual(indexed,new Set([sameName.name,generated.name]));
+  await avatar.update({textFileUrls:[url(original),url(sameName)]});
+  await run({changedUrls:[url(original)]});
+  assert.deepEqual(indexed,new Set([original.name,sameName.name,generated.name]));
+  await run({action:'delete',url:url(original)});
+  await run({action:'delete',url:url(original)});
+  await avatar.update({firstName:'B'});
+  await run();
+  assert.equal((await original.exists())[0],false);
+  assert.equal(await content(generated),'Name: B');
+  assert.equal(await content(sameName),'notes');
+  assert.deepEqual((await avatar.get()).get('textFileUrls'),[url(sameName)]);
 });
 
 test('a late profile upload cannot replace the new text or publish an older revision', {timeout:20000}, async t=>{
@@ -272,6 +349,117 @@ test('published profile retries failed cleanup without embedding and keeps newer
   assert.deepEqual((await ledger.get()).get('cleanup'),[]);
   assert.deepEqual([...vectors.keys()],[third+'-0']);
   assert.deepEqual(embedded,['first profile','second profile','first profile']);
+});
+
+test('mixed text files finish independently, extract RTF and identify only the failed source',async t=>{
+  process.env.PINECONE_API_KEY='local-fixture';
+  const avatar=admin.firestore().collection('avatars').doc(), bucket=admin.storage().bucket(), owner='mixed-owner';
+  const file=name=>bucket.file(avatar.path+'/texts/import_01234567890123456789_'+name);
+  const url=f=>'gs://'+bucket.name+'/'+f.name;
+  const bad=file('bad.txt'), ansi=file('old.md.txt'), rtf=file('report.rtf.txt'), plain=file('simple.txt');
+  await Promise.all([bad.save(Buffer.from([0,24,0,254])),ansi.save(Buffer.from('Grüße','latin1')),
+    rtf.save("{\\rtf1\\ansi\\ansicpg1252{\\fonttbl{\\f0 Arial;}}{\\*\\generator private;}Hallo \\b Welt\\b0\\par \\'e4\\u246?\\u252? {\\v geheim}}"),
+    plain.save('after invalid file'),avatar.set({userId:owner,textFileUrls:[bad,ansi,rtf,plain].map(url)})]);
+  const run=()=>manageAvatarMemoryFiles.run({auth:{uid:owner},data:{avatarId:avatar.id,action:'syncAll',changedUrls:[]}});
+  const texts=[];
+  t.mock.method(PineconeService.prototype,'memoryNamespace',async()=>({upsert:async()=>{},deleteMany:async()=>{}}));
+  t.mock.method(PineconeService.prototype,'generateTextEmbeddings',async input=>{
+    texts.push(...input);
+    return input.map(()=>[1,2]);
+  });
+  for(let i=0;i<2;i++) await assert.rejects(run(),error=>{
+    assert.equal(error.code,'invalid-argument');
+    assert.deepEqual(error.details,{reason:'text-import',files:['bad.txt']});
+    return true;
+  });
+  assert.deepEqual(texts,['Grüße','Hallo Welt\näöü','after invalid file']);
+  await bad.save('fixed');
+  await run();
+  assert.deepEqual(texts,['Grüße','Hallo Welt\näöü','after invalid file','fixed']);
+});
+
+test('deleting a mixed source confirms removal separately from an interrupted rebuild and retries only missing files',async t=>{
+  process.env.PINECONE_API_KEY='local-fixture';
+  const avatar=admin.firestore().collection('avatars').doc(),bucket=admin.storage().bucket(),owner='legacy-owner';
+  const url=file=>'gs://'+bucket.name+'/'+file.name;
+  const [removed,invalid,valid]=['removed','broken','kept'].map(name=>bucket.file(avatar.path+'/texts/'+name+'.txt'));
+  await Promise.all([removed.save('remove'),invalid.save(Buffer.from([0,24,0,254])),valid.save('preserve'),
+    avatar.set({userId:owner,textFileUrls:[removed,invalid,valid].map(url)})]);
+  const run=data=>manageAvatarMemoryFiles.run({auth:{uid:owner},data:{avatarId:avatar.id,...data}});
+  const texts=[];
+  t.mock.method(PineconeService.prototype,'memoryNamespace',async()=>({upsert:async()=>{},deleteMany:async()=>{}}));
+  t.mock.method(PineconeService.prototype,'generateTextEmbeddings',async batch=>{texts.push(...batch);return batch.map(()=>[1,2]);});
+  t.mock.method(Pinecone.prototype,'listIndexes',async()=>({indexes:[]}));
+  t.mock.method(Pinecone.prototype,'index',()=>({namespace:()=>({deleteMany:async()=>{}})}));
+  const remove=()=>run({action:'delete',url:url(removed)});
+  assert.deepEqual(await remove(),{complete:false,removed:true,reason:'text-import',files:['broken.txt']});
+  assert.equal((await removed.exists())[0],false);
+  assert.deepEqual((await avatar.get()).get('textFileUrls'),[invalid,valid].map(url));
+  assert.deepEqual(texts,['preserve']);
+  assert.equal((await remove()).complete,false);
+  await invalid.save('repaired');
+  assert.deepEqual(await run({action:'syncAll',changedUrls:[]}),{complete:true});
+  assert.deepEqual(texts,['preserve','repaired']);
+  assert.deepEqual(await remove(),{complete:true});
+});
+
+test('interrupted import survives an index change until every displaced fragment is removed', async t=>{
+  process.env.PINECONE_API_KEY='local-fixture';
+  const configured=process.env.PINECONE_INDEX, old='before-abort', next='after-abort';
+  t.after(()=>{if(configured===undefined) delete process.env.PINECONE_INDEX; else process.env.PINECONE_INDEX=configured;});
+  const avatar=admin.firestore().collection('avatars').doc(), bucket=admin.storage().bucket(), owner='partial-owner';
+  const file=bucket.file(avatar.path+'/texts/story.txt');
+  const companion=bucket.file('users/'+owner+'/uploads/texts/story.txt');
+  const url=f=>'gs://'+bucket.name+'/'+f.name;
+  await Promise.all([file.save('x'.repeat(32000)),companion.save('keep'),
+    avatar.set({userId:owner,textFileUrls:[url(file),url(companion)]})]);
+  const run=data=>manageAvatarMemoryFiles.run({auth:{uid:owner},data:{avatarId:avatar.id,action:'syncAll',...data}});
+  const records=new Map(), id=memorySourceId(file.name), source=avatar.collection('memorySources').doc(id);
+  let batch=0, cleanupFails=true;
+  const namespace=index=>({
+    upsert:async rows=>{for(const row of rows) records.set(row.id,{...row.metadata,index});},
+    deleteMany:async filter=>{
+      if(cleanupFails) throw Error('cleanup interrupted');
+      const source=filter.source_id?.$eq ?? filter.$and?.[0]?.source_id?.$eq;
+      if(!source) return;
+      const cutoff=filter.$and?.[1]?.$or?.[1]?.managed_epoch?.$lt;
+      for (const [key,row] of records) if(row.index===index && row.source_id===source &&
+          (filter.revision?.$in?.includes(row.revision) || filter.revision?.$eq===row.revision ||
+           cutoff!==undefined && (row.managed_epoch===undefined || row.managed_epoch<cutoff))) records.delete(key);
+    },
+  });
+  t.mock.method(PineconeService.prototype,'memoryNamespace',async()=>namespace(process.env.PINECONE_INDEX));
+  t.mock.method(PineconeService.prototype,'generateTextEmbeddings',async texts=>{
+    if(++batch===2) throw Error('provider interrupted');
+    return texts.map(()=>[1,2]);
+  });
+  let invalidInventory=false;
+  t.mock.method(Pinecone.prototype,'listIndexes',async()=>invalidInventory?{}:{indexes:[{name:next}]});
+  t.mock.method(Pinecone.prototype,'index',index=>({namespace:()=>namespace(index),
+    describeIndexStats:async()=>({namespaces:{[owner+'_'+avatar.id]:{recordCount:1}}})}));
+  process.env.PINECONE_INDEX=old;
+  await assert.rejects(run({target_tokens:500}),/provider interrupted/);
+  const pending=(await source.get()).get('pending');
+  assert.equal(pending.confirmed,8);
+  assert.equal(records.size,8);
+  process.env.PINECONE_INDEX=next;
+  await assert.rejects(run({target_tokens:750}),/cleanup interrupted/);
+  assert.deepEqual((await source.get()).get('cleanup'),[{index:old,revision:pending.revision}]);
+  records.set('forgotten',{source_id:id,index:old,revision:'untracked'});
+  records.set('future',{source_id:id,index:next,managed_epoch:99,revision:'later'});
+  const remove=()=>run({action:'delete',url:url(file)});
+  invalidInventory=true;
+  await assert.rejects(remove(),/Memory index list incomplete/);
+  assert.equal((await source.get()).get('removalComplete'),false);
+  assert.equal((await file.exists())[0],true);
+  invalidInventory=false;
+  await assert.rejects(remove(),/cleanup interrupted/);
+  cleanupFails=false;
+  await remove();
+  assert.equal([...records.values()].filter(r=>r.source_id===id).length,1);
+  assert.ok(records.has('future'));
+  assert.ok([...records.values()].some(r=>r.file_path===companion.name));
+  assert.equal((await companion.exists())[0],true);
 });
 
 test('eight chunks per provider call, durable resume and incremental editor saves', async t => {

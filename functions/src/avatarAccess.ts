@@ -7,6 +7,7 @@ import {promisify} from 'util';
 import {validMediaId, mediaKey} from './mediaPricing';
 import {storageObjectPath} from './mediaDeletion';
 import {privateHeroPoster} from './heroPoster';
+import {stageRevocation,finishRevocation} from './avatarMediaRevocation';
 import {accountDeletionPending,activeAccountOwners} from './stripeAccountOwner';
 
 type Doc = FirebaseFirestore.DocumentSnapshot;
@@ -275,6 +276,7 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
         throw new HttpsError('failed-precondition', 'A profile photo is required.');
       }
       if (avatar.get('isPublic') !== data.visible) {
+        await stageRevocation(tx,avatar,!data.visible);
         const previous = avatar.get('publicationEpoch');
         const epoch = Math.max(Date.now(), Number.isSafeInteger(previous) ? previous + 1 : 0);
         tx.update(ref, {isPublic:data.visible, publicationEpoch:epoch, updatedAt:Date.now()});
@@ -312,14 +314,18 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
       if(!(await tx.get(marker)).exists) tx.create(marker,{ready:false,stage:'favorites',after:null});
       return {ok:true};
     }
-    if(action==='setPassword' || action==='settings') {
+    if(action==='setPassword' || action==='settings' || action==='retryLinks') {
       if(!owner || avatar.get('isPublic')===true) throw denied();
-      if(action==='settings')return {version,protected:!!credential.get('hash')};
+      if(action==='settings'||action==='retryLinks'){
+        const job=await tx.get(ref.collection('privateAccess').doc('mediaRevocation'));
+        return {version,protected:!!credential.get('hash'),linksPending:job.exists};
+      }
       if(typeof password!=='string' || data.version!==version)throw new HttpsError('failed-precondition','Reload the current password settings.');
       if (!password && !credential.get('hash')) return {version};
       if (password && credential.get('hash') && timingSafeEqual(await derive(password,credential.get('salt'),64) as Buffer,Buffer.from(credential.get('hash'),'hex'))) return {version};
       const salt=randomBytes(16).toString('hex'), next=randomUUID();
       const hash=password?(await derive(password,salt,64) as Buffer).toString('hex'):null;
+      await stageRevocation(tx,avatar,!!hash);
       if(credential.get('hash')) tx.set(ref.collection('passwordVersions').doc(version),{protected:true});
       tx.set(secret,{version:next,salt,hash});
       tx.set(signal,{revision:next});
@@ -388,6 +394,18 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
     }
     return gallery;
   });
+  if (auth && ((action==='visibility' && data.visible===false && result.state==='saved') ||
+      (action==='setPassword' && result.state!=='missing' && uid && password) ||
+      (action==='retryLinks' && result.linksPending))) {
+    // The visibility/password transaction already committed. A Storage
+    // interruption must not ask the owner to submit that change again.
+    try {
+      const done=await finishRevocation(ref,auth.uid,undefined,Date.now()+8000);
+      if(!done || action==='retryLinks')return {...result,linksPending:!done};
+    }catch{
+      return {...result,linksPending:true};
+    }
+  }
   const gallery = result.state === 'verify' ? result.gallery : result.state === 'granted' ? result : null;
   const clip = gallery?.media?.find((item:{type:string}) => item.type === 'video');
   if (gallery) {

@@ -20,8 +20,21 @@ export async function requireCreditStage(tx: Transaction, receipt: DocumentRefer
   }
 }
 
+// A rejected cart can have several originals, shared across repeated slots.
+// The immediate cleanup runs after commit. This durable fallback also covers
+// a lost response, storage outage or a concurrent copy finishing afterwards.
+export function queueDeclinedCartCleanup(tx: Transaction, cart: DocumentReference, keys: string[]) {
+  const expiresAt = Timestamp.fromMillis(Date.now() + 60 * 60_000);
+  for (const key of keys) {
+    tx.set(cart.firestore.collection(collection).doc(key), {receipt: cart, declinedCart: true, expiresAt});
+  }
+}
+
 export async function cleanupExpiredCreditStage(stage: DocumentSnapshot) {
   const receipt = await (stage.get('receipt') as DocumentReference).get();
+  if (stage.get('declinedCart') && receipt.exists &&
+      (receipt.get('method') !== 'credits' || receipt.get('state') !== 'expired' ||
+       receipt.get('reason') !== 'credit_sale_unavailable')) return;
   if (receipt.get('stagedOrderKey') !== stage.id) await releaseCheckoutFiles(stage.id);
 }
 

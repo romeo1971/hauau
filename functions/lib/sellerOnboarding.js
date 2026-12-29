@@ -45,7 +45,7 @@ const sellerFees_1 = require("./sellerFees");
 const directChargeAccount_1 = require("./directChargeAccount");
 const consentVersion = 'stripe-email-v1';
 const previousConsentVersion = 'stripe-country-email-v1';
-function appOrigin(requested, host) {
+function appOrigin(requested, host, flow) {
     const project = (0, config_1.activeProjectId)();
     const configured = new URL(process.env.APP_URL || 'https://' + project + '.web.app').origin;
     if (typeof requested !== 'string')
@@ -59,6 +59,9 @@ function appOrigin(requested, host) {
     }
     if (origin.origin !== host)
         return configured;
+    if ((flow === 'mediaCheckout' || flow === 'sellerOnboarding') && project === 'hauau-prod' &&
+        ['https://hauau.de', 'https://www.hauau.de'].includes(origin.origin))
+        return origin.origin;
     if ([configured, 'https://' + project + '.web.app', 'https://' + project + '.firebaseapp.com'].includes(origin.origin))
         return origin.origin;
     if (project === 'hauau-dev' && ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname) && ['http:', 'https:'].includes(origin.protocol))
@@ -88,6 +91,12 @@ async function startSellerOnboarding(stripe, uid, input, host) {
         return profile;
     }, { readOnly: true });
     const initial = await currentProfile(), oldId = initial.get('stripeConnectAccountId');
+    const returnKey = (id) => (0, node_crypto_1.createHash)('sha256').update(JSON.stringify(['seller-return', uid, id])).digest('hex');
+    if (input.refreshKey !== undefined && (!oldId || input.refreshKey !== returnKey(oldId)))
+        throw new v1_1.https.HttpsError('aborted', 'Verkäuferkonto hat sich geändert.');
+    if (input.expectedUserId !== undefined && input.expectedUserId !== uid ||
+        input.resumeAccount !== undefined && (!oldId || input.resumeAccount !== oldId))
+        throw new v1_1.https.HttpsError('aborted', 'Verkäuferkonto hat sich geändert.');
     async function checkConnection(expected) {
         var _a;
         const current = await currentProfile();
@@ -121,8 +130,10 @@ async function startSellerOnboarding(stripe, uid, input, host) {
             (input.consent === consentVersion && typeof input.email !== 'string'))
             throw new v1_1.https.HttpsError('invalid-argument', 'Bitte die Übermittlung der bestätigten Konto-E-Mail bestätigen.');
         const email = await verifiedSellerEmail(uid, input.email);
+        const emailKey = (id) => (0, node_crypto_1.createHash)('sha256').update(JSON.stringify([id, email])).digest('hex');
         if (prior.get('state') === 'creating' && (prior.get('previousAccountId') || null) === (oldId || null)) {
             return { draft: { id: prior.get('id'), started: prior.get('started'),
+                    changed: prior.get('model') === 'direct-v1' && prior.get('emailKey') !== emailKey(prior.get('id')),
                     model: prior.get('model') }, email };
         }
         if (previous) {
@@ -134,8 +145,8 @@ async function startSellerOnboarding(stripe, uid, input, host) {
         }
         const draft = { id: (0, node_crypto_1.randomUUID)(), started: Date.now(), state: 'creating', consent: consentVersion,
             model: 'direct-v1', previousAccountId: oldId || null };
-        tx.set(order, draft);
-        return { draft, email };
+        tx.set(order, { ...draft, emailKey: emailKey(draft.id) });
+        return { draft: { ...draft, changed: false }, email };
     });
     let account;
     if (request.account)
@@ -145,27 +156,43 @@ async function startSellerOnboarding(stripe, uid, input, host) {
         const email = request.email;
         const expired = Date.now() - draft.started >= 23 * 3600000;
         let found;
-        if (expired || draft.model !== 'direct-v1') {
+        const review = db.collection('stripeOnboardingReviews').doc(draft.id);
+        if (expired || draft.changed || draft.model !== 'direct-v1') {
             for await (const existing of stripe.accounts.list({ created: { gte: Math.floor(draft.started / 1000) - 60 }, limit: 100 })) {
                 if (((_a = existing.metadata) === null || _a === void 0 ? void 0 : _a.onboardingId) === draft.id && (!existing.metadata.userId || existing.metadata.userId === uid)) {
+                    if (found)
+                        throw new v1_1.https.HttpsError('aborted', 'Mehrdeutige Stripe-Zuordnung. Bitte Support kontaktieren.');
                     found = existing;
-                    break;
                 }
             }
             if (!found && expired) {
                 // No external account was created during the previous key's lifetime.
                 await db.runTransaction(async (tx) => {
                     const prior = await tx.get(order);
-                    if (prior.get('state') === 'creating' && prior.get('id') === draft.id)
+                    if (prior.get('state') === 'creating' && prior.get('id') === draft.id) {
                         tx.update(order, { state: 'expired' });
+                        tx.delete(review);
+                    }
                 });
                 throw new v1_1.https.HttpsError('aborted', 'Bitte die Einrichtung erneut starten.');
             }
+            if (!found && draft.changed)
+                throw new v1_1.https.HttpsError('failed-precondition', 'Die frühere Stripe-Anfrage wird noch geprüft. Bitte versuche es später erneut.');
         }
         if (found)
             account = found;
         else {
-            await checkConnection(oldId);
+            // This marker survives a lost provider response or an erasure during
+            // account creation. Never silently create another external account.
+            await db.runTransaction(async (tx) => {
+                var _a;
+                const [profile, prior] = await tx.getAll(user, order);
+                if (!profile.exists || !((_a = profile.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(initial.createTime)) || profile.get('sellerDisconnecting') ||
+                    (profile.get('stripeConnectAccountId') || null) !== (oldId || null) || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid) ||
+                    prior.get('state') !== 'creating' || prior.get('id') !== draft.id)
+                    throw new v1_1.https.HttpsError('aborted', 'Verkäuferkonto hat sich geändert.');
+                tx.set(review, { uid, started: draft.started, state: 'awaiting_result' }, { merge: true });
+            });
             try {
                 account = await stripe.accounts.create({
                     // Stripe uses the platform's country-specific Connect onboarding settings.
@@ -174,30 +201,34 @@ async function startSellerOnboarding(stripe, uid, input, host) {
                 }, { idempotencyKey: 'seller-direct-' + draft.id });
             }
             catch (error) {
-                if (error.type === 'StripeInvalidRequestError') {
+                if (error.type === 'StripeInvalidRequestError' &&
+                    error.code !== 'idempotency_key_in_use') {
                     await db.runTransaction(async (tx) => {
                         const prior = await tx.get(order);
-                        if (prior.get('state') === 'creating' && prior.get('id') === draft.id)
+                        if (prior.get('state') === 'creating' && prior.get('id') === draft.id) {
                             tx.update(order, { state: 'rejected' });
+                            tx.delete(review);
+                        }
                     });
                 }
                 throw error;
             }
         }
-        await db.runTransaction(async (tx) => {
+        const linked = await db.runTransaction(async (tx) => {
             var _a;
             const binding = (0, stripeAccountOwner_1.sellerAccountBinding)(account.id);
-            const [profile, prior, linked] = await tx.getAll(user, order, binding);
-            if (!profile.exists || !((_a = profile.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(initial.createTime)) || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
-                throw new v1_1.https.HttpsError('failed-precondition', 'Account unavailable.');
-            if (linked.exists && linked.get('uid') !== uid)
+            const [profile, prior, owner] = await tx.getAll(user, order, binding);
+            if (owner.exists && owner.get('uid') !== uid)
                 throw new v1_1.https.HttpsError('permission-denied', 'Kontozuordnung widersprüchlich.');
-            if (profile.get('stripeConnectAccountId') === account.id && linked.get('uid') === uid)
-                return;
-            if (!profile.exists || (profile.get('stripeConnectAccountId') || null) !== (oldId || null) ||
+            if (profile.get('stripeConnectAccountId') === account.id && owner.get('uid') === uid && owner.get('status') === 'active')
+                return true;
+            if (owner.get('status') === 'disconnected' || !profile.exists || !((_a = profile.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(initial.createTime)) || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid) ||
+                (profile.get('stripeConnectAccountId') || null) !== (oldId || null) ||
                 profile.get('sellerDisconnecting') || prior.get('state') !== 'creating' || prior.get('id') !== draft.id ||
-                (replacing && profile.get('pendingWithdrawal')))
-                throw new v1_1.https.HttpsError('aborted', 'Verkäuferkonto hat sich geändert.');
+                (replacing && profile.get('pendingWithdrawal'))) {
+                tx.set(review, { uid, started: draft.started, accountId: account.id, state: 'unlinked', at: admin.firestore.FieldValue.serverTimestamp() });
+                return false;
+            }
             if (previous && previous.id !== account.id) {
                 const oldBinding = await tx.get((0, stripeAccountOwner_1.sellerAccountBinding)(previous.id));
                 if (oldBinding.get('uid') !== uid || oldBinding.get('status') !== 'active')
@@ -213,18 +244,23 @@ async function startSellerOnboarding(stripe, uid, input, host) {
                 stripeConnectStatus: (0, directChargeAccount_1.sellerAccountStatus)(account), payoutsEnabled: account.payouts_enabled === true,
                 updatedAt: admin.firestore.FieldValue.serverTimestamp() });
             tx.update(order, { state: 'linked', accountId: account.id, consent: input.consent, country: admin.firestore.FieldValue.delete(),
+                emailKey: admin.firestore.FieldValue.delete(),
                 linkedAt: admin.firestore.FieldValue.serverTimestamp(),
                 details: admin.firestore.FieldValue.delete() });
+            tx.delete(review);
+            return true;
         });
+        if (!linked)
+            throw new v1_1.https.HttpsError('aborted', 'Verkäuferkonto hat sich geändert.');
     }
     await checkConnection(account.id);
     if (!(0, directChargeAccount_1.isDirectChargeAccount)(account))
         return { accountId: account.id, status: 'reconnect_required' };
     if ((0, directChargeAccount_1.sellerAccountStatus)(account) === 'active')
         return { accountId: account.id, status: 'active' };
-    const origin = appOrigin(input.origin, host);
+    const origin = appOrigin(input.origin, host, 'sellerOnboarding');
     const link = await stripe.accountLinks.create({ account: account.id, type: 'account_onboarding',
-        refresh_url: origin + '/?seller_return=refresh#/seller-onboarding',
+        refresh_url: origin + '/?seller_return=refresh&seller_link=' + returnKey(account.id) + '#/seller-onboarding',
         return_url: origin + '/?seller_return=complete#/seller-onboarding' });
     await checkConnection(account.id);
     return { accountId: account.id, url: link.url, status: 'pending' };

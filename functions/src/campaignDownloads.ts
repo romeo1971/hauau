@@ -1,13 +1,15 @@
 import * as admin from 'firebase-admin';
 import * as functions from 'firebase-functions/v1';
 import {isGemaReservation,musicTermsForCountry,recordMusicDownload} from './mediaMusicLicense';
-import {randomUUID} from 'crypto';
-import {resolveLibraryFile} from './libraryDelivery';
+import {randomBytes,randomUUID} from 'crypto';
+import {libraryRevoked,resolveLibraryFile} from './libraryDelivery';
 
 const chunkSize=1024*1024;
 const invalid=()=>new functions.https.HttpsError('permission-denied','Download für dieses Konto nicht verfügbar.');
-type Download={attempt:string;next:number;size:number;generation:string;expires:number;completed:boolean;count:number;issuedAt?:number};
+type Download={attempt:string;next:number;size:number;generation:string;expires:number;completed:boolean;count:number;issuedAt?:number;recoveryKey?:string};
 export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
+  const erasure=admin.firestore().doc('accountErasures/'+uid);
+  if ((await erasure.get()).exists) throw invalid();
   if(data.action==='resolve')return {page:await resolveLibraryFile(uid,data)};
   if(!/^[a-f0-9]{64}$/.test(data.order)||!Number.isSafeInteger(data.index)||data.index<0)throw invalid();
   const db=admin.firestore();
@@ -32,7 +34,7 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
       momentId=source.momentId;saleId=source.saleId??order.id;
       line={mediaName:source.name,musicLicense:source.musicLicense};
     }else{
-      if(data.index!==0||single.userId!==uid||single.fulfilled!==true||single.staged!==true||
+      if(data.index!==0||single.userId!==uid||single.buyerAccessRevoked||single.fulfilled!==true||single.staged!==true||
           single.managed!==true||!single.musicLicense||single.duplicate||single.settlementReview||single.musicRefundState||
           typeof single.sessionId!=='string'||!single.sessionId.startsWith('cs_'))throw invalid();
       const payment=await db.doc('users/'+uid+'/transactions/'+single.sessionId).get();
@@ -41,6 +43,16 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
       saleId=single.sessionId; momentId=single.sessionId;
       licenseCountry=single.licenseCountry;licensePaidAt=single.licensePaidAt;
       line={stage:order.id,mediaName:single.mediaName,musicLicense:single.musicLicense};
+    }
+  }
+  async function checkAccess(tx:FirebaseFirestore.Transaction){
+    if((await tx.get(erasure)).exists)throw invalid();
+    if(stored.exists)checkClaim(await tx.get(order));
+    else if(source){
+      if(await libraryRevoked(tx,uid,source))throw invalid();
+    }else{
+      const current=await tx.get(order);
+      if(current.get('buyerAccessRevoked')||current.get('sessionId')!==saleId||current.get('userId')!==uid)throw invalid();
     }
   }
   const license=!source&&line.musicLicense?.schema==='society-download-v1'
@@ -54,14 +66,18 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
     if(!Number.isSafeInteger(size)||size<0||!meta.generation)throw invalid();
     if(source&&(generation!==source.generation||meta.crc32c!==source.crc32c||source.md5Hash&&meta.md5Hash!==source.md5Hash||size!==source.size))throw invalid();
     return db.runTransaction(async tx=>{
-      if(stored.exists)checkClaim(await tx.get(order));
+      await checkAccess(tx);
       const previous=(await tx.get(delivery)).data() as Download|undefined;
       const count=previous?.count??source?.priorCount??0;
       if(previous&&previous.generation!==generation&&!source)throw invalid();
-      if(count>=(source?.maxDownloads??5))throw new functions.https.HttpsError('resource-exhausted','Downloadlimit erreicht.');
+      const limit=source?.maxDownloads??5;
+      if(count>=limit)throw new functions.https.HttpsError('resource-exhausted','Downloadlimit erreicht.');
       const attempt=randomUUID();
-      tx.set(delivery,{uid,count,attempt,generation,size,next:0,expires:Date.now()+3600000,completed:false});
-      return {attempt,size,chunkSize,name:line.mediaName,mime:String(meta.contentType||'application/octet-stream')};
+      // Keep the key for the final permitted delivery on the server. An
+      // interrupted client can recover it only by confirming this receipt.
+      const recovery=count+1===limit?{recoveryKey:randomBytes(32).toString('base64')}:{};
+      tx.set(delivery,{uid,count,attempt,generation,size,next:0,expires:Date.now()+3600000,completed:false,...recovery});
+      return {attempt,size,chunkSize,name:line.mediaName,mime:String(meta.contentType||'application/octet-stream'),...recovery};
     });
   }
   const assertActive=(d:Download|undefined)=>{
@@ -71,18 +87,24 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
   if(data.action==='finish'){
     if(typeof data.attempt!=='string'||!/^[a-f0-9-]{36}$/.test(data.attempt))throw invalid();
     const completed=delivery.collection('receipts').doc(data.attempt);
-    const existing=await completed.get();
-    if(existing.exists){
-      if(existing.get('uid')!==uid||existing.get('crc32c')!==data.crc32c)throw invalid();
-      return {ok:true};
+    const acknowledge=(receipt:FirebaseFirestore.DocumentSnapshot)=>{
+      if(receipt.get('uid')!==uid||receipt.get('crc32c')!==data.crc32c)throw invalid();
+      const recoveryKey=receipt.get('recoveryKey');
+      return {ok:true,...(recoveryKey&&{recoveryKey})};
+    };
+    if((await completed.get()).exists){
+      return db.runTransaction(async tx=>{
+        await checkAccess(tx);
+        return acknowledge(await tx.get(completed));
+      },{readOnly:true});
     }
     const d=assertActive((await delivery.get()).data() as Download|undefined);
     const [meta]=await file.getMetadata();
     if(String(meta.generation)!==d.generation||!meta.crc32c||meta.crc32c!==data.crc32c)throw invalid();
     return db.runTransaction(async tx=>{
-      if(stored.exists)checkClaim(await tx.get(order));
+      await checkAccess(tx);
       const receipt=await tx.get(completed);
-      if(receipt.exists){if(receipt.get('uid')!==uid||receipt.get('crc32c')!==data.crc32c)throw invalid();return {ok:true};}
+      if(receipt.exists)return acknowledge(receipt);
       const state=assertActive((await tx.get(delivery)).data() as Download|undefined);
       if(state.next!==state.size)throw invalid();
       if(!state.completed){
@@ -92,11 +114,11 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
         tx.update(delivery,{completed:true,count:state.count+1});
         tx.create(completed,{uid,order:order.id,index:data.index,saleId,momentId,name:line.mediaName,
           path:file.name,bytes:state.size,generation:state.generation,basis:source?.basis??'checkout_original',
-          crc32c:meta.crc32c,...(meta.md5Hash&&{md5Hash:meta.md5Hash}),receivedAt:admin.firestore.FieldValue.serverTimestamp()});
+          crc32c:meta.crc32c,...(state.recoveryKey&&{recoveryKey:state.recoveryKey}),...(meta.md5Hash&&{md5Hash:meta.md5Hash}),receivedAt:admin.firestore.FieldValue.serverTimestamp()});
         if(exists.exists)tx.update(moment,{downloadCount:state.count+1});
         if(receipt?.exists)tx.update(receipt.ref,{downloadCount:state.count+1});
       }
-      return {ok:true};
+      return {ok:true,...(state.recoveryKey&&{recoveryKey:state.recoveryKey})};
     });
   }
   const d=assertActive((await delivery.get()).data() as Download|undefined);
@@ -107,7 +129,7 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
   const [bytes]=await file.bucket.file(file.name,{generation:d.generation}).download({start:offset,end:end-1,validation:false});
   if(bytes.length!==end-offset)throw Error('Unvollständiger Download.');
   await db.runTransaction(async tx=>{
-    if(stored.exists)checkClaim(await tx.get(order));
+    await checkAccess(tx);
     const state=assertActive((await tx.get(delivery)).data() as Download|undefined);
     if(state.completed||state.next!==offset&&state.next!==end)throw invalid();
     if(state.next===offset){

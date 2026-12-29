@@ -56,18 +56,20 @@ class AvatarTimelineView {
     final scope = (
       currentOwnerLogin(),
       now.timeZoneOffset.inMinutes,
-      MomentsService.refreshTicker.value,
+      MomentsService.timelineRevision(avatarId),
     );
     if (scope != _scope) {
-      if (_scope != null && kIsWeb) web.removeSessionStorage(_browserKey);
-      if (_scope?.$1 != scope.$1) listMode = false;
+      if (_scope?.$1 != scope.$1 || _scope?.$2 != scope.$2) {
+        if (_scope != null && kIsWeb) web.removeSessionStorage(_browserKey);
+        listMode = false;
+        paid = false;
+        type = null;
+      }
       _scope = scope;
       _request = null;
       _firstPage = null;
       _pages.clear();
       _expires = null;
-      paid = false;
-      type = null;
     }
     final request = _request;
     if (request != null && (_expires == null || now.isBefore(_expires!))) {
@@ -83,6 +85,7 @@ class AvatarTimelineView {
             avatarId,
             version,
             scope.$2,
+            scope.$3,
           ]);
     final raw = key == null ? null : web.getSessionStorage(_browserKey);
     if (raw != null) {
@@ -91,7 +94,7 @@ class AvatarTimelineView {
         final expiry = DateTime.fromMillisecondsSinceEpoch(saved['expires']);
         if (saved['key'] == key &&
             expiry.isAfter(now) &&
-            expiry.difference(now) <= const Duration(seconds: 30)) {
+            expiry.difference(now) <= MomentsService.timelineLifetime) {
           final page = TimelineOfferPage.decode(saved['page']);
           if (page.items.every((offer) => offer.avatarId == avatarId)) {
             _expires = expiry;
@@ -109,12 +112,14 @@ class AvatarTimelineView {
     final next = _request = _service.timelinePage(avatarId);
     next.then<void>(
       (page) {
-        if (identical(next, _request) && currentOwnerLogin() == login) {
+        if (identical(next, _request) &&
+            currentOwnerLogin() == login &&
+            MomentsService.timelineRevision(avatarId) == scope.$3) {
           _firstPage = page;
           final nextMinute = now
               .copyWith(second: 0, millisecond: 0, microsecond: 0)
               .add(const Duration(minutes: 1));
-          final limit = now.add(const Duration(seconds: 30));
+          final limit = now.add(MomentsService.timelineLifetime);
           _expires = limit.isBefore(nextMinute) ? limit : nextMinute;
           if (key != null &&
               page.items.length <= 8 &&

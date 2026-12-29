@@ -23,13 +23,35 @@
   const notify = (action, url) => ownerFrame.dispatchEvent(
     new parent.CustomEvent('hauau-owner-' + action, {detail: url?.href})
   );
+  const headingKey = location.pathname === '/promotion.html' ? 'campaign.offers' : 'creatorLanding.heading';
   window.hauauOwnerShell = {
     mount(bar) {
       const button = bar.querySelector('.owner-menu-toggle');
+      try {
+        const saved = JSON.parse(sessionStorage.getItem('hauau.start.labels.v2'));
+        const code = query.get('lang') || sessionStorage.getItem('hauau.avatarListLocale');
+        if (saved?.code === code && saved?.labels?.[headingKey]) {
+          document.documentElement.lang = code;
+          document.documentElement.dir = ['ar', 'fa', 'he'].includes(code) ? 'rtl' : 'ltr';
+          ownerFrame.title = bar.querySelector('h1').textContent = saved.labels[headingKey];
+          if (saved.labels['navigation.menu']) button.setAttribute('aria-label', saved.labels['navigation.menu']);
+        }
+      } catch { /* The full catalog follows when storage is disabled. */ }
       button.removeAttribute('aria-controls');
       button.removeAttribute('aria-expanded');
       button.onclick = () => notify('menu');
-      requestAnimationFrame(() => notify('mounted'));
+      // Flutter can release the cover on either load or the first frame.
+      // Move the existing controls before whichever event comes first.
+      const transfer = () => {
+        const start = location.pathname === '/promotion.html' && parent.hauauOfferStart;
+        if (!start || !start.valid() || start.box.ownerDocument === document ||
+            document.body.classList.contains('owner-ready')) return;
+        const scroll = start.box.parentElement?.scrollTop ?? start.saved.scroll;
+        bar.after(start.box);
+        window.scrollTo(0,scroll);
+      };
+      if (location.pathname === '/promotion.html') window.addEventListener('load',transfer,{once:true});
+      requestAnimationFrame(() => { transfer(); notify('mounted'); });
       document.addEventListener('click', event => {
         const link = event.target.closest('a[href]');
         if (!link || link.target || event.defaultPrevented || event.button ||
@@ -44,16 +66,27 @@
         }
       });
       window.addEventListener('message', event => {
-        if (event.source === parent && event.origin === location.origin && event.data === 'owner-pause') {
+        if (event.source !== parent || event.origin !== location.origin) return;
+        if (event.data === 'owner-pause') {
           document.querySelectorAll('video,audio').forEach(media => media.pause());
           window.dispatchEvent(new Event('owner-inactive'));
+        } else if (event.data?.type === 'owner-media-return' && location.pathname === '/creator-landing.html') {
+          const {uid, avatarId, items} = event.data;
+          if (Array.isArray(items) && items.length) {
+            const {mediaType, mediaId, documentId} = items[0];
+            window.dispatchEvent(new CustomEvent('owner-media-return', {detail: {uid, avatarId, mediaType, mediaId, documentId, items}}));
+          }
         }
       });
     },
     editFileFaq(item) {
       ownerFrame.dispatchEvent(new parent.CustomEvent('hauau-owner-file-faq', {detail: JSON.stringify(item)}));
     },
+    uploadMedia({uid, avatarId}) {
+      ownerFrame.dispatchEvent(new parent.CustomEvent('hauau-owner-upload', {detail: JSON.stringify({uid, avatarId})}));
+    },
     ready(labels) {
+      ownerFrame.title = labels[headingKey] || document.title;
       document.body.classList.add('owner-ready');
       const button = document.querySelector('.owner-menu-toggle');
       if (labels['navigation.menu']) button.setAttribute('aria-label', labels['navigation.menu']);

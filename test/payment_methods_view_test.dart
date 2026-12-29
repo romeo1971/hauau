@@ -20,11 +20,13 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sunriza26/screens/payment_methods_screen.dart';
 import 'package:sunriza26/screens/payment_overview_screen.dart';
+import 'package:sunriza26/screens/transactions_screen.dart';
 import 'package:sunriza26/screens/user_profile_screen.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/services/user_service.dart';
 import 'package:sunriza26/theme/app_theme.dart';
 import 'package:sunriza26/widgets/account_session_view.dart';
+import 'package:sunriza26/widgets/storage_plan_card.dart';
 import 'package:url_launcher_platform_interface/link.dart' show LinkDelegate;
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
@@ -74,6 +76,10 @@ class _Profiles extends FirebaseFirestorePlatform {
   int documentReads = 0;
   int documentWatches = 0;
   final ownership = StreamController<String>.broadcast();
+  final ledger = StreamController<QuerySnapshotPlatform>.broadcast();
+  final ledgerPaths = <String>[];
+  @override
+  DocumentReferencePlatform doc(String path) => _Profile(this, path);
   @override
   FirebaseFirestorePlatform delegateFor({
     required FirebaseApp app,
@@ -94,8 +100,67 @@ class _Users extends CollectionReferencePlatform {
       _Profile(profiles, '$path/${id ?? 'setup-${++profiles.requests}'}');
 }
 
+class _LedgerPage extends Fake
+    with MockPlatformInterfaceMixin
+    implements QuerySnapshotPlatform {
+  _LedgerPage(this.docs);
+  @override
+  final List<DocumentSnapshotPlatform> docs;
+  @override
+  SnapshotMetadataPlatform get metadata =>
+      SnapshotMetadataPlatform(false, false);
+  @override
+  int get size => docs.length;
+}
+
+class _Ledger extends CollectionReferencePlatform {
+  _Ledger(this.store, String path) : super(store, path);
+  final _Profiles store;
+  @override
+  Map<String, dynamic> get parameters => {
+    'where': <List<dynamic>>[],
+    'orderBy': <List<dynamic>>[],
+  };
+  @override
+  QueryPlatform where(List<List<dynamic>> conditions) {
+    expect(path, endsWith('/sales'));
+    expect(conditions, hasLength(1));
+    expect((conditions.single.first as FieldPath).components, [
+      'transferStatus',
+    ]);
+    expect(conditions.single.last, ['pending', 'review']);
+    return this;
+  }
+
+  @override
+  QueryPlatform orderBy(Iterable<List<dynamic>> orders) => this;
+  @override
+  QueryPlatform limit(int limit) => this;
+  @override
+  Stream<QuerySnapshotPlatform> snapshots({
+    bool includeMetadataChanges = false,
+    required ListenSource listenSource,
+  }) {
+    if (path.endsWith('/sales')) {
+      expect(includeMetadataChanges, isTrue);
+      return Stream.value(_LedgerPage([]));
+    }
+    store.ledgerPaths.add(path);
+    return store.ledger.stream.where(
+      (snapshot) =>
+          snapshot.docs.isEmpty ||
+          snapshot.docs.first.reference.path.startsWith('$path/'),
+    );
+  }
+}
+
 class _Profile extends DocumentReferencePlatform {
   _Profile(super.firestore, super.path);
+  @override
+  CollectionReferencePlatform collection(String collectionPath) =>
+      collectionPath == 'transactions' || collectionPath == 'sales'
+      ? _Ledger(firestore as _Profiles, '$path/$collectionPath')
+      : super.collection(collectionPath);
   @override
   Future<void> update(Map<Object, Object?> data) async {
     (firestore as _Profiles).updates.add({
@@ -148,6 +213,7 @@ class _Profile extends DocumentReferencePlatform {
 }
 
 class _Backend extends FirebaseFunctionsPlatform {
+  bool editorPlan = false;
   _Backend() : super(null, 'us-central1');
   List<String> cards = [];
   int reads = 0;
@@ -197,8 +263,16 @@ class _Backend extends FirebaseFunctionsPlatform {
         return {'ok': true};
       case 'manageStorageSubscription':
         expect(data['action'], 'status');
+        if (editorPlan) expect(data['expectedUserId'], 'seller');
         return {
-          'status': 'none',
+          'status': editorPlan ? 'active' : 'none',
+          if (editorPlan) ...{
+            'plan': 'month',
+            'orderId': 'active',
+            'giftUntil': DateTime.now()
+                .add(const Duration(days: 7))
+                .millisecondsSinceEpoch,
+          },
           'usedBytes': 0,
           'limitBytes': 1000,
           'plans': {
@@ -289,6 +363,7 @@ void main() {
     UrlLauncherPlatform.instance = launcher;
   });
   setUp(() {
+    backend.editorPlan = false;
     backend.cards = ['4242'];
     backend.fail = false;
     backend.denial = null;
@@ -311,6 +386,7 @@ void main() {
   tearDownAll(() async {
     await auth.changes.close();
     await profiles.ownership.close();
+    await profiles.ledger.close();
   });
 
   Future<void> show(WidgetTester tester) async {
@@ -711,6 +787,7 @@ void main() {
       await tester.tap(find.text('Weiter zu Stripe'));
       await tester.pumpAndSettle();
       expect(backend.onboarding.single, {
+        'expectedUserId': 'new-artist',
         'email': 'new-artist@example.invalid',
         'consent': 'stripe-email-v1',
       });
@@ -805,6 +882,7 @@ void main() {
       await tester.tap(find.text('Weiter zu Stripe'));
       await tester.pumpAndSettle();
       expect(backend.onboarding.single, {
+        'expectedUserId': 'legacy-artist',
         'email': 'legacy-artist@example.invalid',
         'consent': 'stripe-email-v1',
         'replaceAccount': 'acct_previous',
@@ -942,6 +1020,140 @@ void main() {
       launcher.available!.complete(true);
       await tester.pumpAndSettle();
       expect(launcher.opened, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'open refund details follow the matching ledger row without another read and clear on login change',
+    (tester) async {
+      final loc = LocalizationService();
+      addTearDown(loc.dispose);
+      await tester.runAsync(() => loc.useLanguageCode('de'));
+      final reads = profiles.documentReads;
+      final watches = profiles.documentWatches;
+      profiles.ledgerPaths.clear();
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: const MaterialApp(home: TransactionsScreen()),
+        ),
+      );
+      await tester.pump();
+      DocumentSnapshotPlatform row(String owner, String id, String status) =>
+          DocumentSnapshotPlatform(
+            profiles,
+            'users/$owner/transactions/$id',
+            {
+              'createdAt': Timestamp.fromMillisecondsSinceEpoch(1000),
+              'type': 'media_purchase_refund',
+              'userId': owner,
+              'mediaName': '$owner-$id',
+              'status': status,
+              'currency': 'chf',
+              'amount': 4200,
+            },
+            InternalSnapshotMetadata(
+              hasPendingWrites: false,
+              isFromCache: false,
+            ),
+          );
+      profiles.ledger.add(
+        _LedgerPage([row('seller', 'one', 'refund_pending')]),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('seller-one'));
+      await tester.pumpAndSettle();
+      Finder inDialog(String text) => find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text(text),
+      );
+      expect(inDialog(loc.t('creatorAd.refundPending')), findsOneWidget);
+      profiles.ledger.add(
+        _LedgerPage([
+          row('seller', 'other', 'refund_pending'),
+          row('seller', 'one', 'refunded'),
+        ]),
+      );
+      await tester.pumpAndSettle();
+      expect(inDialog(loc.t('creatorAd.refunded')), findsOneWidget);
+      expect(inDialog(loc.t('creatorAd.refundPending')), findsNothing);
+      expect(inDialog('seller-other'), findsNothing);
+      profiles.ledger.add(
+        _LedgerPage([row('seller', 'other', 'refund_pending')]),
+      );
+      await tester.pumpAndSettle();
+      expect(inDialog(loc.t('transactions.loadError')), findsOneWidget);
+      expect(inDialog(loc.t('creatorAd.refunded')), findsNothing);
+      profiles.ledger.add(_LedgerPage([row('seller', 'one', 'refunded')]));
+      await tester.pumpAndSettle();
+      expect(inDialog(loc.t('creatorAd.refunded')), findsOneWidget);
+      expect(profiles.ledgerPaths, ['users/seller/transactions']);
+      expect(profiles.documentReads, reads);
+      expect(profiles.documentWatches, watches);
+      auth.signIn('replacement');
+      await tester.pump();
+      await tester.pump();
+      expect(profiles.ledgerPaths, [
+        'users/seller/transactions',
+        'users/replacement/transactions',
+      ]);
+      profiles.ledger.add(
+        _LedgerPage([row('replacement', 'one', 'refund_review')]),
+      );
+      await tester.pumpAndSettle();
+      expect(inDialog(loc.t('transactions.accountChanged')), findsOneWidget);
+      expect(inDialog('replacement-one'), findsNothing);
+      expect(find.text('seller-one'), findsNothing);
+      await tester.tap(inDialog(loc.t('campaignShop.close')));
+      await tester.pumpAndSettle();
+      expect(find.text('replacement-one'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'premium editor closes its own plan and cancellation when the login changes',
+    (tester) async {
+      backend.editorPlan = true;
+      final loc = LocalizationService();
+      addTearDown(loc.dispose);
+      await tester.runAsync(() => loc.useLanguageCode('de'));
+      bool? opened;
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () async {
+                    opened = await showEditorPremiumPlans(context, 'seller');
+                  },
+                  child: const Text('Editor'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Editor'));
+      await tester.pumpAndSettle();
+      final term = find.textContaining('Geschenktes Premium bis');
+      expect(term, findsOneWidget);
+      auth.changes.add(auth.currentUser);
+      await tester.pumpAndSettle();
+      expect(term, findsOneWidget);
+      await tester.tap(find.text(loc.t('shop.cancelSubscription')));
+      // The covered plan keeps its progress indicator until the answer.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byType(AlertDialog), findsNWidgets(2));
+      auth.signIn('other');
+      await tester.pumpAndSettle();
+      await tester.pump();
+      expect(term, findsNothing);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('Editor'), findsOneWidget);
+      expect(opened, isFalse);
     },
   );
 

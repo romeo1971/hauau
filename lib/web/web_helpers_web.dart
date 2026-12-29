@@ -291,6 +291,10 @@ Future<String?> releaseLocaleCatalog(String path) async {
   }
 }
 
+void closeLandingSignIn() {
+  html.window.parent?.postMessage('landing-sign-in-close', Uri.base.origin);
+}
+
 void openOwnerMenuPage(Uri destination) {
   html.window.parent?.postMessage({
     'ownerMenuPage': destination.toString(),
@@ -319,12 +323,15 @@ class OwnerToolFrame extends StatefulWidget {
     required this.onOpen,
     required this.onLocation,
     required this.onFileFaq,
+    required this.onMediaUpload,
   });
   final Uri page;
   final bool active, interactive;
   final VoidCallback onMenu, onHeaderReady;
   final ValueChanged<Uri> onOpen, onLocation;
   final Future<void> Function(Map<String, String>) onFileFaq;
+  final Future<List<Map<String, String>>> Function(Map<String, String>)
+  onMediaUpload;
   @override
   State<OwnerToolFrame> createState() => _OwnerToolFrameState();
 }
@@ -338,12 +345,13 @@ class _OwnerToolFrameState extends State<OwnerToolFrame> {
     'hauau-owner-open',
     'hauau-owner-location',
     'hauau-owner-file-faq',
+    'hauau-owner-upload',
   ];
 
-  bool _editingFaq = false;
+  bool _editingMedia = false;
 
-  Future<void> _openFileFaq(String payload) async {
-    if (_editingFaq ||
+  Future<void> _openMediaAction(String payload, {required bool upload}) async {
+    if (_editingMedia ||
         !widget.active ||
         !widget.interactive ||
         widget.page.path != '/creator-landing.html') {
@@ -355,31 +363,53 @@ class _OwnerToolFrameState extends State<OwnerToolFrame> {
     } on FormatException {
       return;
     }
-    if (input is! Map ||
-        !input.values.every((value) => value is String) ||
-        ![
-          'uid',
-          'avatarId',
-          'mediaId',
-          'documentId',
-          'mediaType',
-          'name',
-          'version',
-        ].every((key) => input[key] is String) ||
-        !const {
-          'image',
-          'video',
-          'audio',
-          'document',
-        }.contains(input['mediaType'])) {
+    if (input is! Map || !input.values.every((value) => value is String)) {
       return;
     }
-    _editingFaq = true;
+    final item = Map<String, String>.from(input);
+    final avatarId = item['avatarId'];
+    if (item['uid'] == null ||
+        avatarId == null ||
+        avatarId.isEmpty ||
+        avatarId.contains('/')) {
+      return;
+    }
+    if (!upload &&
+        (![
+              'mediaId',
+              'documentId',
+              'mediaType',
+              'name',
+              'version',
+            ].every(item.containsKey) ||
+            !const {
+              'image',
+              'video',
+              'audio',
+              'document',
+            }.contains(item['mediaType']))) {
+      return;
+    }
+    _editingMedia = true;
     _sync();
     try {
-      await widget.onFileFaq(Map<String, String>.from(input));
+      if (!upload) {
+        await widget.onFileFaq(item);
+        return;
+      }
+      final saved = await widget.onMediaUpload(item);
+      if (saved.isNotEmpty &&
+          mounted &&
+          widget.page.path == '/creator-landing.html') {
+        _frame?.contentWindow?.postMessage({
+          'type': 'owner-media-return',
+          'uid': item['uid'],
+          'avatarId': avatarId,
+          'items': saved,
+        }, Uri.base.origin);
+      }
     } finally {
-      _editingFaq = false;
+      _editingMedia = false;
       if (mounted) _sync();
     }
   }
@@ -395,8 +425,14 @@ class _OwnerToolFrameState extends State<OwnerToolFrame> {
       return;
     }
     if (event is! html.CustomEvent || event.detail is! String) return;
-    if (event.type == 'hauau-owner-file-faq') {
-      unawaited(_openFileFaq(event.detail as String));
+    if (event.type == 'hauau-owner-file-faq' ||
+        event.type == 'hauau-owner-upload') {
+      unawaited(
+        _openMediaAction(
+          event.detail as String,
+          upload: event.type == 'hauau-owner-upload',
+        ),
+      );
       return;
     }
     final url = Uri.tryParse(event.detail as String);
@@ -429,7 +465,7 @@ class _OwnerToolFrameState extends State<OwnerToolFrame> {
   void _sync() {
     final frame = _frame;
     if (frame == null) return;
-    final enabled = widget.active && widget.interactive && !_editingFaq;
+    final enabled = widget.active && widget.interactive && !_editingMedia;
     frame.style.pointerEvents = enabled ? 'auto' : 'none';
     frame.style.visibility = widget.active ? 'visible' : 'hidden';
     if (enabled) {
@@ -495,10 +531,22 @@ class _OwnerToolFrameState extends State<OwnerToolFrame> {
       frame.style.border = '0';
       frame.style.width = '100%';
       frame.style.height = '100%';
-      frame.title = widget.page.path == '/creator-landing.html'
-          ? 'Landingpages'
-          : 'Kampagnenangebote';
-      frame.src = widget.page.toString();
+      frame.title = 'hauau';
+      final entry = widget.page.path == '/creator-landing.html'
+          ? html.document
+                .querySelector('meta[name="hauau-creator-version"]')
+                ?.getAttribute('content')
+          : null;
+      frame.src = entry == null
+          ? widget.page.toString()
+          : widget.page
+                .replace(
+                  queryParameters: {
+                    ...widget.page.queryParameters,
+                    '_creatorEntry': entry,
+                  },
+                )
+                .toString();
       _sync();
     },
   );
@@ -2326,11 +2374,14 @@ Future<void> openNewTab(String url) async {
   } catch (_) {}
 }
 
-void replaceWithAdminPage({bool verifyEmail = false}) {
+void replaceWithAdminPage({
+  required String language,
+  bool verifyEmail = false,
+}) {
   final section = Uri.base.queryParameters['adminSection'];
   final target = Uri(
     path: '/kampagnen-admin.html',
-    queryParameters: verifyEmail ? {'verify': '1'} : null,
+    queryParameters: {'lang': language, if (verifyEmail) 'verify': '1'},
     fragment: section,
   );
   html.window.location.replace(target.toString());

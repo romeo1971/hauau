@@ -33,12 +33,18 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.refundInProgress = refundInProgress;
 exports.refundMusicCheckout = refundMusicCheckout;
 exports.syncSignedMusicRefund = syncSignedMusicRefund;
+exports.syncDuplicateRefund = syncDuplicateRefund;
 exports.refundDuplicate = refundDuplicate;
 const admin = __importStar(require("firebase-admin"));
 const mediaCheckoutScope_1 = require("./mediaCheckoutScope");
 const mediaDirectFees_1 = require("./mediaDirectFees");
+const mediaPricing_1 = require("./mediaPricing");
+function refundInProgress(status) {
+    return status === 'pending' || status === 'requires_action';
+}
 /** Reconcile the original intent before repeating a territory/tax-related full refund. */
 async function refundMusicCheckout(stripe, sessionId, paymentIntent, amount, currency, account) {
     var _a;
@@ -82,7 +88,7 @@ async function syncSignedMusicRefund(stripe, notification, account) {
             purchase.get('type') !== 'media_purchase_refund' || purchase.get('reason') !== 'music_review' || purchase.get('paymentIntent') !== intent || purchase.get('status') === 'refunded' ||
             purchase.get('refundId') && purchase.get('refundId') !== refund.id)
             return;
-        const state = refund.status === 'succeeded' ? 'refunded' : refund.status === 'pending' ? 'pending' : 'review';
+        const state = refund.status === 'succeeded' ? 'refunded' : refundInProgress(refund.status) ? 'pending' : 'review';
         const details = { refundId: refund.id, refundStatus: refund.status };
         if (order && account && state === 'refunded')
             await (0, mediaDirectFees_1.releaseDirectFees)(tx, order.id);
@@ -92,6 +98,48 @@ async function syncSignedMusicRefund(stripe, notification, account) {
     });
     return undefined;
 }
+// Both the checkout retry and a later signed refund notification settle the
+// same duplicate. Only a full refund of this buyer's second payment qualifies.
+async function applyDuplicateRefund(ref, refund, account) {
+    var _a;
+    const intent = typeof refund.payment_intent === 'string' ? refund.payment_intent : (_a = refund.payment_intent) === null || _a === void 0 ? void 0 : _a.id;
+    return (0, mediaPricing_1.runMediaTransaction)(ref.firestore, async (tx) => {
+        var _a, _b, _c, _d;
+        const stored = await tx.get(ref);
+        if (!stored.exists || stored.get('type') !== 'media_purchase_duplicate' ||
+            stored.get('userId') !== ((_a = ref.parent.parent) === null || _a === void 0 ? void 0 : _a.id) || stored.get('stripeSessionId') !== ref.id ||
+            !(0, mediaCheckoutScope_1.matchesCheckoutScope)(stored.data(), account) || !intent || stored.get('paymentIntent') !== intent ||
+            ((_b = refund.metadata) === null || _b === void 0 ? void 0 : _b.mediaSessionId) !== ref.id || !refund.id ||
+            (stored.get('refundId') && stored.get('refundId') !== refund.id))
+            return;
+        const retryAction = stored.get('status') === 'duplicate_review' && stored.get('refundStatus') === 'requires_action' &&
+            stored.get('refundId') === refund.id;
+        if (stored.get('status') !== 'duplicate_refund_pending' && !retryAction)
+            return;
+        const full = refund.currency === stored.get('currency') && refund.amount > 0 &&
+            refund.amount * (refund.currency === 'jpy' ? 100 : 1) === stored.get('amount');
+        const status = !full ? 'duplicate_review' : refund.status === 'succeeded' ? 'duplicate_refunded' :
+            refundInProgress(refund.status) ? 'duplicate_refund_pending' : 'duplicate_review';
+        if (account && stored.get('directFeeOrder') && status === 'duplicate_refunded')
+            await (0, mediaDirectFees_1.releaseDirectFees)(tx, stored.get('directFeeOrder'));
+        // A provider action on a mismatched amount cannot complete this full refund.
+        // Keep the provider evidence but route the purchase to manual review.
+        tx.update(ref, { refundId: refund.id, status, refundStatus: full ? ((_c = refund.status) !== null && _c !== void 0 ? _c : null) : 'manual_review',
+            ...(!full && { providerRefundStatus: (_d = refund.status) !== null && _d !== void 0 ? _d : null, refundReviewReason: 'amount_or_currency' }),
+            updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        return status;
+    });
+}
+async function syncDuplicateRefund(stripe, session, notification, account) {
+    var _a, _b;
+    const uid = (_a = session.metadata) === null || _a === void 0 ? void 0 : _a.userId;
+    if (!uid || uid.includes('/') || ((_b = notification.metadata) === null || _b === void 0 ? void 0 : _b.mediaSessionId) !== session.id)
+        return;
+    const ref = admin.firestore().collection('users').doc(uid).collection('transactions').doc(session.id);
+    const current = await stripe.refunds.retrieve(notification.id, {}, (0, mediaCheckoutScope_1.checkoutScope)(account));
+    if (current.id === notification.id)
+        await applyDuplicateRefund(ref, current, account);
+}
 // A recorded request can outlive Stripe's idempotency-key retention. Recover the
 // specific refund from the intent before asking Stripe to issue it again.
 async function refundDuplicate(ref, client) {
@@ -100,37 +148,32 @@ async function refundDuplicate(ref, client) {
     if (record.status !== 'duplicate_refund_pending')
         return;
     const stripe = client();
-    let refund;
     const account = record.stripeAccount, scope = (0, mediaCheckoutScope_1.checkoutScope)(account);
-    for await (const row of stripe.refunds.list({ payment_intent: record.paymentIntent, limit: 100 }, scope)) {
-        if (((_a = row.metadata) === null || _a === void 0 ? void 0 : _a.mediaSessionId) === ref.id) {
-            refund = row;
-            break;
+    let refund = record.refundId ?
+        await stripe.refunds.retrieve(record.refundId, {}, scope) : undefined;
+    if (!refund)
+        for await (const row of stripe.refunds.list({ payment_intent: record.paymentIntent, limit: 100 }, scope)) {
+            if (((_a = row.metadata) === null || _a === void 0 ? void 0 : _a.mediaSessionId) === ref.id) {
+                refund = row;
+                break;
+            }
+            if (row.status !== 'failed' && row.status !== 'canceled') {
+                // An unrelated partial or manual refund changes the refundable amount.
+                await ref.firestore.runTransaction(async (tx) => {
+                    const latest = await tx.get(ref);
+                    if (latest.get('status') === 'duplicate_refund_pending' && !latest.get('refundId'))
+                        tx.update(ref, { status: 'duplicate_review' });
+                });
+                return;
+            }
         }
-        if (row.status !== 'failed' && row.status !== 'canceled') {
-            // An unrelated partial or manual refund changes the refundable amount.
-            await ref.update({ status: 'duplicate_review' });
-            return;
-        }
-    }
     if (!refund) {
         refund = await stripe.refunds.create({ payment_intent: record.paymentIntent, reason: 'duplicate',
             ...(account && { refund_application_fee: true }), metadata: { mediaSessionId: ref.id } }, { ...scope, idempotencyKey: 'duplicate-media-' + ref.id });
     }
-    const completedRefund = refund;
-    await ref.firestore.runTransaction(async (tx) => {
-        const stored = await tx.get(ref);
-        if (stored.get('status') !== 'duplicate_refund_pending')
-            return;
-        if (account && record.directFeeOrder && completedRefund.status === 'succeeded')
-            await (0, mediaDirectFees_1.releaseDirectFees)(tx, record.directFeeOrder);
-        tx.update(ref, { refundId: completedRefund.id, refundStatus: completedRefund.status,
-            status: completedRefund.status === 'succeeded' ? 'duplicate_refunded' :
-                completedRefund.status === 'pending' ? 'duplicate_refund_pending' : 'duplicate_review',
-            updatedAt: admin.firestore.FieldValue.serverTimestamp() });
-    });
+    const status = await applyDuplicateRefund(ref, refund, account);
     // Keep webhook delivery retries active while Stripe is processing.
-    if (refund.status === 'pending')
+    if (status === 'duplicate_refund_pending')
         throw new Error('Refund pending');
 }
 //# sourceMappingURL=mediaDuplicatePayment.js.map

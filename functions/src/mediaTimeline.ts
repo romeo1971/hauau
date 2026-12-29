@@ -1,4 +1,5 @@
 import {publicSeller} from './sellerDisclosure';
+import {readPurchaseAccess,revokedPurchase} from './mediaBuyerAccess';
 import {isDirectChargeProfile} from './directChargeAccount';
 import {hasSellerFeeConsent} from './sellerFees';
 import {projectPublicAvatar} from './publicAvatarDirectory';
@@ -215,19 +216,22 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
   const window = page ? await firstOccurrences(tx, eligible, page, order) : null;
   if (window?.size === 0) return [];
   const historical = new Map<string, FirebaseFirestore.DocumentData[]>();
+  const orderAccess = new Map<string, FirebaseFirestore.DocumentSnapshot>();
+  const addedReceipts:FirebaseFirestore.DocumentData[]=[];
   function remember(row: FirebaseFirestore.DocumentData, fallbackId?: string) {
     const id = row.mediaId || fallbackId;
     if (!id) return;
     const key = JSON.stringify([row.type ?? row.mediaType ?? '', id]);
     const records = historical.get(key) ?? [];
     records.push(row);
+    addedReceipts.push(row);
     historical.set(key, records);
   }
   const sellerId = avatar.get('userId');
   const seller = !wanted && validKey(sellerId) && sellerId !== uid ? tx.get(users.doc(sellerId)) : buyerDoc;
   const history = !wanted && !page && buyer ? ['purchased_media', 'moments'].map(async table => {
     const records = await timelineRows(tx,buyer.collection(table).where('avatarId', '==', avatar.id));
-    for (const doc of records) remember({...doc.data(), recordedAt:doc.createTime}, table === 'purchased_media' ? doc.id : undefined);
+    for (const doc of records) remember({...doc.data(), ...(table==='moments'&&{momentId:doc.id}), recordedAt:doc.createTime,recordId:doc.id}, table === 'purchased_media' ? doc.id : undefined);
   }) : [];
   const sellerTerms = Promise.resolve(seller).then(doc => {
     const data = !wanted && validKey(sellerId) ? doc?.data() : undefined;
@@ -304,10 +308,11 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
         for (const q of receipts) for (const doc of q?.docs ?? []) {
           if (doc.get('avatarId') !== avatar.id || seen.has(doc.ref.path)) continue;
           seen.add(doc.ref.path);
-          remember({...doc.data(), recordedAt:doc.createTime}, doc.ref.parent.id === 'purchased_media' ? doc.id : undefined);
+          remember({...doc.data(), ...(doc.ref.parent.id==='moments'&&{momentId:doc.id}), recordedAt:doc.createTime,recordId:doc.id}, doc.ref.parent.id === 'purchased_media' ? doc.id : undefined);
         }
       }
     }
+    if(uid&&addedReceipts.length)await readPurchaseAccess(tx,addedReceipts.splice(0),orderAccess,uid);
     for (const snap of items) {
       const item = snap.data();
       if (!item || item.activity === false || !assetRefs.has(item.assetId)) continue;
@@ -327,8 +332,10 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
         ...(historical.get(JSON.stringify(['', logical])) ?? [])];
       let purchased = false;
       for (const receipt of receipts) {
+        if(await revokedPurchase(tx,receipt,receipt.recordId,orderAccess))continue;
         const known = historicalMatch(receipt, found.doc.id, found.doc.createTime?.toMillis(),
-          [m.url, m.trimOriginalUrl, m.trimSourceUrl, m.cropOriginalUrl, m.cropSourceUrl], found.doc.createTime);
+          [m.url, ...(m.downloadRotation?.current===m.url ? [m.downloadRotation?.original] : []),
+            m.trimOriginalUrl, m.trimSourceUrl, m.cropOriginalUrl, m.cropSourceUrl], found.doc.createTime);
         if (known === true) { purchased = true; break; }
         if (known === false) continue;
         const source = receipt.mediaUrl || receipt.originalUrl;

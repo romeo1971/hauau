@@ -41,7 +41,7 @@ const node_crypto_1 = require("node:crypto");
 const https_1 = require("firebase-functions/v2/https");
 const campaignCatalog_1 = require("./campaignCatalog");
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const invalid = () => new https_1.HttpsError('invalid-argument', 'Bitte die Angaben zur Erklärung prüfen.');
+const invalid = () => new https_1.HttpsError('invalid-argument', 'invalid-declaration');
 function field(value, max, required = false) {
     if (value == null && !required)
         return '';
@@ -68,22 +68,24 @@ function declarationInput(data) {
     const extraordinary = kind === 'cancellation' && data.extraordinary === true;
     return { kind, name, email, contract, requestedDate, extraordinary, reason, receiptChannel: 'browser-file' };
 }
-const dateTime = (ms) => new Intl.DateTimeFormat('de-DE', {
-    dateStyle: 'long', timeStyle: 'long', timeZone: 'Europe/Berlin',
-}).format(ms);
-function declarationReceipt(id, data, at) {
+const catalogs = require('./contract-labels.json');
+function receiptLanguage(locale) {
+    return typeof locale === 'string' && Object.prototype.hasOwnProperty.call(catalogs, locale) ? locale : 'de';
+}
+function declarationReceipt(id, data, at, locale) {
+    const language = receiptLanguage(locale);
+    const t = catalogs[language];
+    const date = new Intl.DateTimeFormat(language, { dateStyle: 'long', timeStyle: 'long', timeZone: 'Europe/Berlin' }).format(at);
     const withdrawal = data.kind === 'withdrawal';
     return [
-        'hauau · Eingangsbestätigung', 'Vorgang ' + id, 'Eingegangen am ' + dateTime(at),
-        '', withdrawal ? 'Hiermit widerrufe ich meinen Vertrag.' :
-            'Hiermit kündige ich meinen Vertrag ' + (data.extraordinary ? 'außerordentlich.' : 'ordentlich.'),
-        'Vertrag / Bestellung: ' + data.contract, 'Erklärende Person: ' + data.name,
-        ...(data.email ? ['E-Mail für Rückfragen: ' + data.email] : []),
-        'Bestätigt über die Schaltfläche am angegebenen Zeitpunkt. Zustellung: persönliche Textdatei in diesem Browser.',
-        ...(!withdrawal ? ['Gewünschtes Vertragsende: ' + (data.requestedDate || 'zum nächstmöglichen Zeitpunkt'),
-            ...(data.reason ? ['Begründung: ' + data.reason] : [])] : []),
-        '', 'hauau hat diese Erklärung zum angegebenen Zeitpunkt erhalten. Bitte bewahre die Bestätigung auf.',
-        'Rückfragen: support@hauau.de',
+        'hauau · ' + t.receipt, t.case + ' ' + id, t.received + ' ' + date,
+        '', withdrawal ? t.withdrawText : data.extraordinary ? t.extraordinaryText : t.standardText,
+        t.reference + ': ' + data.contract, t.person + ': ' + data.name,
+        ...(data.email ? [t.contactEmail + ': ' + data.email] : []),
+        t.viaBrowser,
+        ...(!withdrawal ? [t.requested + ': ' + (data.requestedDate || t.soonest),
+            ...(data.reason ? [t.grounds + ': ' + data.reason] : [])] : []),
+        '', t.keep, t.contact + ': support@hauau.de',
     ].join('\n');
 }
 // Submission is open without login. An unverified declaration must not itself
@@ -95,29 +97,34 @@ exports.submitLegalDeclaration = (0, https_1.onCall)({ region: 'us-central1' }, 
     const key = (0, node_crypto_1.createHash)('sha256').update(req.rawRequest.ip || 'unknown').digest('hex');
     const rate = db.collection('legalDeclarationLimits').doc(key);
     return db.runTransaction(async (tx) => {
+        var _a;
         const [prior, visits] = await tx.getAll(ref, rate);
         if (prior.exists) {
             if (Object.entries(data).some(([k, v]) => prior.get(k) !== v))
                 throw invalid();
             const at = prior.get('receivedAt').toMillis();
-            return { id, receivedAt: at, text: declarationReceipt(id, data, at) };
+            return { id, receivedAt: at, text: (_a = prior.get('receipt')) !== null && _a !== void 0 ? _a : declarationReceipt(id, data, at, prior.get('language')) };
         }
         const count = visits.get('bucket') === bucket ? Number(visits.get('count') || 0) : 0;
         if (count >= 60)
-            throw new https_1.HttpsError('resource-exhausted', 'Bitte später erneut versuchen oder den Support kontaktieren.');
-        tx.create(ref, { ...data, receivedAt: admin.firestore.Timestamp.fromMillis(now), handled: false });
+            throw new https_1.HttpsError('resource-exhausted', 'declaration-rate-limit');
+        const language = receiptLanguage(req.data.lang);
+        const receipt = declarationReceipt(id, data, now, language);
+        tx.create(ref, { ...data, language, receipt, receivedAt: admin.firestore.Timestamp.fromMillis(now), handled: false });
         tx.set(rate, { bucket, count: count + 1, expiresAt: admin.firestore.Timestamp.fromMillis((bucket + 2) * 3600000) });
-        return { id, receivedAt: now, text: declarationReceipt(id, data, now) };
+        return { id, receivedAt: now, text: receipt };
     });
 });
 exports.manageLegalDeclarations = (0, https_1.onCall)({ region: 'us-central1' }, async (req) => {
     var _a, _b, _c;
     if (!((_a = req.auth) === null || _a === void 0 ? void 0 : _a.uid) || await (0, campaignCatalog_1.campaignRole)(req.auth.uid) !== 'principal')
-        throw new https_1.HttpsError('permission-denied', 'Hauptadministrator erforderlich.');
+        throw new https_1.HttpsError('permission-denied', 'principal-required');
     const declarations = admin.firestore().collection('legalDeclarations');
     if (((_b = req.data) === null || _b === void 0 ? void 0 : _b.action) === 'handled' && uuid.test(String(req.data.id))) {
         const ref = declarations.doc(req.data.id);
         await declarations.firestore.runTransaction(async (tx) => {
+            if (await (0, campaignCatalog_1.campaignRole)(req.auth.uid, tx) !== 'principal')
+                throw new https_1.HttpsError('permission-denied', 'principal-required');
             const prior = await tx.get(ref);
             if (!prior.exists)
                 throw invalid();
@@ -138,6 +145,11 @@ exports.manageLegalDeclarations = (0, https_1.onCall)({ region: 'us-central1' },
         query = query.startAfter(after);
     }
     const docs = (await query.get()).docs;
-    return { items: docs.slice(0, 30).map(d => ({ id: d.id, text: declarationReceipt(d.id, d.data(), d.get('receivedAt').toMillis()), handled: d.get('handled') === true })), more: docs.length > 30 };
+    const language = receiptLanguage(req.data.lang);
+    return { items: docs.slice(0, 30).map(d => ({
+            id: d.id, handled: d.get('handled') === true,
+            text: d.get('language') === language && d.get('receipt') ? d.get('receipt') :
+                declarationReceipt(d.id, d.data(), d.get('receivedAt').toMillis(), language),
+        })), more: docs.length > 30 };
 });
 //# sourceMappingURL=legalDeclarations.js.map

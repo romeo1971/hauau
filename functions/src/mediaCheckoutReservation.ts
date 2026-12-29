@@ -32,7 +32,7 @@ export async function openBuyerCheckouts(uid:string,tx?:FirebaseFirestore.Transa
     .select('expired','fulfilled','expires','sessionId','stripeAccount');
   const carts=db().collection('campaignMediaOrders').where('uid','==',uid)
     .where('method','==','stripe').where('state','==','open')
-    .select('expires','session','stripeAccount');
+    .select('expires','session','stripeAccount','state');
   const [orders,baskets]=await Promise.all([tx?tx.get(single):single.get(),tx?tx.get(carts):carts.get()]);
   return [...orders.docs.filter(row=>!row.get('expired')&&!row.get('fulfilled')),...baskets.docs];
 }
@@ -40,8 +40,15 @@ export async function openBuyerCheckouts(uid:string,tx?:FirebaseFirestore.Transa
 // A failed staging request or lost provider response may leave no webhook.
 // Reconcile strictly after expiry, without creating, cancelling or capturing.
 export async function checkExpiredBuyerCheckouts(uid:string,client:StripeClient) {
-  for(const row of await openBuyerCheckouts(uid)) {
+  await checkExpiredCheckouts(await openBuyerCheckouts(uid),client);
+}
+
+export async function checkExpiredCheckouts(orders:FirebaseFirestore.DocumentSnapshot[],client:StripeClient) {
+  for(const row of orders) {
+    if(!row.exists||!row.updateTime||!row.createTime)continue;
+    const version=row.updateTime;
     const single=row.ref.parent.id==='mediaCheckoutOrders';
+    if(single?row.get('expired')||row.get('fulfilled'):row.get('state')!=='open')continue;
     // Legacy orders use the same 24-hour window as currentOrder.
     const expires=row.get('expires') ?? Math.floor(row.createTime.toMillis()/1000)+86400;
     const id=row.get(single?'sessionId':'session');
@@ -63,7 +70,7 @@ export async function checkExpiredBuyerCheckouts(uid:string,client:StripeClient)
     }
     const stages=await db().runTransaction(async tx=>{
       const cart=await tx.get(row.ref);
-      if(!cart.updateTime?.isEqual(row.updateTime))return [];
+      if(!cart.updateTime?.isEqual(version))return [];
       if(cart.get('directFees'))await releaseDirectFees(tx,row.id);
       tx.update(row.ref,{state:'expired',...(found&&{session:found.id})});
       return (cart.get('lines') as {externalOriginal?:boolean;stage:string}[]).filter(l=>!l.externalOriginal).map(l=>l.stage);
@@ -72,11 +79,37 @@ export async function checkExpiredBuyerCheckouts(uid:string,client:StripeClient)
   }
 }
 
+export class PendingCart extends Error {
+  constructor(readonly cart:FirebaseFirestore.DocumentSnapshot){super('Pending card checkout');}
+}
+
+// Expiry ends the payment window, not a payment already made. Resolve the
+// specific prior cart outside Firestore, then repeat all ownership checks.
+export async function withCartCheck<T>(client:StripeClient,attempt:()=>Promise<T>):Promise<T>{
+  const checked=new Set<string>();
+  for(;;){
+    try{return await attempt();}
+    catch(error){
+      if(!(error instanceof PendingCart))throw error;
+      const {cart}=error;
+      if(checked.has(cart.id))throw new https.HttpsError('failed-precondition','Diese Kartenzahlung wird noch geprüft.');
+      checked.add(cart.id);
+      await (await import('./campaignCart')).reconcileBuyerCart(cart,client());
+    }
+  }
+}
+
 export async function currentOrder(tx: FirebaseFirestore.Transaction, uid: string, offer: MediaOffer) {
   const cartLock=await tx.get(db().collection('campaignBuyerReservations').doc(mediaKey([uid,offer.key])));
-  if(cartLock.exists && cartLock.get('expires')>Date.now()/1000){
+  if(cartLock.exists){
     const cart=await tx.get(db().collection('campaignMediaOrders').doc(cartLock.get('order')));
-    if(cart.get('state')==='open')throw new https.HttpsError('failed-precondition','Für diese Datei ist ein Warenkorb-Checkout offen.');
+    if(cart.get('state')==='open'){
+      if(cart.get('uid')===uid&&cart.get('method')==='stripe'&&cart.get('expires')<=Date.now()/1000)
+        throw new PendingCart(cart);
+      throw new https.HttpsError('failed-precondition','Für diese Datei ist ein Warenkorb-Checkout offen.');
+    }
+    if(cart.get('state')==='review'&&cart.get('refundStatus')!=='succeeded')
+      throw new https.HttpsError('failed-precondition','Diese Kartenzahlung wird noch geprüft.');
   }
   const slot = await tx.get(slotRef(uid, offer.key));
   if (slot.exists) {
@@ -98,7 +131,7 @@ export async function currentOrder(tx: FirebaseFirestore.Transaction, uid: strin
   return {...legacy.data(), ...fields} as CheckoutOrder;
 }
 
-export async function reserveOrder(tx: FirebaseFirestore.Transaction, uid: string, offer: MediaOffer, amount: number, campaignEndsAt: number | undefined, campaignId:string|undefined, deliveryConsent:ReturnType<typeof digitalConsent>, returnToLanding:boolean, connect:{stripeAccount:string;musicLicense:MusicLicenseTerms|null;contractSnapshot:ReturnType<typeof purchaseContract>}): Promise<CheckoutOrder> {
+export async function reserveOrder(tx: FirebaseFirestore.Transaction, uid: string, offer: MediaOffer, amount: number, campaignEndsAt: number | undefined, campaignId:string|undefined, deliveryConsent:ReturnType<typeof digitalConsent>, returnToLanding:boolean, connect:{stripeAccount:string;musicLicense:MusicLicenseTerms|null;contractSnapshot:ReturnType<typeof purchaseContract>},returnOrigin?:string): Promise<CheckoutOrder> {
   const {avatar, ...snapshot} = offer;
   const started = Math.floor(Date.now() / 1000);
   const expires = campaignEndsAt === undefined ? started + 86400 : Math.min(started + 86400, Math.floor(campaignEndsAt / 1000));
@@ -109,7 +142,7 @@ export async function reserveOrder(tx: FirebaseFirestore.Transaction, uid: strin
   const directFees=await reserveDirectFees(tx,{orderKey,sellerId:offer.sellerId,account:connect.stripeAccount,currency:offer.currency,
     lines:[{id:'single',amountMinor:amount,...(connect.musicLicense&&{musicLicense:connect.musicLicense})}]});
   const order = {...snapshot, minimumFeeCents:mediaMinimumFeeCents,...connect,directFees,commissionBps:mediaCommissionBps, userId:uid, orderKey, amount, managed:managedOriginal(offer),
-    started, expires, requireCardChallenge:true, returnBase:process.env.APP_URL || 'https://'+activeProjectId()+'.web.app',
+    started, expires, requireCardChallenge:true, returnBase:returnOrigin || process.env.APP_URL || 'https://'+activeProjectId()+'.web.app',
     ...(campaignId && {campaignId}), ...(campaignId && returnToLanding && {returnToLanding:true}), ...(deliveryConsent && {deliveryConsent})};
   tx.create(orderRef(orderKey), {...order, createdAt:admin.firestore.FieldValue.serverTimestamp()});
   tx.set(slotRef(uid, offer.key), {orderKey});

@@ -69,6 +69,13 @@ test('GHOST on an existing owner avatar, private review, zero-euro redemption an
   await assert.rejects(redeemWhiteLabel(uid,d));await wallet.set({balance:18});
   await assert.rejects(redeemWhiteLabel(uid,{...d,paymentMethod:'credits'}));
   await assert.rejects(redeemWhiteLabel(uid,{...d,expectedPoints:2}));
+  for(const [path,value] of [['creditPackageOrders/',{deletionUntil:Date.now()+60000}],['accountErasures/',{phase:'authentication'}]]){
+    const guard=db.doc(path+uid);
+    await guard.set(value);
+    await assert.rejects(redeemWhiteLabel(uid,d));
+    assert.equal((await wallet.get()).get('balance'),18);
+    await guard.delete();
+  }
   const debit=await Promise.all([redeemWhiteLabel(uid,d),redeemWhiteLabel(uid,d)]);
   assert.equal(debit[0].page,debit[1].page);assert.equal(debit.filter(x=>x.created).length,1);
   assert.equal((await wallet.get()).get('balance'),9);assert.equal((await journal.collection('entries').get()).size,1);

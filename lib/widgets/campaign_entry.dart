@@ -41,7 +41,7 @@ class CreatorPagesButton extends StatelessWidget {
     final title = locale.t('creatorLanding.heading');
     return ListTile(
       leading: const Icon(Icons.web_outlined),
-      title: Text(title == 'creatorLanding.heading' ? 'Landingpages' : title),
+      title: Text(title),
       onTap: () => _openOwnerPage(
         ownerOfferPage()
             .resolve('/creator-landing.html')
@@ -112,11 +112,15 @@ class _OwnerOffersButtonState extends State<OwnerOffersButton> {
 
   @override
   Widget build(BuildContext context) {
-    final label = context.watch<LocalizationService>().t('campaign.offers');
+    final locale = context.watch<LocalizationService>();
+    final label = locale.t('campaign.offers');
+    final offers = ownerOfferPage().replace(
+      queryParameters: {'lang': locale.activeCode},
+    );
     final all = ListTile(
       leading: const Icon(Icons.campaign_outlined),
       title: Text(label),
-      onTap: () => _openOwnerPage(ownerOfferPage(), widget.openPage),
+      onTap: () => _openOwnerPage(offers, widget.openPage),
     );
     return StreamBuilder(
       stream: inbox,
@@ -153,8 +157,11 @@ class _OwnerOffersButtonState extends State<OwnerOffersButton> {
                 title: Text(message.data()['title'] as String),
                 subtitle: Text((message.data()['media'] as List).join(' · ')),
                 onTap: () => _openOwnerPage(
-                  ownerOfferPage().replace(
-                    queryParameters: {'offer': message.id},
+                  offers.replace(
+                    queryParameters: {
+                      ...offers.queryParameters,
+                      'offer': message.id,
+                    },
                   ),
                   widget.openPage,
                 ),

@@ -15,21 +15,55 @@ function attributes(meta: FileMetadata): CopyOptions {
 
 type Backup = {file: File; name: string; generation: string; attributes: CopyOptions};
 
-async function restore(row: Backup, bucket: Bucket) {
+async function restore(row: Backup, bucket: Bucket, avatar?:FirebaseFirestore.DocumentReference, needed=true, uploadOwner?:string) {
   const dest = bucket.file(row.name);
-  if ((await dest.exists())[0]) return;
-  try {
-    await row.file.copy(dest, {...row.attributes, preconditionOpts: {ifGenerationMatch: 0}});
-  } catch (error) {
-    // A newer object at the destination wins. A duplicate event may have
-    // completed restoration and removed its backup.
-    if (status(error) !== 412 && !(status(error) === 404 && (await dest.exists())[0])) throw error;
+  const scoped=avatar&&row.name.startsWith(avatar.path+'/')?avatar:undefined;
+  const account=avatar&&uploadOwner&&row.name.startsWith('users/'+uploadOwner+'/uploads/') ?
+    avatar.firestore.collection('accountErasures').doc(uploadOwner):undefined;
+  const marker=scoped||account?mediaKey([row.file.name,row.name,row.generation]):undefined;
+  const retired=async()=>{
+    if(account){
+      // The final profile pass sweeps uploads before committing "done". Keep
+      // the private backup and retry while that decision is still in flight.
+      // Losing just the avatar must not invalidate another avatar's upload.
+      const phase=(await account.get()).get('phase');
+      if(phase==='profile')throw Error('Account upload cleanup in progress');
+      return phase==='done';
+    }
+    if(!scoped)return false;
+    const root=await scoped.get(),uid=root.get('userId');
+    // Keep recovery available while deletion is still protecting purchases.
+    return (!uid&&!!root.get('deletionReceipt')) ||
+      (root.get('deleting')===true&&typeof uid==='string'&&root.get('buyerCopiesConfirmed')===mediaKey([uid,scoped.id]));
+  };
+  const discardOwnCopy=async()=>{
+    // Also covers redelivery after losing the copy response. Never remove a
+    // newer upload or a copy under the buyer's path.
+    try{
+      const [meta]=await dest.getMetadata();
+      if(marker&&meta.metadata?.cleanupRestore===marker&&meta.generation)
+        await bucket.file(row.name,{generation:meta.generation}).delete({ignoreNotFound:true});
+    }catch(error){if(status(error)!==404)throw error;}
+  };
+  if(await retired()){await discardOwnCopy();return false;}
+  if(!needed)return false;
+  if (!(await dest.exists())[0]) {
+    try {
+      await row.file.copy(dest, {...row.attributes,
+        ...(marker&&{metadata:{...row.attributes.metadata,cleanupRestore:marker}}),
+        preconditionOpts: {ifGenerationMatch: 0}});
+    } catch (error) {
+      if (status(error) !== 412 && !(status(error) === 404 && (await dest.exists())[0])) throw error;
+    }
   }
+  if(await retired()){await discardOwnCopy();return false;}
+  return true;
 }
 
 // A verified copy survives a process exit between the GCS delete and the
 // subsequent Firestore read. Only its creator can delete a source using it.
-export async function releaseMediaFiles(bucket: Bucket, event: string[], versions: Version[], check: Check, onRestore?: OnRestore) {
+export async function releaseMediaFiles(bucket: Bucket, event: string[], versions: Version[], check: Check, onRestore?: OnRestore,
+    avatar?:FirebaseFirestore.DocumentReference, uploadOwner?:string) {
   const prefix = 'protectedMediaCleanup/' + mediaKey(event) + '/';
   const [earlier] = await bucket.getFiles({prefix});
   const rows: Backup[] = [];
@@ -61,8 +95,7 @@ export async function releaseMediaFiles(bucket: Bucket, event: string[], version
     const after = await check(names);
     for (const row of rows) {
       if (before.has(row.name) && !after.has(row.name)) {
-        await restore(row, bucket);
-        await onRestore?.(row.name, row.generation, row.file);
+        if(await restore(row,bucket,avatar,true,uploadOwner))await onRestore?.(row.name, row.generation, row.file);
       }
       await row.file.delete({ignoreNotFound:true});
     }
@@ -77,11 +110,11 @@ export async function releaseMediaFiles(bucket: Bucket, event: string[], version
     if (typeof name !== 'string' || typeof generation !== 'string') throw Error('Invalid private release record');
     // A missing source with a live reference needs restoration immediately
     // on redelivery, including after a crash in the original invocation.
-    if (!(await check([name])).has(name)) {
-      await restore({file, name, generation, attributes: JSON.parse(String(meta.metadata?.attributes))}, bucket);
-      // A retry can follow a crash after the copy and before the index update.
-      await onRestore?.(name, generation, file);
-    }
+    // A previous copy response may have been lost. Check its marker even
+    // when the original has since become eligible for removal again.
+    const needed=!(await check([name])).has(name);
+    const restored=await restore({file, name, generation, attributes: JSON.parse(String(meta.metadata?.attributes))}, bucket,avatar,needed,uploadOwner);
+    if(restored)await onRestore?.(name, generation, file);
     // Never discard another invocation's safety copy while it can still be
     // between its last check and delete. The retry-enabled trigger sweeps
     // these copies after the maximum function lifetime.

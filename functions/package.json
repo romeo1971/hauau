@@ -2,8 +2,8 @@
   "name": "sunriza26-functions",
   "description": "Cloud Functions für Live AI-Assistenten mit geklonter Stimme und Video-Lippensynchronisation",
   "scripts": {
-    "build": "tsc",
-    "build:watch": "tsc --watch",
+    "build": "tsc && node scripts/build-contract-labels.cjs",
+    "build:watch": "node scripts/build-contract-labels.cjs && tsc --watch",
     "serve": "npm run build && firebase emulators:start --only functions",
     "shell": "npm run build && firebase functions:shell",
     "start": "npm run shell",

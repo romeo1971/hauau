@@ -27,6 +27,35 @@ async function account(label){
   const {localId:uid,idToken}=await response.json();
   return {uid,idToken,email,token:{name:label,firebase:{sign_in_provider:'password'}}};
 }
+test('revocation failure preserves the saved password and lets only the owner continue across pages',async t=>{
+  const app=admin.initializeApp({projectId:project,storageBucket:project+'.appspot.com'});
+  t.after(()=>app.delete());
+  const db=app.firestore(),avatar=db.collection('avatars').doc();
+  const owner={uid:randomUUID(),token:{firebase:{sign_in_provider:'password'}}};
+  const access=(action,fields={},auth=owner)=>avatarAccess.run({auth,data:{avatarId:avatar.id,action,...fields}});
+  const file=app.storage().bucket().file(avatar.path+'/images/photo.jpg');
+  const token=randomUUID();
+  await file.save(Buffer.from('fixture'),{metadata:{metadata:{firebaseStorageDownloadTokens:token}}});
+  const url='http://'+process.env.FIREBASE_STORAGE_EMULATOR_HOST+'/v0/b/'+file.bucket.name+'/o/'+encodeURIComponent(file.name)+'?alt=media&token='+token;
+  await avatar.set({userId:owner.uid,isPublic:false,avatarImageUrl:url});
+  const batch=db.batch();
+  for(let i=0;i<25;i++)batch.set(avatar.collection('images').doc(String(i).padStart(2,'0')),{url});
+  await batch.commit();
+  const fail=t.mock.method(require('../lib/avatarMediaRevocation'),'finishRevocation',async()=>{throw Error('Storage interrupted');});
+  const saved=await access('setPassword',{password:'test-only',version:'initial'});
+  assert.equal(saved.linksPending,true);
+  assert.notEqual(saved.version,'initial');
+  assert.deepEqual(await access('settings'),{version:saved.version,protected:true,linksPending:true});
+  fail.mock.restore();
+  await assert.rejects(access('retryLinks',{},{...owner,uid:randomUUID()}),{code:'permission-denied'});
+  assert.deepEqual(await access('retryLinks'),{version:saved.version,protected:true,linksPending:false});
+  const current=(await avatar.get()).get('avatarImageUrl');
+  assert.notEqual(current,url);
+  assert.equal((await avatar.collection('images').doc('24').get()).get('url'),current);
+  assert.equal((await access('settings')).linksPending,false);
+  assert.equal((await access('retryLinks')).version,saved.version);
+});
+
 test('private grant, account-bound favorites, moderation and resumable administrator erasure',async t=>{
   const app=admin.initializeApp({projectId:project,storageBucket:project+'.appspot.com'});
   t.after(()=>app.delete());
@@ -392,7 +421,7 @@ test('private grant, account-bound favorites, moderation and resumable administr
   await call(manageAccountErasure,principal,request);
   const job=db.doc('accountErasures/'+member.uid);
   await onHauauAccountDeleted.run({uid:member.uid,email:member.email,providerData:[]},{});
-  assert.equal((await job.get()).get('commentDisplayName'),'Final alias');
+  assert.equal((await job.get()).get('commentDisplayName'),undefined);
   await assert.rejects(write(member,{action:'comment',requestId:feed.collection('threads').doc().id,text:'Late'}));
   for(let i=0;i<200;i++){
     const snapshot=await job.get();
@@ -409,33 +438,56 @@ test('private grant, account-bound favorites, moderation and resumable administr
   assert.ok((await db.doc('avatars/'+legacyOnly.id).get()).get('deletionReceipt'));
   assert.equal((await otherChat.exists())[0],true,'another avatar was affected');
   const historical=await feed.collection('threads').doc(other).get();
-  assert.equal(historical.get('displayName'),'Final alias');
+  assert.equal(historical.get('displayName'),undefined);
+  assert.equal(historical.get('authorDeleted'),true);
   assert.equal(historical.get('comment'),'legacy text');
-  assert.equal((await reply.get()).get('displayName'),'Final alias');
+  assert.equal((await reply.get()).get('displayName'),undefined);
+  assert.equal((await reply.get()).get('authorDeleted'),true);
   assert.equal((await reply.get()).get('hearts'),1);
   assert.equal((await reply.get()).get('parentCommentId'),keep);
-  assert.equal((await savedTicket.get()).get('name'),'Final alias');
+  assert.equal((await savedTicket.get()).get('name'),undefined);
+  assert.equal((await savedTicket.get()).get('authorDeleted'),true);
   assert.equal((await savedTicket.get()).get('author'),null);
   assert.equal((await savedTicket.collection('reporters').get()).size,1);
   assert.equal((await feed.collection('receipts').doc(reply.id).get()).get('uid'),undefined);
   assert.equal(await ruleRead(feed.path+'/receipts/'+reply.id,reporter),403);
   assert.equal((await held.get()).exists,false);
-  assert.equal((await feed.collection('heldComments').doc(held.id).get()).get('displayName'),'Final alias');
-  assert.equal((await ownComment.get()).get('displayName'),'Final alias');
+  assert.equal((await feed.collection('heldComments').doc(held.id).get()).get('authorDeleted'),true);
+  assert.equal((await ownComment.get()).get('authorDeleted'),true);
   assert.equal(await ruleRead(ownComment.path,reporter),403);
   await assert.rejects(write(reporter,{avatarId:owned.id,action:'visibleNames',ids:[ownComment.id]}));
   assert.equal((await feed.collection('threads').doc(keep).get()).exists,true);
   assert.equal((await feed.collection('threads').doc(keep).get()).get('displayName'),undefined);
   assert.equal((await write(reporter,{...scope,action:'list'})).items.length,1);
-  assert.equal((await write(reporter,{...scope,action:'visibleNames',ids:[id]})).names[id].displayName,'Final alias');
+  assert.equal((await write(reporter,{...scope,action:'visibleNames',ids:[id]})).names[id].authorDeleted,true);
+  assert.equal((await write(reporter,{...scope,action:'list'})).items[0].authorDeleted,true);
   assert.equal((await feed.get()).get('hearts'),0);
   assert.equal((await feed.get()).get('comments'),3);
-  await moderate(owner,'restore',{id:held.id});
-  assert.equal((await held.get()).get('displayName'),'Final alias');
+  await assert.rejects(moderate(owner,'restore',{id:held.id}),{code:'permission-denied'});
+  assert.equal((await held.get()).exists,false);
   const names=(await write(reporter,{action:'visibleNames',ids:[reply.id]})).names;
-  assert.deepEqual(names[reply.id],{displayName:'Final alias',replyToName:'Updated name',mentionsMe:true});
-  await moderate(owner,'report',{id:reply.id});
-  assert.equal((await savedTicket.get()).get('name'),'Final alias');
+  assert.deepEqual(names[reply.id],{displayName:'',authorDeleted:true,replyToName:'Updated name',mentionsMe:true,replyToId:keep});
+  await assert.rejects(moderate(owner,'report',{id:reply.id}),{code:'permission-denied'});
+  assert.equal((await savedTicket.get()).get('name'),undefined);
+  await assert.rejects(moderate(reporter,'listDeleted'),{code:'permission-denied'});
+  await assert.rejects(moderate(principal,'delete',{id:reply.id}),{code:'permission-denied'});
+  const listing=await moderate(principal,'listDeleted');
+  assert.ok(listing.items.some(row=>row.path===reply.path));
+  const item={path:reply.path,version:0};
+  await assert.rejects(moderate(reporter,'noteDeleted',{...item,note:'Spoof'}),{code:'permission-denied'});
+  await assert.rejects(moderate(principal,'deleteDeleted',{path:feed.collection('threads').doc(keep).path,version:0}));
+  await moderate(principal,'noteDeleted',{...item,note:'Explanation'});
+  assert.equal((await reply.get()).get('comment'),'Reply');
+  assert.equal((await reply.get()).get('adminNote'),'Explanation');
+  await assert.rejects(moderate(principal,'deleteDeleted',item),{code:'aborted'});
+  await moderate(principal,'deleteDeleted',{...item,version:1});
+  assert.equal((await reply.get()).exists,false);
+  assert.equal((await savedTicket.get()).exists,false);
+  assert.equal((await savedTicket.collection('reporters').get()).size,0);
+  const archive=feed.collection('heldComments').doc(held.id);
+  await moderate(principal,'deleteDeleted',{held:true,path:archive.path,version:0});
+  assert.equal((await archive.get()).exists,false);
+  assert.equal((await feed.get()).get('comments'),2);
   await assert.rejects(moderate(owner,'block',{id:reply.id}));
   assert.equal((await feed.collection('threads').doc(id).get()).exists,false);
   assert.equal((await ticket.get()).exists,false);
@@ -455,7 +507,57 @@ test('private grant, account-bound favorites, moderation and resumable administr
   assert.equal(optedIn.get('passwordJoined'),false);
 });
 
-test('direct Auth deletion keeps multiple pages, old nested mentions and subsequent replies',async t=>{
+test('deleting one author avatar only retires its own comments, including held and unreported text', async t=>{
+  const app=admin.initializeApp({projectId:project,storageBucket:project+'.appspot.com'});
+  t.after(()=>app.delete());
+  process.env.PINECONE_API_KEY='local-emulator-test';
+  t.mock.method(Pinecone.prototype,'listIndexes',async()=>({indexes:[]}));
+  const {deleteOwnedAvatar}=require('../lib/avatarDeletion');
+  const db=app.firestore();
+  const [writer,owner,viewer,staff]=await Promise.all(['writer','destination','viewer','staff'].map(account));
+  const [a,b,destination]=Array.from({length:3},()=>db.collection('avatars').doc());
+  await Promise.all([a.set({userId:writer.uid,nickname:'A'}),b.set({userId:writer.uid,nickname:'B'}),
+    destination.set({userId:owner.uid,isPublic:true}),admin.auth().setCustomUserClaims(staff.uid,{isAdmin:true})]);
+  const feed=destination.collection('community').doc('feed'),threads=feed.collection('threads');
+  const write=(user,input)=>changeCommunity(db,user.uid,{avatarId:destination.id,...input});
+  const post=(id,authorAvatarId,extra={})=>write(writer,{action:'comment',text:'Example',requestId:id,authorAvatarId,...extra});
+  const moderate=(auth,action,id,extra={})=>moderateAvatar.run({auth,data:{avatarId:destination.id,kind:'text',id,action,...extra}});
+  const choices=await write(writer,{action:'commentAuthors'});
+  assert.deepEqual(choices.items.map(x=>x.id).sort(),[a.id,b.id].sort());
+  await assert.rejects(post(threads.doc().id,undefined),{code:'failed-precondition'});
+  await assert.rejects(post(threads.doc().id,destination.id),{code:'permission-denied'});
+  const [first,second,held,reply]=Array.from({length:4},()=>threads.doc());
+  await post(first.id,a.id);await post(second.id,b.id);await post(held.id,a.id);
+  await post(reply.id,a.id,{rootId:second.id,replyTo:second.id});
+  await assert.rejects(post(first.id,b.id),{code:'already-exists'});
+  await moderate(viewer,'report',held.id);await moderate(owner,'hold',held.id);
+  assert.equal((await first.get()).get('authorAvatarId'),undefined);
+  assert.equal((await feed.collection('receipts').doc(first.id).get()).get('authorAvatarId'),a.id);
+  await a.update({deleting:true});
+  await assert.rejects(post(threads.doc().id,b.id,{rootId:first.id}),{code:'failed-precondition'});
+  await assert.rejects(moderate(viewer,'report',first.id),{code:'permission-denied'});
+  await assert.rejects(moderate(owner,'restore',held.id),{code:'permission-denied'});
+  await post(threads.doc().id,b.id,{rootId:second.id});
+  const erase=()=>deleteOwnedAvatar.run({auth:writer,data:{avatarId:a.id}});
+  await erase();await erase();
+  assert.equal((await first.get()).get('authorDeleted'),true);
+  assert.equal((await reply.get()).get('authorDeleted'),true);
+  assert.equal((await second.get()).get('authorDeleted'),undefined);
+  assert.equal((await feed.collection('receipts').doc(second.id).get()).get('authorAvatarId'),b.id);
+  assert.equal((await feed.collection('heldComments').doc(held.id).get()).get('authorDeleted'),true);
+  await assert.rejects(post(threads.doc().id,a.id),{code:'permission-denied'});
+  await assert.rejects(moderate(owner,'delete',held.id),{code:'permission-denied'});
+  await assert.rejects(moderate(viewer,'report',first.id),{code:'permission-denied'});
+  await assert.rejects(post(threads.doc().id,b.id,{rootId:second.id,replyTo:reply.id}),{code:'failed-precondition'});
+  await post(threads.doc().id,b.id,{rootId:second.id});
+  await moderate(staff,'noteDeleted',first.id,{path:first.path,note:'Context',version:0});
+  assert.equal((await first.get()).get('adminNote'),'Context');
+  await moderate(staff,'deleteDeleted',first.id,{path:first.path,version:1});
+  assert.equal((await first.get()).exists,false);
+  assert.equal((await second.get()).exists,true);
+});
+
+test('direct Auth deletion retains text and blocks replies to the exact deleted target across pages',async t=>{
   const app=admin.initializeApp({projectId:project,storageBucket:project+'.appspot.com'});
   t.after(()=>app.delete());
   const db=app.firestore(), author=await account('self'), reader=await account('other');
@@ -473,12 +575,68 @@ test('direct Auth deletion keeps multiple pages, old nested mentions and subsequ
   await write(author,nested,{rootId:root.id,replyTo:target.id});
   const del=admin.firestore.FieldValue.delete();
   await receipts.doc(nested.id).update({uid:del,replyTo:del});
-  const batch=db.batch(), more=Array.from({length:75},()=>threads.doc());
+  const batch=db.batch(), more=Array.from({length:104},()=>threads.doc());
+  const reports=[],members=[];
+  for(let i=0;i<27;i++){
+    const report=avatar.collection('commentReports').doc();
+    const marker=report.collection('reporters').doc(author.uid);
+    batch.create(report,{kind:'text',status:'open',author:reader.uid});
+    batch.create(marker,{reported:true});
+    reports.push(marker);
+    const member=avatar.collection('circles').doc().collection('members').doc(author.uid);
+    batch.create(member,{revision:1});
+    members.push(member);
+  }
+  // The missing parent's first page contains only other users. The erased
+  // account still owns a later member. Prefix-neighbour IDs must not vanish.
+  const circles=avatar.collection('circles');
+  const crowded=circles.doc('!many');
+  for(let i=0;i<32;i++)batch.create(crowded.collection('members').doc('!'+i),{revision:2});
+  for(const id of ['!many','!many-x','!many0','Ä','🎵']) {
+    const circle=circles.doc(id);
+    if(id==='!many0')batch.create(circle,{title:'Keep parent'});
+    const member=circle.collection('members').doc(author.uid);
+    members.push(member);
+    batch.create(member,{revision:3});
+  }
+  const unrelatedMember=avatar.collection('archive').doc('other').collection('members').doc(author.uid);
+  batch.create(unrelatedMember,{revision:4});
+  const consent=db.doc('timelineAdConsent/'+author.uid), heard=consent.collection('tracks').doc();
+  const visits=db.collection('timelineAdPlacements').doc().collection('visits');
+  const paid=visits.doc(),other=visits.doc(),unrelated=db.collection('other').doc().collection('visits').doc();
+  const {mediaKey}=require('../lib/mediaPricing');
+  const sponsor=db.doc('chatSponsorVisits/'+mediaKey([author.uid,avatar.id]));
+  const ad=db.collection('timelineAds').doc(),person=mediaKey(['member',author.uid]);
+  const crowd=ad.collection('audience'),viewer=crowd.doc(person),browser=crowd.doc(mediaKey(['browser','shared']));
+  const readerMember=crowd.doc(mediaKey(['member',reader.uid]));
+  const day=ad.collection('days').doc('1970-01-01'),night=ad.collection('days').doc('1970-01-02');
+  const daytime=day.collection('audience').doc(person),nighttime=night.collection('audience').doc(person);
+  const otherPerson=day.collection('audience').doc(readerMember.id);
+  const replay=db.collection('timelineAds').doc().collection('audience').doc(person);
+  const unrelatedPerson=db.collection('timelineAds').doc().collection('audience').doc(person);
+  batch.create(ad,{remaining:987,metrics:{billed:13,listeners:7,reach:12}});
+  batch.create(day,{billed:13,reach:12});
+  batch.create(viewer,{reached:true,listened:true,billed:true});
+  batch.create(daytime,{reached:true});
+  batch.create(nighttime,{listened:true});
+  batch.create(readerMember,{reached:true,listened:true});
+  batch.create(otherPerson,{listened:true});
+  batch.create(browser,{billed:true,member:person,listened:true});
+  batch.create(replay,{listened:true});
+  batch.create(unrelatedPerson,{listened:true});
+  batch.create(consent,{enabled:true});
+  batch.create(heard,{revision:'v1'});
+  batch.create(sponsor,{counted:true});
+  batch.create(paid,{uid:author.uid,billed:true,view:10,campaignId:ad.id,listenedMs:10,play:86400001});
+  batch.create(visits.doc(),{uid:author.uid,campaignId:replay.parent.parent.id,play:23,replay:true});
+  batch.create(other,{uid:reader.uid,listenedMs:20});
+  batch.create(unrelated,{uid:author.uid,campaignId:unrelatedPerson.parent.parent.id,play:10});
+  for(let i=0;i<101;i++)batch.create(visits.doc(),{uid:author.uid});
   for(const row of more){
     batch.create(row,{comment:'Old text'});
     batch.create(receipts.doc(row.id),{uid:author.uid});
   }
-  batch.update(feed,{comments:78});
+  batch.update(feed,{comments:107});
   await batch.commit();
   const {runAccountDocumentImport}=require('../lib/accountErasure');
   process.env.PINECONE_API_KEY='local-emulator-test';
@@ -506,13 +664,19 @@ test('direct Auth deletion keeps multiple pages, old nested mentions and subsequ
   await onHauauAccountDeleted.run({uid:author.uid,email:author.email,providerData:[]},{});
   const job=db.doc('accountErasures/'+author.uid);
   assert.equal(await denied(),false);
-  let pages=0;
+  const {timelineAdAction}=require('../lib/timelineAds');
+  const setPreference=()=>timelineAdAction.run({auth:{uid:author.uid,token:{firebase:{}}},data:{action:'setPreference',enabled:true,previous:null}});
+  await assert.rejects(setPreference(),{code:'permission-denied'});
+  let pages=0,reportPage=false,circlePage=false,visitPage=false;
   for(let i=0;i<200;i++){
     const snapshot=await job.get();
     if(snapshot.get('phase')==='done')break;
     if(snapshot.get('avatar')===avatar.id && snapshot.get('afterReceipt'))pages++;
     const run=()=>processAccountErasure.run({params:{uid:author.uid},data:{after:snapshot}});
-    if(snapshot.get('phase')==='profile'&&!imported.length){
+    if(snapshot.get('afterReport'))reportPage=true;
+    if(snapshot.get('afterCircle'))circlePage=true;
+    if(snapshot.get('afterVisit'))visitPage=true;
+    if(snapshot.get('phase')==='profile'&&visitPage&&!imported.length){
       await assert.rejects(run(),/Document import pending/);
       assert.deepEqual(imported,[]);
       finish();
@@ -521,16 +685,37 @@ test('direct Auth deletion keeps multiple pages, old nested mentions and subsequ
       assert.equal((await job.get()).get('phase'),'profile');
     }
     await run();
+    if(snapshot.get('afterReport')||snapshot.get('afterCircle')||snapshot.get('afterVisit'))await run();
   }
   assert.equal((await job.get()).get('phase'),'done');
   assert.deepEqual(imported,[author.uid,author.uid]);
+  assert.ok(reportPage && circlePage && visitPage);
+  assert.ok((await db.getAll(...reports,...members,sponsor,consent,heard)).every(d=>!d.exists));
+  assert.equal((await crowded.collection('members').get()).size,32);
+  assert.equal((await crowded.get()).exists,false);
+  assert.equal((await circles.doc('!many0').get()).get('title'),'Keep parent');
+  assert.equal((await unrelatedMember.get()).get('revision'),4);
+  assert.deepEqual((await viewer.get()).data(),{billed:true});
+  assert.ok((await db.getAll(daytime,nighttime,replay)).every(d=>!d.exists));
+  assert.deepEqual((await browser.get()).data(),{billed:true,member:person,listened:true});
+  assert.deepEqual((await readerMember.get()).data(),{reached:true,listened:true});
+  assert.deepEqual((await otherPerson.get()).data(),{listened:true});
+  assert.deepEqual((await unrelatedPerson.get()).data(),{listened:true});
+  assert.deepEqual((await ad.get()).data(),{remaining:987,metrics:{billed:13,listeners:7,reach:12}});
+  assert.deepEqual((await day.get()).data(),{billed:13,reach:12});
+  assert.deepEqual((await paid.get()).data(),{billed:true,view:10,campaignId:ad.id});
+  assert.equal((await visits.get()).size,2);
+  assert.equal((await other.get()).get('listenedMs'),20);
+  assert.ok((await unrelated.get()).exists);
+  await assert.rejects(setPreference(),{code:'permission-denied'});
   assert.ok(pages>0);
-  assert.ok((await db.getAll(...more,root,nested)).every(row=>row.get('displayName')==='Last name'));
-  assert.equal((await feed.get()).get('comments'),78);
+  assert.ok((await db.getAll(...more,root,nested)).every(row=>row.get('authorDeleted')===true && row.get('displayName')===undefined));
+  assert.equal((await feed.get()).get('comments'),107);
   const late=threads.doc();
-  await write(reader,late,{rootId:root.id,replyTo:nested.id});
-  const {names}=await changeCommunity(db,reader.uid,{avatarId:avatar.id,action:'visibleNames',ids:[nested.id,late.id]});
-  assert.deepEqual(names[nested.id],{displayName:'Last name',replyToName:'Still active',mentionsMe:true});
-  assert.deepEqual(names[late.id],{displayName:'Still active',mine:true,replyToName:'Last name'});
+  await assert.rejects(write(reader,late,{rootId:root.id,replyTo:nested.id}),{code:'failed-precondition'});
+  assert.equal((await late.get()).exists,false);
+  const {names}=await changeCommunity(db,reader.uid,{avatarId:avatar.id,action:'visibleNames',ids:[nested.id,target.id]});
+  assert.deepEqual(names[nested.id],{displayName:'',authorDeleted:true,replyToName:'Still active',mentionsMe:true,replyToId:target.id});
+  assert.deepEqual(names[target.id],{displayName:'Still active',mine:true,replyToName:'',replyToDeleted:true,replyToId:root.id});
 });
 

@@ -21,11 +21,18 @@ import 'package:sunriza26/widgets/expansion_tiles/greeting_text_expansion_tile.d
 import 'package:sunriza26/widgets/prepared_answers.dart';
 import 'package:sunriza26/widgets/prepared_voice_button.dart';
 
+class _LoginMetadata extends Fake implements UserMetadata {
+  @override
+  DateTime get lastSignInTime => DateTime.fromMillisecondsSinceEpoch(1000);
+}
+
 class _User extends Fake
     with MockPlatformInterfaceMixin
     implements UserPlatform {
   @override
   String get uid => 'fixture';
+  @override
+  UserMetadata get metadata => _LoginMetadata();
 }
 
 class _Auth extends FirebaseAuthPlatform {

@@ -32,6 +32,13 @@ def build_preview(args):
         staged = Path(directory)
         subprocess.run(["sh", "scripts/build_web_release.sh", str(staged.relative_to(ROOT)), *args],
                        cwd=ROOT, check=True)
+        # Optional local read-only guest handler. Never part of build/web or a deploy.
+        for arg in args:
+            match = re.fullmatch(r"--dart-define=HAUAU_LOCAL_LANDING_MEDIA_PORT=(\d{1,5})", arg)
+            if match and 0 < int(match[1]) <= 65535:
+                page = staged / "promotion.html"
+                port = f'<meta name="hauau-landing-media-port" content="{match[1]}">'
+                page.write_text(page.read_text().replace("<head>", "<head>" + port, 1))
         html = (staged / "index.html").read_text()
         if ('id="hauau-firebase-release"' not in html or '"projectId":"hauau-dev"' not in html
                 or "flutter_bootstrap.js?v=" not in html
@@ -135,6 +142,10 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         return io.BytesIO(body)
 
     def end_headers(self):
+        # Match Firebase Hosting for the entry documents, including iframe
+        # navigations. A 304 can still reuse the body and all cached media.
+        if self.path.partition("?")[0] in ("/creator-landing.html", "/promotion.html"):
+            self.send_header("Cache-Control", "no-cache")
         if getattr(self, "vary_encoding", False):
             self.send_header("Vary", "Accept-Encoding")
         super().end_headers()

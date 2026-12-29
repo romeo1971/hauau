@@ -2,9 +2,25 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sunriza26/services/bithuman_service.dart';
 import 'package:sunriza26/widgets/expansion_tiles/live_avatar_tile.dart';
 
 void main() {
+  test(
+    'a closed editor leaves a paid request resumable without polling',
+    () async {
+      const pending = LiveAvatarGeneration('submitted', 'agent');
+      final result = await BitHumanService.waitForAgent(
+        'avatar',
+        'saved-request',
+        pending,
+        current: () => false,
+      );
+      expect(result, same(pending));
+      expect(result.terminal, isFalse);
+    },
+  );
+
   testWidgets(
     'two taps submit once and the button stays disabled until completion',
     (tester) async {

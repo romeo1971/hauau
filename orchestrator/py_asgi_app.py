@@ -242,7 +242,6 @@ async def ws_root(ws: WebSocket):
                     pass
                 return
             elif data.get("type") == "stop":
-                await _safe_send(ws, {"type": "done"})
                 try:
                     await ws.close(code=1000)
                 except Exception:
@@ -287,8 +286,17 @@ async def _request_agent(url: str, room: str, agent_id: str, timeout: float):
     """Wait for upstream confirmation before reporting success for this room."""
     import httpx
     try:
+        headers = {}
+        # Proxy credentials are scoped to this one protected compatibility
+        # endpoint. Never forward them to a configurable third-party host.
+        if url.rstrip("/") == "https://romeo1971--bithuman-complete-agent-join.modal.run":
+            headers = {"Modal-Key": os.getenv("MODAL_PROXY_TOKEN_ID"),
+                       "Modal-Secret": os.getenv("MODAL_PROXY_TOKEN_SECRET")}
+            if not all(headers.values()):
+                raise ValueError("Proxy unavailable")
         async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await asyncio.wait_for(client.post(url, json={"room": room, "agent_id": agent_id}), timeout=timeout)
+            response = await asyncio.wait_for(client.post(url, json={"room": room, "agent_id": agent_id},
+                                                          headers=headers, follow_redirects=False), timeout=timeout)
             response.raise_for_status()
             result = response.json()
             if not isinstance(result, dict):
@@ -347,6 +355,30 @@ async def publisher_stop(req: Request):
     return {"status": "stopped", "room": room}
 
 
+async def _speech_packets(provider, text):
+    """Keep both speech transports open until the provider confirms the audio."""
+    for frame in ({"text": " ", "voice_settings": {"stability": 0.5, "similarity_boost": 0.8, "speed": 1}},
+                  {"text": text}, {"text": ""}):
+        await asyncio.wait_for(provider.send(json.dumps(frame)), timeout=15)
+    packets = provider.__aiter__()
+    received_audio = False
+    while True:
+        try:
+            raw = await asyncio.wait_for(packets.__anext__(), timeout=15)
+        except StopAsyncIteration:
+            raise RuntimeError("Missing speech confirmation") from None
+        msg = json.loads(raw)
+        if msg.get("error") or msg.get("detail") or msg.get("status") == "error":
+            raise RuntimeError("Speech request failed")
+        audio = base64.b64decode(msg.get("audio") or "", validate=True)
+        received_audio = received_audio or bool(audio)
+        yield msg, audio
+        if msg.get("isFinal") is True:
+            if not received_audio:
+                raise RuntimeError("Missing speech audio")
+            return
+
+
 async def stream_eleven(ws: WebSocket, voice_id: str, text: str, publisher: _LkAudioPub,
                         room: Optional[str], mp3_needed: bool, pcm_needed: bool, streams: AsyncExitStack):
     if not ELEVEN_KEY or not (mp3_needed or pcm_needed):
@@ -375,20 +407,14 @@ async def stream_eleven(ws: WebSocket, voice_id: str, text: str, publisher: _LkA
                 del frame[:1920]
 
     async def receive(decoder=None):
-        await provider.send(json.dumps({"text": " ", "voice_settings": {
-            "stability": 0.5, "similarity_boost": 0.8, "speed": 1}}))
-        await provider.send(json.dumps({"text": text}))
-        await provider.send(json.dumps({"text": ""}))
-        async for raw in provider:
-            msg = json.loads(raw)
-            audio = msg.get("audio")
+        async for msg, audio in _speech_packets(provider, text):
             if audio and mp3_needed:
-                await _safe_send(ws, {"type": "audio", "data": audio, "format": output_format})
+                await _safe_send(ws, {"type": "audio", "data": msg["audio"], "format": output_format})
                 if decoder:
-                    decoder.stdin.write(base64.b64decode(audio))
+                    decoder.stdin.write(audio)
                     await decoder.stdin.drain()
             elif audio:
-                await publish_pcm(base64.b64decode(audio))
+                await publish_pcm(audio)
             alignment = msg.get("alignment") or {}
             starts = alignment.get("charStartTimesMs", [])
             durations = alignment.get("charDurationsMs", [])
@@ -396,8 +422,6 @@ async def stream_eleven(ws: WebSocket, voice_id: str, text: str, publisher: _LkA
                 await _safe_send(ws, {"type": "viseme", "value": char,
                                       "pts_ms": starts[i] if i < len(starts) else 0,
                                       "duration_ms": durations[i] if i < len(durations) else 100})
-            if msg.get("isFinal"):
-                break
         if decoder:
             decoder.stdin.close()
 
@@ -435,7 +459,7 @@ async def stream_eleven(ws: WebSocket, voice_id: str, text: str, publisher: _LkA
         if pcm_needed and room and ORCH_PUBLISH_AUDIO:
             await publisher.ensure_connected(room)
         await receive()
-    await _safe_send(ws, {"type": "done"})
+    await _safe_send(ws, {"type": "done", "isFinal": True})
 
 
 @app.post("/avatar/tts")
@@ -498,25 +522,12 @@ async def tts_stream(req: Request):
     async def gen():
         try:
             async with websockets.connect(url_mp3, additional_headers=headers) as ew_mp3:
-                # init
-                await ew_mp3.send(json.dumps({"text": " ", "voice_settings": {"stability": 0.5, "similarity_boost": 0.8, "speed": 1}}))
-                # text
-                await ew_mp3.send(json.dumps({"text": text}))
-                # eos
-                await ew_mp3.send(json.dumps({"text": ""}))
-
-                async for raw in ew_mp3:
-                    try:
-                        msg = json.loads(raw)
-                        if msg.get("audio"):
-                            yield base64.b64decode(msg["audio"])
-                        if msg.get("isFinal"):
-                            break
-                    except Exception:
-                        continue
-        except Exception as e:
-            # end stream on error
-            return
+                async for _, audio in _speech_packets(ew_mp3, text):
+                    if audio:
+                        yield audio
+        except Exception:
+            # A truncated body must fail rather than appear to be a complete MP3.
+            raise RuntimeError("Incomplete audio response") from None
 
     return StreamingResponse(gen(), media_type="audio/mpeg")
 
@@ -536,19 +547,18 @@ async def agent_join(req: Request):
     require_live_voice()
     """Proxy: BitHuman Agent in Room joinen lassen"""
     proof = await _verified(req, await req.json(), "join")
-    try:
-        room, agent_id = proof["room"], proof["agent_id"]
-        if not (room and agent_id):
-            return {"status": "error", "message": "room und agent_id erforderlich"}
-
-        bh_join_url = os.getenv("BITHUMAN_AGENT_JOIN_URL", "").strip()
-        if not bh_join_url.startswith("https://"):
-            return {"status": "ignored", "reason": "BITHUMAN_AGENT_JOIN_URL not set"}
-
-        await _start_agent(bh_join_url, room, agent_id, 15.0)
-        return {"status": "ok"}
-    except Exception as e:
-        return {"status": "error", "message": "Provider request failed"}
+    room, agent_id = proof["room"], proof["agent_id"]
+    if not (room and agent_id):
+        raise HTTPException(status_code=400, detail="Invalid agent request")
+    bh_join_url = os.getenv("BITHUMAN_AGENT_JOIN_URL", "").strip()
+    if not bh_join_url:
+        # The room worker is dispatched by LiveKit without a webhook.
+        return {"status": "ignored"}
+    if not bh_join_url.startswith("https://"):
+        raise HTTPException(status_code=503, detail="Agent unavailable")
+    # Propagate an unconfirmed start as a non-2xx response to the client.
+    await _start_agent(bh_join_url, room, agent_id, 8.0)
+    return {"status": "ok"}
 
 @app.post("/speak")
 async def speak(req: Request):

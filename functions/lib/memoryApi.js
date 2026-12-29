@@ -5,8 +5,10 @@ const avatarHttpAccess_1 = require("./avatarHttpAccess");
 const memorySourceVisibility_1 = require("./memorySourceVisibility");
 const avatarMemoryFiles_1 = require("./avatarMemoryFiles");
 const storage_1 = require("firebase-admin/storage");
+const firestore_1 = require("firebase-admin/firestore");
 const mediaDeletion_1 = require("./mediaDeletion");
 const node_crypto_1 = require("node:crypto");
+const pinecone_1 = require("@pinecone-database/pinecone");
 const https_1 = require("firebase-functions/v2/https");
 const pinecone_service_1 = require("./pinecone_service");
 exports.avatarMemoryInsert = (0, https_1.onRequest)({
@@ -70,21 +72,46 @@ exports.avatarMemoryInsert = (0, https_1.onRequest)({
         const writer = (0, node_crypto_1.randomUUID)();
         const marker = root.collection('imports').doc(writer);
         const claim = await root.firestore.runTransaction(async (tx) => {
+            var _a, _b;
             const epoch = await epochIn(tx);
             if (epoch === null)
                 return { status: 409 };
-            const revision = (0, memorySourceVisibility_1.memorySourceId)(sourceId + ':' + epoch);
+            const key = (0, memorySourceVisibility_1.memorySourceId)(JSON.stringify([sourceId, epoch, indexName]));
             const state = await tx.get(entry);
-            if (state.get('revision') === revision && !state.get('revoked'))
-                return { status: 200 };
-            const same = state.get('staging') === revision;
-            if (same && state.get('leaseUntil') > Date.now())
+            if (state.exists && state.get('uid') !== user_id)
+                return { status: 409 };
+            const cleanup = (_a = state.get('cleanup')) !== null && _a !== void 0 ? _a : [];
+            if (state.get('leaseUntil') > Date.now())
                 return { status: 202 };
-            const offset = same ? state.get('offset') || 0 : 0;
+            const staging = state.get('staging'), stagedIndex = state.get('stagingIndex');
+            const resume = staging && stagedIndex === indexName && state.get('stagingKey') === key &&
+                !state.get('revoked') && Number.isSafeInteger(state.get('offset')) &&
+                state.get('offset') >= 0 && state.get('offset') < parts.length;
+            if (staging && !resume && staging !== state.get('revision')) {
+                for (const index of stagedIndex ? [stagedIndex] : (_b = state.get('removeIndexes')) !== null && _b !== void 0 ? _b : []) {
+                    cleanup.push({ index, revision: staging });
+                }
+            }
+            if (state.get('key') === key && state.get('index') === indexName && state.get('revision') &&
+                state.get('count') === parts.length && !state.get('revoked')) {
+                if (staging)
+                    tx.update(entry, { staging: firestore_1.FieldValue.delete(), stagingKey: firestore_1.FieldValue.delete(),
+                        stagingIndex: firestore_1.FieldValue.delete(), writer: firestore_1.FieldValue.delete(), cleanup });
+                return { status: 200, cleanup };
+            }
+            // Returning to a previously retired index needs fresh IDs. A late
+            // deletion of its previous edition must never erase the new one.
+            const revision = resume ? staging : writer;
+            const offset = resume ? state.get('offset') : 0;
+            const legacyId = resume ? state.get('legacyId') === true : !state.exists && !epoch && !path;
             // Claim the erasure barrier in the same transaction as the first batch.
             tx.create(marker, { until: Date.now() + 540000 });
-            tx.set(entry, { uid: user_id, writer, leaseUntil: Date.now() + 540000, staging: revision, offset }, { merge: true });
-            return { status: 201, epoch, revision, offset };
+            // Remember the target before the first write, including a lost response
+            // followed by a configuration change and complete avatar erasure.
+            tx.set(entry, { uid: user_id, writer, leaseUntil: Date.now() + 540000, staging: revision, offset, legacyId,
+                stagingKey: key, stagingIndex: indexName, cleanup,
+                removeIndexes: firestore_1.FieldValue.arrayUnion(indexName) }, { merge: true });
+            return { status: 201, key, epoch, revision, offset, legacyId, cleanup };
         });
         if (claim.status === 409) {
             res.status(409).json({ error: 'Import superseded' });
@@ -94,8 +121,11 @@ exports.avatarMemoryInsert = (0, https_1.onRequest)({
             res.set('Retry-After', '2').status(202).json({ status: 'pending', ok: false });
             return;
         }
+        let retired = claim.cleanup;
         if (claim.status === 201) {
-            const { epoch, revision } = claim;
+            const { epoch, revision, key } = claim;
+            const owns = (row) => row.get('writer') === writer &&
+                row.get('staging') === revision && row.get('stagingKey') === key && row.get('stagingIndex') === indexName;
             let written = claim.offset > 0;
             let superseded = false;
             let target;
@@ -104,7 +134,12 @@ exports.avatarMemoryInsert = (0, https_1.onRequest)({
                 for (let offset = claim.offset; offset < parts.length; offset += 8) {
                     const batch = parts.slice(offset, offset + 8);
                     const embeddings = await pinecone.generateTextEmbeddings(batch);
-                    const current = await root.firestore.runTransaction(async (tx) => await epochIn(tx) === epoch && (await tx.get(entry)).get('writer') === writer);
+                    const current = await root.firestore.runTransaction(async (tx) => {
+                        if (await epochIn(tx) !== epoch || !owns(await tx.get(entry)))
+                            return false;
+                        tx.update(marker, { until: Date.now() + 540000 });
+                        return true;
+                    });
                     if (!current) {
                         superseded = true;
                         break;
@@ -113,28 +148,41 @@ exports.avatarMemoryInsert = (0, https_1.onRequest)({
                     written = true;
                     await target.upsert(batch.map((text, i) => ({
                         // Preserve the historical ID for requests without a separate file path.
-                        id: !epoch && !path && offset + i === 0 ? documentId : revision + '-' + (offset + i),
+                        id: claim.legacyId && offset + i === 0 ? documentId : revision + '-' + (offset + i),
                         values: embeddings[i],
                         metadata: { ...metadata, text, chunk_index: offset + i, raw_generation: epoch, revision },
                     })));
                     const next = offset + batch.length;
                     const published = await root.firestore.runTransaction(async (tx) => {
-                        if (await epochIn(tx) !== epoch || (await tx.get(entry)).get('writer') !== writer)
-                            return false;
-                        tx.update(entry, next === parts.length ? { offset: next, revision, index: indexName, count: next, revoked: false }
-                            : { offset: next, leaseUntil: Date.now() + 540000 });
-                        return true;
+                        var _a;
+                        const state = await tx.get(entry);
+                        if (await epochIn(tx) !== epoch || !owns(state))
+                            return null;
+                        const cleanup = (_a = state.get('cleanup')) !== null && _a !== void 0 ? _a : [];
+                        if (next === parts.length) {
+                            const previous = state.get('revision'), index = state.get('index');
+                            if (previous && index && index !== indexName)
+                                cleanup.push({ index, revision: previous });
+                            tx.update(entry, { key, offset: next, revision, index: indexName, count: next, revoked: false, cleanup, leaseUntil: 0,
+                                staging: firestore_1.FieldValue.delete(), stagingKey: firestore_1.FieldValue.delete(), stagingIndex: firestore_1.FieldValue.delete() });
+                        }
+                        else
+                            tx.update(entry, { offset: next, leaseUntil: Date.now() + 540000 });
+                        return cleanup;
                     });
                     if (!published) {
                         superseded = true;
                         break;
                     }
+                    retired = published;
                 }
             }
             finally {
                 const revoked = await root.firestore.runTransaction(async (tx) => {
-                    const retired = (written || superseded) && await epochIn(tx) !== epoch;
-                    if ((await tx.get(entry)).get('writer') === writer)
+                    const state = await tx.get(entry);
+                    const retired = (written || superseded) && (await epochIn(tx) !== epoch ||
+                        (state.get('revision') !== revision && state.get('staging') !== revision));
+                    if (state.get('writer') === writer)
                         tx.update(entry, { leaseUntil: 0 });
                     return retired;
                 });
@@ -149,6 +197,17 @@ exports.avatarMemoryInsert = (0, https_1.onRequest)({
                 res.status(409).json({ error: 'Import superseded' });
                 return;
             }
+        }
+        for (const task of retired) {
+            try {
+                const index = new pinecone_1.Pinecone({ apiKey: process.env.PINECONE_API_KEY }).index(task.index);
+                await index.namespace(namespace).deleteMany({ source_id: { $eq: sourceId }, revision: { $eq: task.revision } });
+            }
+            catch (error) {
+                if (!(error instanceof pinecone_1.Errors.PineconeNotFoundError))
+                    throw error;
+            }
+            await entry.update({ cleanup: firestore_1.FieldValue.arrayRemove(task) });
         }
         res.status(200).json({
             namespace,

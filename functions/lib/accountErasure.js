@@ -45,10 +45,12 @@ const campaignCatalog_1 = require("./campaignCatalog");
 const avatarDeletion_1 = require("./avatarDeletion");
 const avatarModeration_1 = require("./avatarModeration");
 const commentNames_1 = require("./commentNames");
+const commentErasure_1 = require("./commentErasure");
 const mediaPricing_1 = require("./mediaPricing");
 const mediaDeletion_1 = require("./mediaDeletion");
 const ownerStorage_1 = require("./ownerStorage");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
+const timelineAds_1 = require("./timelineAds");
 const pinecone_service_1 = require("./pinecone_service");
 const jobs = () => admin.firestore().collection('accountErasures');
 async function enqueue(uid, operatorUid) {
@@ -56,19 +58,15 @@ async function enqueue(uid, operatorUid) {
     await ref.firestore.runTransaction(async (tx) => {
         if ((await tx.get(ref)).exists)
             return;
-        const profile = await tx.get(ref.firestore.doc('users/' + uid));
         // A console deletion has already removed Auth and must still be cleaned up.
         // Dashboard requests must satisfy the same conditions as accountChecks/deletion.
         if (operatorUid) {
-            // The operator may have entered erasure during the delivery checks.
-            if ((await tx.get(jobs().doc(operatorUid))).exists) {
-                throw new https_1.HttpsError('permission-denied', 'Plattformadministrator erforderlich.');
-            }
+            // Delivery checks may outlive the operator's role or active account.
+            await (0, avatarModeration_1.checkPlatformAdmin)(tx, operatorUid);
             await (0, avatarDeletion_1.assertDeletableAccount)(tx, uid);
         }
         await (0, ownerStorage_1.revokeOwnerStorageWrites)(tx, uid);
-        tx.create(ref, { phase: 'authentication', step: 0, uploadsRevoked: true,
-            commentDisplayName: (0, commentNames_1.commentName)(profile.get('displayName')) });
+        tx.create(ref, { phase: 'authentication', step: 0, uploadsRevoked: true });
     });
 }
 // The dashboard confirms the immutable UID returned by lookup, even if an email is reassigned.
@@ -116,7 +114,8 @@ async function deleteMatches(query, keep = () => true) {
 }
 async function clearReactions(feed, uid) {
     const viewer = feed.collection('viewers').doc(uid);
-    for (const heart of (await viewer.collection('hearts').select().get()).docs) {
+    const hearts = await viewer.collection('hearts').select().limit(50).get();
+    for (const heart of hearts.docs) {
         await feed.firestore.runTransaction(async (tx) => {
             const target = heart.id === 'entry' ? feed : feed.collection('threads').doc(heart.id);
             const [old, post] = await tx.getAll(heart.ref, target);
@@ -127,69 +126,71 @@ async function clearReactions(feed, uid) {
             tx.delete(heart.ref);
         });
     }
+    if (hearts.size === 50)
+        return false;
     await viewer.delete();
+    return true;
 }
-async function retainTextPage(feed, uid, displayName, after) {
+async function retainTextPage(feed, uid, progress) {
     const avatar = feed.parent.parent;
+    const after = progress.afterReceipt;
     let page = feed.collection('receipts').orderBy(firestore_1.FieldPath.documentId()).select('uid', 'authorDeleted').limit(75);
     if (after)
         page = page.startAfter(after);
     const receipts = await page.get();
     const candidates = receipts.docs.filter(r => !r.get('authorDeleted') && (!r.get('uid') || r.get('uid') === uid));
-    if (candidates.length)
-        await feed.firestore.runTransaction(async (tx) => {
-            const docs = await tx.getAll(...candidates.flatMap(r => [
-                r.ref, feed.collection('threads').doc(r.id), feed.collection('heldComments').doc(r.id),
-            ]), { fieldMask: ['uid', 'authorDeleted', 'digest', 'replyTo', 'comment', 'parentCommentId'] });
-            const rows = candidates.map(({ id }, i) => {
-                const proof = docs[3 * i], post = docs[3 * i + 1], archive = docs[3 * i + 2];
-                const row = post.exists ? post : archive;
-                const ticket = avatar.collection('commentReports').doc((feed.id === 'feed' ? '' : feed.id + '-') + 'text-' + id);
-                let target = proof.get('replyTo');
-                if (!target && row.exists && (!proof.get('uid') || row.get('parentCommentId'))) {
-                    target = (0, commentNames_1.originalTarget)(uid, avatar.id, row, proof.get('digest'), []);
-                }
-                return { proof, row, ticket, target };
-            }).filter(({ proof }) => proof.exists && !proof.get('authorDeleted') && (!proof.get('uid') || proof.get('uid') === uid));
-            // Legacy nested replies bound the target only in the digest. Share one
-            // paged pass over possible target IDs across all unresolved rows here.
-            let pending = rows.filter(r => r.row.exists && r.row.get('parentCommentId') &&
-                r.proof.get('digest') && r.target === undefined);
-            let cursor;
-            while (pending.length) {
-                const ids = feed.collection('receipts').orderBy(firestore_1.FieldPath.documentId()).select().limit(100);
-                const batch = await tx.get(cursor ? ids.startAfter(cursor) : ids);
-                const hints = batch.docs.map(d => d.id);
-                for (const r of pending)
-                    r.target = (0, commentNames_1.originalTarget)(uid, avatar.id, r.row, r.proof.get('digest'), hints);
-                if (batch.size < 100)
-                    break;
-                pending = pending.filter(r => r.target === undefined);
-                cursor = batch.docs[99].id;
+    const more = candidates.length ? await feed.firestore.runTransaction(async (tx) => {
+        const docs = await tx.getAll(...candidates.flatMap(r => [
+            r.ref, feed.collection('threads').doc(r.id), feed.collection('heldComments').doc(r.id),
+        ]), { fieldMask: ['uid', 'authorDeleted', 'digest', 'replyTo', 'comment', 'parentCommentId'] });
+        const rows = candidates.map(({ id }, i) => {
+            const proof = docs[3 * i], post = docs[3 * i + 1], archive = docs[3 * i + 2];
+            const row = post.exists ? post : archive;
+            const ticket = (0, commentErasure_1.textReport)(feed, id);
+            let target = proof.get('replyTo');
+            if (!target && row.exists && (!proof.get('uid') || row.get('parentCommentId'))) {
+                target = (0, commentNames_1.originalTarget)(uid, avatar.id, row, proof.get('digest'), []);
             }
-            const owned = rows.filter(({ proof, row, target }) => proof.get('uid') === uid ||
-                (row.exists && target !== undefined && !proof.get('replyTo')));
-            if (!owned.length)
-                return;
-            const reports = await tx.getAll(...owned.map(r => r.ticket), { fieldMask: ['status'] });
-            for (const [i, { proof, row, ticket, target }] of owned.entries()) {
-                if (row.exists) {
-                    tx.update(row.ref, { displayName, authorDeleted: true, profileName: firestore_1.FieldValue.delete(), replyToName: firestore_1.FieldValue.delete() });
-                    if (reports[i].exists)
-                        tx.update(ticket, { name: displayName, author: null, authorDeleted: true });
-                }
-                const replyTo = target === undefined ? undefined : target || row.get('parentCommentId');
-                // Keep attribution private and stable even for identical display names.
-                tx.set(proof.ref, { authorDeleted: true, authorKey: (0, mediaPricing_1.mediaKey)(['account', avatar.id, uid]),
-                    ...(proof.get('digest') && { digest: proof.get('digest') }), ...(replyTo && { replyTo }) });
-                tx.delete(feed.collection('authorChecks').doc(proof.id));
+            return { proof, row, ticket, target };
+        }).filter(({ proof }) => proof.exists && !proof.get('authorDeleted') && (!proof.get('uid') || proof.get('uid') === uid));
+        // Legacy nested replies bound the target only in the digest. Share one
+        // paged pass over possible target IDs across all unresolved rows here.
+        const pending = rows.filter(r => r.row.exists && r.row.get('parentCommentId') &&
+            r.proof.get('digest') && r.target === undefined);
+        let remaining;
+        if (pending.length) {
+            const hintPage = (0, mediaPricing_1.mediaKey)(receipts.docs.map(d => d.id));
+            const cursor = progress.hintFeed === feed.id && progress.hintPage === hintPage ? progress.hintAfter : undefined;
+            const ids = feed.collection('receipts').orderBy(firestore_1.FieldPath.documentId()).select().limit(100);
+            const batch = await tx.get(cursor ? ids.startAfter(cursor) : ids);
+            const hints = batch.docs.map(d => d.id);
+            for (const r of pending)
+                r.target = (0, commentNames_1.originalTarget)(uid, avatar.id, r.row, r.proof.get('digest'), hints);
+            if (batch.size === 100 && pending.some(r => r.target === undefined)) {
+                remaining = { hintAfter: batch.docs[99].id, hintPage, hintFeed: feed.id };
             }
-        });
-    return receipts.size === 75 ? receipts.docs[74].id : null;
+        }
+        const owned = rows.filter(r => !(remaining && r.target === undefined && pending.includes(r)) &&
+            (r.proof.get('uid') === uid || (r.row.exists && r.target !== undefined && !r.proof.get('replyTo'))));
+        if (!owned.length)
+            return remaining;
+        const reports = await tx.getAll(...owned.map(r => r.ticket), { fieldMask: ['status'] });
+        for (const [i, { proof, row, target }] of owned.entries()) {
+            const replyTo = target === undefined ? undefined : target || row.get('parentCommentId');
+            (0, commentErasure_1.retireComment)(tx, uid, proof, row, reports[i], replyTo);
+        }
+        return remaining;
+    }) : undefined;
+    if (more)
+        return { ...progress, ...more };
+    return receipts.size === 75 ? { phase: 'feeds', avatar: avatar.id, ...(progress.afterFeed && { afterFeed: progress.afterFeed }),
+        afterReceipt: receipts.docs[74].id, receiptFeed: feed.id } : null;
 }
-async function clearAvatarActivities(avatar, uid) {
+async function clearAvatarActivities(avatar, uid, cursor) {
+    var _a;
     const db = avatar.firestore;
-    for (const row of (await avatar.collection('fanVideos').where('sender', '==', uid).get()).docs) {
+    const videos = await avatar.collection('fanVideos').where('sender', '==', uid).select().limit(20).get();
+    for (const row of videos.docs) {
         await db.runTransaction(async (tx) => {
             const current = await tx.get(row.ref);
             if (current.exists && current.get('sender') === uid)
@@ -200,7 +201,11 @@ async function clearAvatarActivities(avatar, uid) {
         }
         await db.recursiveDelete(row.ref);
     }
-    for (const ticket of (await avatar.collection('commentReports').get()).docs) {
+    if (videos.size === 20)
+        return {};
+    const reports = avatar.collection('commentReports').orderBy(firestore_1.FieldPath.documentId()).limit(25);
+    const page = cursor.afterCircle ? null : await (cursor.afterReport ? reports.startAfter(cursor.afterReport) : reports).get();
+    for (const ticket of (_a = page === null || page === void 0 ? void 0 : page.docs) !== null && _a !== void 0 ? _a : []) {
         if (ticket.get('author') === uid && (ticket.get('kind') !== 'text' || ticket.get('status') === 'deleted'))
             await db.recursiveDelete(ticket.ref);
         else {
@@ -215,8 +220,29 @@ async function clearAvatarActivities(avatar, uid) {
             });
         }
     }
-    for (const circle of await avatar.collection('circles').listDocuments()) {
+    if ((page === null || page === void 0 ? void 0 : page.size) === 25)
+        return { afterReport: page.docs[24].id };
+    // Query member paths, so missing Circle parents are visible without loading
+    // the full Circle inventory. Older cursors were bare IDs. Restart those
+    // once because JavaScript and Firestore can order Unicode IDs differently.
+    const circles = avatar.collection('circles');
+    const after = typeof cursor.afterCircle === 'string' && cursor.afterCircle.startsWith(avatar.path + '/')
+        ? cursor.afterCircle : avatar.path;
+    const memberships = await db.collectionGroup('members').orderBy(firestore_1.FieldPath.documentId())
+        .startAfter(after).endBefore(circles.path + '~/end').select().limit(25).get();
+    const seen = new Set();
+    for (const member of memberships.docs) {
+        const circle = member.ref.parent.parent;
+        if ((circle === null || circle === void 0 ? void 0 : circle.parent.path) !== circles.path || seen.has(circle.id))
+            continue;
+        seen.add(circle.id);
         await db.recursiveDelete(circle.collection('members').doc(uid));
+    }
+    if (memberships.size === 25) {
+        const last = memberships.docs[24].ref, circle = last.parent.parent;
+        // The target member was addressed directly even when outside this page.
+        // Skip the rest of that Circle, including a very large public audience.
+        return { afterCircle: (circle === null || circle === void 0 ? void 0 : circle.parent.path) === circles.path ? circle.path + '/members~/end' : last.path };
     }
     const chat = db.collection('avatarUserChats').doc(uid + '_' + avatar.id);
     const messages = await chat.collection('messages').limit(1).select().get();
@@ -233,7 +259,9 @@ async function clearAvatarActivities(avatar, uid) {
     const key = (0, mediaPricing_1.mediaKey)(['account', avatar.id, uid]);
     await db.recursiveDelete(db.collection('ghostShareSources').doc((0, mediaPricing_1.mediaKey)([avatar.id, uid])));
     await db.collection('ghostShareVisits').doc(key).delete();
+    await db.collection('chatSponsorVisits').doc((0, mediaPricing_1.mediaKey)([uid, avatar.id])).delete();
     await deleteMatches(db.collection('ghostShareVisits').where('account', '==', key));
+    return null;
 }
 // A profile commit can succeed even when the device goes offline before
 // retiring the replaced public file. A retry only targets the historical
@@ -316,6 +344,7 @@ exports.documentImportSeconds = 300;
 async function runAccountDocumentImport(uid, write, avatarId) {
     const root = avatarId ? admin.firestore().collection('avatars').doc(avatarId) : undefined;
     const marker = (root !== null && root !== void 0 ? root : jobs().doc(uid)).collection('imports').doc();
+    const index = process.env.PINECONE_INDEX || 'avatars-index';
     const admitted = await marker.firestore.runTransaction(async (tx) => {
         if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
             return false;
@@ -325,6 +354,12 @@ async function runAccountDocumentImport(uid, write, avatarId) {
                 return false;
         }
         tx.create(marker, { until: Date.now() + exports.documentImportSeconds * 1000 });
+        // Keep the destination after the lease expires, including when a provider
+        // commits an upload but its reply never arrives. Global documents are separate.
+        if (root)
+            tx.set(root.collection('memorySources').doc('account-documents'), { uid, removeIndexes: firestore_1.FieldValue.arrayUnion(index) }, { merge: true });
+        else if (uid !== 'global')
+            tx.set(marker.parent.doc('personal-targets'), { indexes: firestore_1.FieldValue.arrayUnion(index) }, { merge: true });
         return true;
     });
     if (!admitted)
@@ -337,23 +372,51 @@ async function runAccountDocumentImport(uid, write, avatarId) {
         await marker.delete();
     }
 }
+async function eraseAdVisitPage(uid, after) {
+    const db = admin.firestore();
+    const visits = db.collectionGroup('visits').where('uid', '==', uid).orderBy(firestore_1.FieldPath.documentId()).limit(100);
+    return db.runTransaction(async (tx) => {
+        const page = await tx.get(after ? visits.startAfter(db.doc(after)) : visits);
+        const own = page.docs.filter(visit => { var _a; return ((_a = visit.ref.parent.parent) === null || _a === void 0 ? void 0 : _a.parent.path) === 'timelineAdPlacements'; });
+        // Read every affected audience marker before anonymizing its source ticket.
+        await (0, timelineAds_1.eraseAdAudience)(tx, uid, own);
+        for (const visit of own) {
+            if (visit.get('billed') !== true)
+                tx.delete(visit.ref);
+            else {
+                // Retain the delivery evidence without an account or individual listening history.
+                const fields = ['campaignId', 'host', 'creativeRevision', 'delivered', 'view', 'billed'];
+                tx.set(visit.ref, Object.fromEntries(fields.filter(k => visit.get(k) != null).map(k => [k, visit.get(k)])));
+            }
+        }
+        return page.size === 100 ? page.docs[99].ref.path : null;
+    });
+}
 async function finishAccount(uid) {
+    var _a, _b;
     const db = admin.firestore();
     const imports = jobs().doc(uid).collection('imports');
     if (!(await imports.where('until', '>', Date.now()).limit(1).get()).empty)
         throw Error('Document import pending');
-    await new pinecone_service_1.PineconeService().deleteAccountImports(uid);
+    const targets = await imports.doc('personal-targets').get();
+    await new pinecone_service_1.PineconeService().deleteAccountImports(uid, (_a = targets.get('indexes')) !== null && _a !== void 0 ? _a : []);
     await db.recursiveDelete(imports);
+    await db.recursiveDelete(db.collection('timelineAdConsent').doc(uid));
     const profile = db.collection('users').doc(uid);
     for (const key of ['avatars', 'ghostReveals', 'campaignInvitations', 'creatorLandingPages'])
         await db.recursiveDelete(profile.collection(key));
     for (const key of ['campaignBookmarks', 'campaignDesignDrafts', 'campaignTranslationPreviews'])
         await db.recursiveDelete(db.collection(key).doc(uid));
-    const creatorPages = await db.collection('ownerCampaigns').where('creator', '==', uid).get();
-    for (const page of creatorPages.docs) {
-        if (page.get('pageKind') === 'creator')
-            await page.ref.set({ published: false, status: 'removed' });
-    }
+    // Remove candidate copies and other administrators' bookmarks, leaving
+    // campaign consents and billing records in their original collections.
+    await deleteMatches(db.collection('campaignApplications').where('uid', '==', uid));
+    await deleteMatches(db.collection('campaignCandidatePool').where('item.ownerId', '==', uid));
+    // The same bookmark key can be reused by a transferred avatar. If it
+    // changed while deleting the old account, retry against its current owner.
+    const marks = db.collectionGroup('media').where('item.ownerId', '==', uid).select().stream();
+    for await (const row of marks)
+        if (((_b = row.ref.parent.parent) === null || _b === void 0 ? void 0 : _b.parent.path) === 'campaignBookmarks')
+            await row.ref.delete({ lastUpdateTime: row.updateTime });
     await deleteMatches(db.collectionGroup('views').where('uid', '==', uid), row => { var _a; return ((_a = row.ref.parent.parent) === null || _a === void 0 ? void 0 : _a.parent.path) === 'ownerCampaigns'; });
     for (const [name, field] of [['notifications', 'userId'], ['analytics', 'userId'], ['ghostShareLinks', 'sender'], ['avatarFactsQueue', 'user_id']]) {
         await deleteMatches(db.collection(name).where(field, '==', uid));
@@ -387,6 +450,38 @@ async function finishAccount(uid) {
             tx.delete(profile);
     });
 }
+// Retire the public snapshot and the signal watched by already open pages together.
+// The tombstone drops the owner field. Queue each public translation cache
+// in that same transaction so an interrupted cleanup still knows its path.
+async function retireCreatorPages(uid) {
+    const db = admin.firestore();
+    const pending = jobs().doc(uid).collection('retiredLandingPages');
+    const owned = db.collection('ownerCampaigns').where('creator', '==', uid).orderBy(firestore_1.FieldPath.documentId())
+        .select('pageKind', 'publishedRevision').limit(100);
+    let query = owned;
+    for (;;) {
+        const last = await db.runTransaction(async (tx) => {
+            const page = await tx.get(query);
+            for (const doc of page.docs) {
+                if (doc.get('pageKind') !== 'creator')
+                    continue;
+                const revision = Number(doc.get('publishedRevision') || 0) + 1;
+                tx.set(doc.ref, { published: false, status: 'removed' });
+                tx.set(db.collection('creatorLandingStatus').doc(doc.id), { state: 'deleted', revision });
+                tx.set(pending.doc(doc.id), { pending: true });
+            }
+            return page.size === 100 ? page.docs[99] : null;
+        });
+        if (!last)
+            break;
+        query = owned.startAfter(last);
+    }
+    const queued = pending.select().stream();
+    for await (const row of queued) {
+        await db.recursiveDelete(db.collection('ownerCampaigns').doc(row.id).collection('landingTranslations'));
+        await row.ref.delete();
+    }
+}
 exports.processAccountErasure = (0, firestore_2.onDocumentWritten)({ document: 'accountErasures/{uid}', region: 'us-central1',
     timeoutSeconds: 540, memory: '1GiB', secrets: ['PINECONE_API_KEY'], retry: true }, async (event) => {
     var _a, _b;
@@ -405,7 +500,9 @@ exports.processAccountErasure = (0, firestore_2.onDocumentWritten)({ document: '
             if ((await tx.get(job)).get('step') === row.step)
                 await (0, ownerStorage_1.revokeOwnerStorageWrites)(tx, uid);
         });
-    const displayName = (_b = row.commentDisplayName) !== null && _b !== void 0 ? _b : (0, commentNames_1.commentName)((await db.doc('users/' + uid).get()).get('displayName'));
+    // Also cover jobs that were already beyond authentication when this code shipped.
+    if (!row.pagesRetired)
+        await retireCreatorPages(uid);
     let next;
     if (row.phase === 'authentication') {
         // Older queued dashboard requests also need the delivery check. A console
@@ -435,8 +532,9 @@ exports.processAccountErasure = (0, firestore_2.onDocumentWritten)({ document: '
             next = { phase: 'feeds', avatar: avatar.id };
         }
         else {
-            await clearAvatarActivities(avatar.ref, uid);
-            next = { phase: 'feeds', avatar: avatar.id };
+            const more = await clearAvatarActivities(avatar.ref, uid, row.activityAvatar === avatar.id ? row : {});
+            next = more ? { phase: 'avatars', ...(row.after && { after: row.after }), activityAvatar: avatar.id, ...more } :
+                { phase: 'feeds', avatar: avatar.id };
         }
     }
     else if (row.phase === 'feeds') {
@@ -448,10 +546,12 @@ exports.processAccountErasure = (0, firestore_2.onDocumentWritten)({ document: '
         if (!feed)
             next = { phase: 'avatars', after: avatar.id };
         else {
-            if (!row.afterReceipt)
-                await clearReactions(feed.ref, uid);
-            const afterReceipt = await retainTextPage(feed.ref, uid, displayName, row.afterReceipt);
-            next = afterReceipt ? { ...row, afterReceipt } : { phase: 'feeds', avatar: avatar.id, afterFeed: feed.id };
+            const progress = row.receiptFeed && row.receiptFeed !== feed.id ?
+                { phase: 'feeds', avatar: avatar.id, ...(row.afterFeed && { afterFeed: row.afterFeed }) } : row;
+            if (!progress.afterReceipt && !await clearReactions(feed.ref, uid))
+                next = progress;
+            else
+                next = (_b = await retainTextPage(feed.ref, uid, progress)) !== null && _b !== void 0 ? _b : { phase: 'feeds', avatar: avatar.id, afterFeed: feed.id };
         }
     }
     else if (row.phase === 'profile') {
@@ -459,15 +559,20 @@ exports.processAccountErasure = (0, firestore_2.onDocumentWritten)({ document: '
             next = { phase: 'avatars' };
         }
         else {
-            await finishAccount(uid);
-            next = { phase: 'done', completedAt: firestore_1.FieldValue.serverTimestamp() };
+            const afterVisit = await eraseAdVisitPage(uid, row.afterVisit);
+            if (afterVisit)
+                next = { phase: 'profile', afterVisit };
+            else {
+                await finishAccount(uid);
+                next = { phase: 'done', completedAt: firestore_1.FieldValue.serverTimestamp() };
+            }
         }
     }
     else
         throw new Error('Unknown erasure phase.');
     await db.runTransaction(async (tx) => {
         if ((await tx.get(job)).get('step') === row.step) {
-            tx.set(job, { ...next, step: row.step + 1, ...(next.phase !== 'done' && { uploadsRevoked: true, commentDisplayName: displayName }) });
+            tx.set(job, { ...next, step: row.step + 1, ...(next.phase !== 'done' && { uploadsRevoked: true, pagesRetired: true }) });
         }
     });
 });

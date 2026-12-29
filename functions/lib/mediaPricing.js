@@ -43,6 +43,7 @@ exports.mediaCurrency = mediaCurrency;
 exports.mediaPrice = mediaPrice;
 exports.validMediaId = validMediaId;
 exports.mediaKey = mediaKey;
+exports.identityUrl = identityUrl;
 exports.sourceVersion = sourceVersion;
 exports.campaignSampleVersion = campaignSampleVersion;
 exports.offerPreviewVersion = offerPreviewVersion;
@@ -61,6 +62,7 @@ const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");
 const crypto_1 = require("crypto");
 const musicRightsDeclaration_1 = require("./musicRightsDeclaration");
+const mediaBuyerAccess_1 = require("./mediaBuyerAccess");
 exports.mediaFolders = { image: 'images', video: 'videos', audio: 'audios', document: 'documents' };
 function releaseDetails(media) {
     const date = media.releaseDate;
@@ -137,8 +139,16 @@ function validMediaId(input) {
 function mediaKey(parts) {
     return (0, crypto_1.createHash)('sha256').update(JSON.stringify(parts)).digest('hex');
 }
+// Existing rights, bundles and campaign versions include the first URL. A
+// server-only token replacement is not an edit of the underlying material.
+function identityUrl(row) {
+    const link = row.downloadRotation;
+    return typeof row.url === 'string' && (link === null || link === void 0 ? void 0 : link.current) === row.url && typeof link.original === 'string' && link.original &&
+        link.original.split('?')[0] === row.url.split('?')[0] ? link.original : row.url;
+}
 function sourceVersion(o) {
-    return mediaKey([o.key, o.sellerId, o.mediaUrl, o.sourceCreatedAt.seconds.toString(), o.sourceCreatedAt.nanoseconds.toString()]);
+    var _a;
+    return mediaKey([o.key, o.sellerId, (_a = o.sourceIdentityUrl) !== null && _a !== void 0 ? _a : o.mediaUrl, o.sourceCreatedAt.seconds.toString(), o.sourceCreatedAt.nanoseconds.toString()]);
 }
 function campaignSampleVersion(path, generation, version) {
     return mediaKey(['campaign-audio-20-v1', path, generation, version]);
@@ -199,8 +209,9 @@ function storedMediaOffer(avatar, snap, mediaType, quoted) {
         throw new v1_1.https.HttpsError('failed-precondition', 'Incomplete stored media');
     }
     const key = mediaKey([avatarId, mediaType, snap.id]);
-    const version = sourceVersion({ key, sellerId, mediaUrl: media.url, sourceCreatedAt: snap.createTime });
-    const musicRights = (0, musicRightsDeclaration_1.currentMusicRights)(media.musicRights, sellerId, version, mediaType, media.storagePath || media.url);
+    const original = identityUrl(media);
+    const version = sourceVersion({ key, sellerId, mediaUrl: original, sourceCreatedAt: snap.createTime });
+    const musicRights = (0, musicRightsDeclaration_1.currentMusicRights)(media.musicRights, sellerId, version, mediaType, media.storagePath || original);
     return {
         ...(quoted !== null && quoted !== void 0 ? quoted : mediaPrice(media, (_b = (_a = avatar.data()) === null || _a === void 0 ? void 0 : _a.globalPricing) === null || _b === void 0 ? void 0 : _b[mediaType])),
         ...releaseDetails(media),
@@ -214,7 +225,8 @@ function storedMediaOffer(avatar, snap, mediaType, quoted) {
         mediaName: String(media.originalFileName || 'Media'),
         tags: Array.isArray(media.tags) ? media.tags : [],
         thumbUrl: typeof media.thumbUrl === 'string' ? media.thumbUrl : null,
-        historicalUrls: [media.trimOriginalUrl, media.trimSourceUrl, media.cropOriginalUrl, media.cropSourceUrl].filter((url) => typeof url === 'string' && !!url),
+        ...(original !== media.url && { sourceIdentityUrl: original }),
+        historicalUrls: [original !== media.url && original, media.trimOriginalUrl, media.trimSourceUrl, media.cropOriginalUrl, media.cropSourceUrl].filter((url) => typeof url === 'string' && !!url),
         key, sourceCreated: snap.createTime.toMillis(), sourceCreatedAt: snap.createTime,
     };
 }
@@ -246,16 +258,32 @@ function historicalMatch(row, documentId, created, urls, createdAt) {
     return undefined;
 }
 async function scopedReceipt(tx, purchases, key, documentId, created, urls, createdAt) {
-    const primary = await tx.get(purchases.doc('media_' + key));
-    if (!primary.exists || created == null || historicalMatch({ ...primary.data(), recordedAt: primary.createTime }, documentId, created, urls, createdAt) !== false)
-        return primary;
+    var _a, _b;
+    let primary = await tx.get(purchases.doc('media_' + key));
     // Keep the earlier receipt and its durable Moment. A recreated document can be purchased independently.
-    const incarnation = createdAt ? [String(createdAt.seconds), String(createdAt.nanoseconds)] : [String(created)];
-    return tx.get(purchases.doc('media_' + mediaKey([key, ...incarnation])));
+    if (primary.exists && created != null && historicalMatch({ ...primary.data(), recordedAt: primary.createTime }, documentId, created, urls, createdAt) === false) {
+        const incarnation = createdAt ? [String(createdAt.seconds), String(createdAt.nanoseconds)] : [String(created)];
+        primary = await tx.get(purchases.doc('media_' + mediaKey([key, ...incarnation])));
+    }
+    if (!primary.exists || !await (0, mediaBuyerAccess_1.revokedPurchase)(tx, primary.data(), primary.id, undefined, (_a = purchases.parent) === null || _a === void 0 ? void 0 : _a.id))
+        return primary;
+    // A refunded canonical receipt must not hide a second, still-owned copy.
+    const copies = await tx.get(purchases.where('avatarId', '==', primary.get('avatarId'))
+        .where('documentId', '==', documentId).where('type', '==', primary.get('type')));
+    for (const copy of copies.docs) {
+        if (copy.id === primary.id || historicalMatch({ ...copy.data(), recordedAt: copy.createTime }, documentId, created, urls, createdAt) === false)
+            continue;
+        if (!await (0, mediaBuyerAccess_1.revokedPurchase)(tx, copy.data(), copy.id, undefined, (_b = purchases.parent) === null || _b === void 0 ? void 0 : _b.id))
+            return copy;
+    }
+    // Deterministic new slot, preserving each historical receipt and copy.
+    return tx.get(purchases.doc('media_' + mediaKey(['repurchase', primary.id, ...copies.docs.map(doc => doc.id).sort()])));
 }
 async function legacyOwnership(tx, receipt, offer, allowEditedOffer = false) {
+    var _a;
     const row = receipt.data();
-    if (!row || row.avatarId !== offer.avatarId || row.type !== offer.mediaType)
+    if (!row || row.avatarId !== offer.avatarId || row.type !== offer.mediaType ||
+        await (0, mediaBuyerAccess_1.revokedPurchase)(tx, row, receipt.id, undefined, (_a = receipt.ref.parent.parent) === null || _a === void 0 ? void 0 : _a.id))
         return false;
     const identity = historicalMatch({ ...row, recordedAt: receipt.createTime }, offer.documentId, offer.sourceCreated, [offer.mediaUrl, ...(offer.historicalUrls || [])], offer.sourceCreatedAt);
     if (identity !== undefined)

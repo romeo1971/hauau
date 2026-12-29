@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createSellerDashboardLink = exports.requestSellerDisconnect = exports.disconnectSellerAccount = exports.refreshSellerStatus = exports.processCreditsPayment = exports.stripeConnectWebhook = exports.createConnectedAccount = void 0;
+exports.createSellerDashboardLink = exports.requestSellerDisconnect = exports.disconnectSellerAccount = exports.reconcileSellerDisconnects = exports.refreshSellerStatus = exports.processCreditsPayment = exports.stripeConnectWebhook = exports.createConnectedAccount = void 0;
 exports.handleConnectedPayment = handleConnectedPayment;
 const functions = __importStar(require("firebase-functions/v1"));
 const admin = __importStar(require("firebase-admin"));
@@ -45,6 +45,7 @@ const stripeEnvironment_1 = require("./stripeEnvironment");
 const campaignCart_1 = require("./campaignCart");
 const mediaCheckout_1 = require("./mediaCheckout");
 const mediaSettlementAdjustments_1 = require("./mediaSettlementAdjustments");
+const mediaCheckoutReservation_1 = require("./mediaCheckoutReservation");
 async function handleConnectedPayment(event, stripe) {
     var _a;
     const account = event.account;
@@ -116,8 +117,10 @@ exports.stripeConnectWebhook = functions
             t.startsWith('v2.core.account[') // includes requirements/configuration.* updates
         ) {
             const accountId = event.account || event.data.object.id;
-            if (typeof accountId === 'string' && accountId.startsWith('acct_'))
-                await handleAccountUpdated(await stripe.accounts.retrieve(accountId));
+            if (typeof accountId === 'string' && accountId.startsWith('acct_')) {
+                const before = await (0, stripeAccountOwner_1.sellerAccountBinding)(accountId).get();
+                await handleAccountUpdated(await stripe.accounts.retrieve(accountId), before.readTime);
+            }
         }
         else if (t === 'account.application.deauthorized' || t === 'v2.core.account.closed') {
             await handleAccountDeauthorized(event.account || event.data.object.id);
@@ -136,7 +139,7 @@ exports.stripeConnectWebhook = functions
 /**
  * Account Updated - KYC Status, Payouts etc.
  */
-async function handleAccountUpdated(account, verifiedUserId) {
+async function handleAccountUpdated(account, checkedAt, verifiedUserId) {
     const accountId = account.id;
     const userId = verifiedUserId !== null && verifiedUserId !== void 0 ? verifiedUserId : await (0, stripeAccountOwner_1.sellerUidForStripeAccount)(account);
     if (typeof userId !== 'string' || !userId || userId.includes('/'))
@@ -148,7 +151,10 @@ async function handleAccountUpdated(account, verifiedUserId) {
         const profile = await tx.get(ref);
         if (profile.get('stripeConnectAccountId') !== accountId || profile.get('sellerDisconnecting') === true)
             return;
-        tx.update(ref, { stripeConnectStatus: status, payoutsEnabled: account.payouts_enabled === true,
+        const last = profile.get('sellerStatusCheckedAt');
+        if (last && (last.seconds > checkedAt.seconds || last.seconds === checkedAt.seconds && last.nanoseconds >= checkedAt.nanoseconds))
+            return;
+        tx.update(ref, { sellerStatusCheckedAt: checkedAt, stripeConnectStatus: status, payoutsEnabled: account.payouts_enabled === true,
             stripeDirectChargeAccountId: (0, directChargeAccount_1.isDirectChargeAccount)(account) ? accountId : admin.firestore.FieldValue.delete(),
             updatedAt: admin.firestore.FieldValue.serverTimestamp() });
     });
@@ -171,6 +177,9 @@ async function handleAccountDeauthorized(accountId) {
             const profile = await tx.get(entry.ref);
             if (profile.get('stripeConnectAccountId') !== accountId)
                 return;
+            if (matches.size === 1 && !(await tx.get(binding)).exists) {
+                tx.create(binding, { uid: entry.id, status: 'disconnected', disconnectedAt: admin.firestore.FieldValue.serverTimestamp() });
+            }
             tx.delete(entry.ref.collection('sellerOnboarding').doc('disconnect'));
             tx.update(entry.ref, { isSeller: false, stripeConnectAccountId: null, stripeConnectStatus: 'disabled',
                 sellerDisconnectRequested: admin.firestore.FieldValue.delete(),
@@ -179,6 +188,29 @@ async function handleAccountDeauthorized(accountId) {
                 stripeDirectChargeAccountId: admin.firestore.FieldValue.delete(),
                 sellerDisconnecting: admin.firestore.FieldValue.delete(), payoutsEnabled: false, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
         });
+    }
+    // Wake held proceeds for review now. Keep the actual payout deadline.
+    // The transfer worker reads the disconnected binding before any dispatch.
+    if ((await binding.get()).get('status') !== 'disconnected')
+        return;
+    const now = Date.now();
+    const waiting = db.collection('mediaSellerTransfers').where('destination', '==', accountId)
+        .where('nextAttemptAt', '>', now).orderBy('nextAttemptAt').limit(100);
+    let page = await waiting.get();
+    while (!page.empty) {
+        const batch = db.batch();
+        let changes = 0;
+        for (const job of page.docs) {
+            if (job.get('targetNet') <= job.get('transferredCents') || job.get('manualReview'))
+                continue;
+            batch.update(job.ref, { nextAttemptAt: now }, { lastUpdateTime: job.updateTime });
+            changes++;
+        }
+        if (changes)
+            await batch.commit();
+        if (page.size < 100)
+            break;
+        page = await waiting.startAfter(page.docs[page.size - 1]).get();
     }
 }
 exports.processCreditsPayment = functions
@@ -210,11 +242,16 @@ exports.refreshSellerStatus = functions
         }
         const d = userDoc.data();
         const accId = d.stripeConnectAccountId;
+        if (((_data === null || _data === void 0 ? void 0 : _data.expectedUserId) !== undefined && _data.expectedUserId !== userId) ||
+            ((_data === null || _data === void 0 ? void 0 : _data.expectedAccountId) !== undefined && _data.expectedAccountId !== accId))
+            throw new functions.https.HttpsError('aborted', 'Account changed');
         if (!accId) {
             throw new functions.https.HttpsError('failed-precondition', 'Kein verbundenes Verkäufer-Konto vorhanden');
         }
+        if (d.sellerDisconnecting)
+            await reconcileDisconnect(userDoc, stripe);
         const account = await (0, stripeAccountOwner_1.ownedStripeAccount)(stripe, accId, userId);
-        await handleAccountUpdated(account, userId);
+        await handleAccountUpdated(account, userDoc.readTime, userId);
         return { status: (0, directChargeAccount_1.sellerAccountStatus)(account), payoutsEnabled: account.payouts_enabled };
     }
     catch (error) {
@@ -228,6 +265,71 @@ exports.refreshSellerStatus = functions
  * A preview uses a separate field so older servers also reject it as a write.
  * Check the actual account mode again before applying the confirmed action.
  */
+async function reconcileDisconnect(profile, stripe) {
+    const accountId = profile.get('stripeConnectAccountId');
+    if (!accountId || !profile.get('sellerDisconnecting'))
+        return;
+    const lock = profile.ref.collection('sellerOnboarding').doc('disconnect'), prior = await lock.get();
+    if (prior.get('accountId') !== accountId || prior.get('until') > Date.now())
+        return;
+    // Never replay a destructive action. A failed provider read is inconclusive.
+    const account = await stripe.accounts.retrieve(accountId);
+    if (account.deleted) {
+        await handleAccountDeauthorized(accountId);
+        return;
+    }
+    if (!await (0, stripeAccountOwner_1.stripeAccountBelongsTo)(account, profile.id))
+        return;
+    await profile.ref.firestore.runTransaction(async (tx) => {
+        var _a;
+        const [current, active] = await tx.getAll(profile.ref, lock);
+        if (current.get('stripeConnectAccountId') !== accountId || !current.get('sellerDisconnecting') ||
+            !((_a = active.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(prior.updateTime)) || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, profile.id))
+            return;
+        tx.delete(lock);
+        tx.update(profile.ref, { sellerDisconnecting: admin.firestore.FieldValue.delete() });
+    });
+    await handleAccountUpdated(account, prior.readTime, profile.id);
+}
+exports.reconcileSellerDisconnects = functions.pubsub.schedule('every 5 minutes').onRun(async () => {
+    const db = admin.firestore(), cursor = db.doc('paymentMaintenance/disconnects'), last = await cursor.get();
+    let query = db.collection('users').where('sellerDisconnecting', '==', true).orderBy(admin.firestore.FieldPath.documentId()).limit(25);
+    if (last.exists)
+        query = query.startAfter(last.get('uid'));
+    const page = await query.get();
+    for (const row of page.docs) {
+        try {
+            await reconcileDisconnect(row, getStripe());
+        }
+        catch (_a) {
+            console.warn('Seller disconnect still awaiting provider confirmation');
+        }
+    }
+    if (page.size === 25)
+        await cursor.set({ uid: page.docs[24].id });
+    else if (last.exists)
+        await cursor.delete();
+});
+function openSellerOrders(account) {
+    const db = admin.firestore();
+    return [
+        db.collection('mediaDirectFeeReservations').where('account', '==', account).where('state', '==', 'reserved'),
+        db.collection('campaignMediaOrders').where('sellerDestinations', 'array-contains', account).where('state', '==', 'open'),
+        db.collection('ghostCashOrders').where('destination', '==', account).where('state', '==', 'pending'),
+        db.collection('mediaSellerTransfers').where('destination', '==', account).where('nextAttemptAt', '>=', 0),
+        db.collection('mediaSellerTransfers').where('destination', '==', account).where('manualReview', '==', true),
+    ];
+}
+async function clearExpiredReservations(profile, expected, stripe) {
+    const owner = await profile.get();
+    if (owner.get('stripeConnectAccountId') !== expected || owner.get('sellerDisconnecting'))
+        return;
+    const [direct, carts] = openSellerOrders(expected);
+    const [fees, baskets] = await Promise.all([direct.limit(5).get(), carts.limit(5).get()]);
+    const refs = fees.docs.flatMap(row => ['mediaCheckoutOrders', 'campaignMediaOrders'].map(table => profile.firestore.doc(table + '/' + row.id)));
+    const orders = refs.length ? await profile.firestore.getAll(...refs) : [];
+    await (0, mediaCheckoutReservation_1.checkExpiredCheckouts)([...orders.filter(row => row.get('stripeAccount') === expected), ...baskets.docs], () => stripe);
+}
 exports.disconnectSellerAccount = functions
     .region('us-central1')
     .https.onCall(async (data, context) => {
@@ -246,6 +348,8 @@ exports.disconnectSellerAccount = functions
         const stripe = getStripe();
         const ref = admin.firestore().collection('users').doc(userId);
         const lock = ref.collection('sellerOnboarding').doc('disconnect');
+        if (preview)
+            await clearExpiredReservations(ref, expected, stripe);
         const accId = await ref.firestore.runTransaction(async (tx) => {
             const snap = await tx.get(ref);
             if (!snap.exists || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, userId))
@@ -261,6 +365,9 @@ exports.disconnectSellerAccount = functions
                 throw new functions.https.HttpsError('aborted', 'Disconnect in progress.');
             if (snap.get('pendingWithdrawal'))
                 throw new functions.https.HttpsError('failed-precondition', 'Bitte die laufende Auszahlung zuerst abschließen.');
+            const open = await Promise.all(openSellerOrders(id).map(q => tx.get(q.limit(1).select())));
+            if (open.some(q => !q.empty))
+                throw new functions.https.HttpsError('failed-precondition', 'Bitte zuerst offene Käufe und Verkaufsauszahlungen abschließen.', { reason: 'open_sales' });
             if (preview)
                 return id;
             // Longer than this callable's lifetime. Ambiguous failures can be
@@ -397,11 +504,16 @@ exports.createSellerDashboardLink = functions
             ((_data === null || _data === void 0 ? void 0 : _data.expectedAccountId) !== undefined && _data.expectedAccountId !== id)) {
             throw new functions.https.HttpsError('permission-denied', 'Account changed');
         }
+        const checkDashboard = () => userDoc.ref.firestore.runTransaction(async (tx) => {
+            const profile = await tx.get(userDoc.ref);
+            if (profile.get('stripeConnectAccountId') !== id || profile.get('sellerDisconnecting') ||
+                await (0, stripeAccountOwner_1.accountDeletionPending)(tx, userId))
+                throw new functions.https.HttpsError('permission-denied', 'Account changed');
+        }, { readOnly: true });
+        await checkDashboard();
         const account = await (0, stripeAccountOwner_1.ownedStripeAccount)(stripe, id, userId);
         const url = await (0, directChargeAccount_1.sellerDashboardUrl)(stripe, account);
-        const [profile, erasure] = await admin.firestore().getAll(userDoc.ref, admin.firestore().doc('accountErasures/' + userId));
-        if (profile.get('stripeConnectAccountId') !== id || erasure.exists)
-            throw new functions.https.HttpsError('permission-denied', 'Account changed');
+        await checkDashboard();
         return { url };
     }
     catch (error) {

@@ -11,16 +11,17 @@ const tokenPattern = /^[A-Za-z0-9_-]{32}$/;
 export const ghostAvatarShare = onCall({region: 'us-central1'}, async ({auth, data}) => {
   const {action, avatarId, browser, token} = data ?? {};
   const member = auth && auth.token.firebase?.sign_in_provider !== 'anonymous' ? auth.uid : null;
-  if (!validMediaId(avatarId) || typeof browser !== 'string' || !tokenPattern.test(browser) ||
-      (action !== 'link' && action !== 'open') || (action === 'open' &&
+  const guestLink = action === 'previewLink';
+  if (!validMediaId(avatarId) || (!guestLink && (typeof browser !== 'string' || !tokenPattern.test(browser))) ||
+      (!guestLink && action !== 'link' && action !== 'open') || (action === 'open' &&
       (typeof token !== 'string' || !tokenPattern.test(token)))) {
     throw new HttpsError('invalid-argument', 'Invalid avatar share.');
   }
-  if (data.viewer !== member || (action === 'link' && !member)) {
+  if (data.viewer !== member || (action === 'link' && !member) || (guestLink && member)) {
     throw new HttpsError('unauthenticated', 'Account changed.');
   }
   const db = admin.firestore();
-  const browserKey = mediaKey(['browser', avatarId, browser]);
+  const browserKey = guestLink ? '' : mediaKey(['browser', avatarId, browser]);
   const links = db.collection('ghostShareLinks');
   const source = (uid: string) => db.collection('ghostShareSources').doc(mediaKey([avatarId, uid]));
   const visits = db.collection('ghostShareVisits');
@@ -30,17 +31,30 @@ export const ghostAvatarShare = onCall({region: 'us-central1'}, async ({auth, da
     if (member) await assertCanParticipate(tx,avatar,member);
     else await assertAvatarViewer(tx,avatar,null);
 
-    if (action === 'link' && member) {
+    if (action === 'link' || guestLink) {
+      // One opaque address per destination. Neither account nor sender token
+      // belongs in crawler requests, cached image URLs or link metadata.
+      const route = avatar.ref.collection('avatarShareRoutes').doc('current');
+      const saved = await tx.get(route);
+      const code = saved.exists ? saved.get('code') : randomBytes(24).toString('base64url');
+      const stamp = avatar.updateTime!;
+      const version = mediaKey([code,String(stamp.seconds),String(stamp.nanoseconds)]).slice(0,16);
+      const preview = {path:'/s/'+code+'/'+version,public:avatar.get('isPublic')===true};
+      if (!member) {
+        if (!saved.exists) tx.create(route,{code});
+        return preview;
+      }
       const owner = source(member);
       const device = owner.collection('devices').doc(browserKey);
       const [prior, knownDevice] = await tx.getAll(owner, device);
       const share = prior.exists ? prior.get('token') as string : randomBytes(24).toString('base64url');
+      if (!saved.exists) tx.create(route,{code});
       if (!prior.exists) {
         tx.create(owner, {token: share});
         tx.create(links.doc(share), {avatarId, sender: member});
       }
       if (!knownDevice.exists) tx.create(device, {createdAt: FieldValue.serverTimestamp()});
-      return {token: share};
+      return {...preview,token: share};
     }
 
     const link = await tx.get(links.doc(token));

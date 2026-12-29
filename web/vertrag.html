@@ -2,9 +2,10 @@
 <html lang="de">
 <head>
   <meta charset="utf-8">
+  <meta name="hauau-project" content="">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Vertrag kündigen oder widerrufen · hauau</title>
-  <link rel="icon" href="/favicon.png">
+  <title>hauau</title>
+  <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png?hauau=de54313421dc">
   <link rel="stylesheet" href="/promotion.css">
   <style>
     main { max-width: 36rem; padding: clamp(18px, 4vw, 40px) 20px; }
@@ -13,10 +14,11 @@
     h1 { font-size: clamp(1.45rem, 4vw, 1.8rem); line-height: 1.2; margin: 0; }
     #intro { color: #cbc7d1; margin: .45rem 0 1rem; }
     #choices { display: grid; gap: .65rem; margin: 1rem 0; }
-    .choice { position: relative; padding: .7rem 2.3rem .7rem .9rem; border: 1px solid #524d5b; border-radius: 9px; }
+    .choice { position: relative; padding-block: .7rem; padding-inline: .9rem 2.3rem; border: 1px solid #524d5b; border-radius: 9px; }
     .choice a { color: #f4f2f6; font-weight: 650; text-decoration: none; }
     .choice a::after { position: absolute; inset: 0; content: ""; }
-    .choice::after { content: "›"; position: absolute; right: .9rem; top: 50%; translate: 0 -50%; pointer-events: none; color: #dcb7ff; }
+    .choice::after { content: "›"; position: absolute; inset-inline-end: .9rem; top: 50%; translate: 0 -50%; pointer-events: none; color: #dcb7ff; }
+    [dir=rtl] .choice::after { content: "‹"; }
     .choice:hover, .choice:focus-within { border-color: #dcb7ff; background: #211e27; }
     .choice p, .hint { margin: .15rem 0 0; font-size: .875rem; color: #c2bdc9; }
     fieldset { margin: 0; padding: 0; border: 0; background: none; }
@@ -39,49 +41,57 @@
 <body>
   <main>
     <header>
-      <a href="/">Zurück zu hauau</a>
-      <a id="change" data-route href="/vertrag.html" hidden data-copy="contract.change">Auswahl ändern</a>
-      <a id="another" href="/vertrag.html" hidden data-copy="contract.another">Weiteren Vertrag auswählen</a>
+      <a href="/" data-copy="contract.back"></a>
+      <a id="change" data-route href="/vertrag.html" hidden data-copy="contract.change"></a>
+      <a id="another" href="/vertrag.html" hidden data-copy="contract.another"></a>
     </header>
-    <h1 id="heading" tabindex="-1" data-copy="contract.overview">Was möchtest du tun?</h1>
+    <h1 id="heading" tabindex="-1" data-copy="contract.overview"></h1>
     <p id="intro" hidden></p>
-    <span id="cancel-title" hidden data-copy="contract.cancelTitle">Vertrag kündigen</span>
+    <span id="cancel-title" hidden data-copy="contract.cancelTitle"></span>
     <nav id="choices" aria-labelledby="heading">
       <div class="choice">
-        <a data-route id="kuendigen" href="?aktion=kuendigen" aria-describedby="cancel-info">Verträge hier kündigen</a>
-        <p id="cancel-info" data-copy="contract.cancelInfo">Du beendest einen laufenden Vertrag zum nächstmöglichen oder zu deinem gewünschten Termin.</p>
+        <a data-route id="kuendigen" data-copy="contract.cancelLink" href="?aktion=kuendigen" aria-describedby="cancel-info"></a>
+        <p id="cancel-info" data-copy="contract.cancelInfo"></p>
       </div>
       <div class="choice">
-        <a data-route id="widerrufen" href="?aktion=widerrufen" aria-describedby="withdraw-info">Vertrag widerrufen</a>
-        <p id="withdraw-info" data-copy="contract.withdrawInfo">Du machst einen Vertragsabschluss innerhalb der Widerrufsfrist rückgängig.</p>
+        <a data-route id="widerrufen" data-copy="contract.withdraw" href="?aktion=widerrufen" aria-describedby="withdraw-info"></a>
+        <p id="withdraw-info" data-copy="contract.withdrawInfo"></p>
       </div>
     </nav>
     <form id="declaration" hidden>
       <fieldset id="fields" aria-labelledby="heading">
-        <label>Dein Name<input name="name" required maxlength="150" autocomplete="name"></label>
-        <label><span data-copy="contract.reference">Vertrag oder Bestellung</span>
+        <label><span data-copy="contract.name"></span><input name="name" required maxlength="150" autocomplete="name"></label>
+        <label><span data-copy="contract.reference"></span>
           <input name="contract" required maxlength="300" aria-describedby="contract-hint">
-          <span id="contract-hint" class="hint" data-copy="contract.referenceHint">Zum Beispiel Produktname oder Bestellnummer.</span>
+          <span id="contract-hint" class="hint" data-copy="contract.referenceHint"></span>
         </label>
         <details id="options">
-          <summary><span id="cancel-options" data-copy="contract.cancelOptions">Wunschtermin, Kündigungsart oder E-Mail angeben</span><span id="withdraw-options" data-copy="contract.withdrawOptions">E-Mail für Rückfragen angeben</span></summary>
+          <summary><span id="cancel-options" data-copy="contract.cancelOptions"></span><span id="withdraw-options" data-copy="contract.withdrawOptions"></span></summary>
           <fieldset id="termination" aria-labelledby="cancel-options">
-            <label><span data-copy="contract.date">Wunschtermin (optional)</span><input type="date" name="requestedDate"></label>
-            <label class="check"><input type="checkbox" name="extraordinary">Außerordentliche Kündigung</label>
-            <label>Kündigungsgrund (optional)<input name="reason" maxlength="500"></label>
+            <label><span data-copy="contract.date"></span><input type="date" name="requestedDate"></label>
+            <label class="check"><input type="checkbox" name="extraordinary"><span data-copy="contract.extraordinary"></span></label>
+            <label><span data-copy="contract.reason"></span><input name="reason" maxlength="500"></label>
           </fieldset>
-          <label>E-Mail für Rückfragen (optional)<input name="email" type="email" maxlength="254" autocomplete="email"></label>
+          <label><span data-copy="contract.email"></span><input name="email" type="email" maxlength="254" autocomplete="email"></label>
         </details>
         <input type="hidden" name="receiptChannel" value="browser-file">
-        <p class="hint" data-copy="contract.receiptHint">Nach dem Absenden erhältst du die Eingangsbestätigung als Textdatei.</p>
+        <p class="hint" data-copy="contract.receiptHint"></p>
         <button id="send" type="submit"></button>
       </fieldset>
     </form>
     <p id="status" role="status" aria-live="polite"></p>
-    <div id="receipt" hidden><pre id="contents"></pre><a id="download">Bestätigung speichern</a></div>
-    <noscript>Du kannst deine Erklärung auch per Post oder E-Mail an die Angaben im Impressum senden.</noscript>
-    <footer><a href="/terms.html">AGB</a><a href="/privacy.html">Datenschutz</a><a href="/imprint.html">Impressum</a></footer>
+    <div id="receipt" hidden><pre id="contents"></pre><a id="download" data-copy="contract.download"></a></div>
+    <div hidden>
+      <span data-copy="contract.sendCancel"></span>
+      <span data-copy="contract.sendWithdraw"></span>
+      <span data-copy="contract.receipt"></span>
+      <span data-copy="contract.sending"></span>
+      <span data-copy="contract.success"></span>
+      <span data-copy="contract.failure"></span>
+    </div>
+    <noscript data-copy="contract.noscript"></noscript>
+    <footer><a href="/terms.html" data-copy="campaignShop.terms"></a><a href="/privacy.html" data-copy="campaignShop.privacy"></a><a href="/imprint.html" data-copy="campaignShop.imprint"></a></footer>
   </main>
-  <script src="/vertrag.js?v=2" defer></script>
+  <script type="module" src="/vertrag.js?v=5"></script>
 </body>
 </html>

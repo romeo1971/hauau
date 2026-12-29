@@ -45,13 +45,15 @@ async function fetchText(url) {
             'Accept-Language': 'en-US,en;q=0.9,de;q=0.8',
             Referer: 'https://x.com/',
         },
-        redirect: 'follow',
+        redirect: 'error',
     });
-    return await r.text();
+    return r.ok ? r.text() : '';
 }
-function extractTweetId(u) {
-    const m = u.match(/\/status\/(\d+)/);
-    return m && m[1] ? m[1] : null;
+function postUrl(raw) {
+    if (typeof raw !== 'string')
+        return;
+    const match = raw.trim().match(/^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(\w{1,32}|i\/web)\/status\/(\d+)(?:[/?#].*)?$/i);
+    return match ? { url: 'https://x.com/' + match[1] + '/status/' + match[2], id: match[2] } : undefined;
 }
 function extractThumb(html) {
     const mOg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
@@ -62,36 +64,47 @@ function extractThumb(html) {
         return mTw[1];
     return null;
 }
-async function rehostImageToGCS(srcUrl, key) {
-    var _a, _b;
-    const r = await fetch(srcUrl, {
-        headers: {
-            'User-Agent': UA,
-            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-            Referer: 'https://x.com/',
-        },
-        redirect: 'follow',
-    });
-    if (!r.ok)
-        throw new Error(`fetch image ${r.status}`);
-    const buf = Buffer.from(await r.arrayBuffer());
-    const ct = ((_b = (_a = r.headers) === null || _a === void 0 ? void 0 : _a.get) === null || _b === void 0 ? void 0 : _b.call(_a, 'content-type')) || 'image/jpeg';
-    const bucket = admin.storage().bucket();
-    const file = bucket.file(`social/x/${key}.jpg`);
-    await file.save(buf, {
-        resumable: false,
-        contentType: ct,
-        metadata: { cacheControl: 'public, max-age=31536000, immutable' },
-    });
-    const [signed] = await file.getSignedUrl({ action: 'read', expires: '2099-01-01' });
-    return signed;
+// This compatibility endpoint knows only the public status, never an avatar.
+// Keep the preview at its source. No independent copy or access grant survives.
+function imageUrl(raw, legacy = false) {
+    if (typeof raw !== 'string')
+        return;
+    let url;
+    try {
+        url = new URL(raw.replace(/&amp;/g, '&'));
+    }
+    catch (_a) {
+        return;
+    }
+    if (url.protocol !== 'https:' || url.port || url.username || url.password)
+        return;
+    if (/^(?:pbs|abs|video|ton|p)\.twimg\.com$/.test(url.hostname))
+        return url.href;
+    // An old client can finish displaying a URL it already holds. Storage
+    // itself verifies the existing signature. Never mint or extend one here.
+    if (!legacy || !(url.searchParams.has('Signature') || url.searchParams.has('X-Goog-Signature')))
+        return;
+    const bucket = admin.storage().bucket().name;
+    const path = url.hostname === 'storage.googleapis.com' && url.pathname.startsWith('/' + bucket + '/')
+        ? url.pathname.slice(bucket.length + 1) : url.hostname === bucket + '.storage.googleapis.com' ? url.pathname : '';
+    return /^\/social\/x\/\d+\.jpg$/.test(path) ? url.href : undefined;
 }
 exports.xThumb = (0, https_1.onRequest)({ cors: true, region: 'us-central1', timeoutSeconds: 20 }, async (req, res) => {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.sendStatus(405);
+        return;
+    }
     try {
         // Proxy raw image when ?img=... is provided
-        const img = (req.query.img || '').trim();
-        if (img) {
+        if (req.query.img !== undefined) {
+            const img = imageUrl(req.query.img, true);
+            if (!img) {
+                res.status(400).json({ error: 'invalid image' });
+                return;
+            }
             try {
                 const r = await fetch(img, {
                     headers: {
@@ -99,124 +112,107 @@ exports.xThumb = (0, https_1.onRequest)({ cors: true, region: 'us-central1', tim
                         Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
                         Referer: 'https://x.com/',
                     },
-                    redirect: 'follow',
+                    redirect: 'error',
                 });
                 if (!r.ok) {
                     res.status(r.status || 502).send('bad gateway');
                     return;
                 }
-                const ct = ((_b = (_a = r.headers) === null || _a === void 0 ? void 0 : _a.get) === null || _b === void 0 ? void 0 : _b.call(_a, 'content-type')) || 'image/jpeg';
+                const ct = (_a = r.headers.get('content-type')) === null || _a === void 0 ? void 0 : _a.split(';')[0].trim();
+                if (!ct || !/^image\/(?:jpeg|png|webp|gif|avif|apng)$/i.test(ct)) {
+                    res.sendStatus(415);
+                    return;
+                }
                 res.setHeader('content-type', ct);
                 const buf = Buffer.from(await r.arrayBuffer());
                 res.status(200).send(buf);
                 return;
             }
-            catch (e) {
-                res.status(502).json({ error: (e === null || e === void 0 ? void 0 : e.message) || 'proxy failed' });
+            catch (_e) {
+                res.status(502).json({ error: 'proxy failed' });
                 return;
             }
         }
-        const url = (req.query.url || '').trim();
-        if (!url) {
-            res.status(400).json({ error: 'missing url' });
+        const post = postUrl(req.query.url);
+        if (!post) {
+            res.status(400).json({ error: 'invalid url' });
             return;
         }
+        const { url, id } = post;
         // 0) Unofficial CDN JSON (stabil: liefert photos/video_poster)
         try {
-            const id = extractTweetId(url);
-            if (id) {
-                const cdn = await fetch(`https://cdn.syndication.twimg.com/tweet?id=${encodeURIComponent(id)}`, {
-                    headers: { 'User-Agent': UA, Accept: 'application/json', Referer: 'https://x.com/' },
-                });
-                if (cdn.ok) {
-                    const j = await cdn.json();
-                    let t = null;
-                    let title = (typeof (j === null || j === void 0 ? void 0 : j.text) === 'string' && j.text.trim()) ? j.text.trim() : null;
-                    if (Array.isArray(j === null || j === void 0 ? void 0 : j.photos) && j.photos.length > 0) {
-                        t = ((_c = j.photos[0]) === null || _c === void 0 ? void 0 : _c.url) || null;
-                    }
-                    if (!t && typeof (j === null || j === void 0 ? void 0 : j.video_poster) === 'string' && j.video_poster) {
-                        t = j.video_poster;
-                    }
-                    if (t) {
-                        if (t.includes('&amp;'))
-                            t = t.replace(/&amp;/g, '&');
-                        const hosted = await rehostImageToGCS(t, id);
-                        res.status(200).json({ thumb: hosted, title: title || undefined });
-                        return;
-                    }
+            const cdn = await fetch(`https://cdn.syndication.twimg.com/tweet?id=${encodeURIComponent(id)}`, {
+                headers: { 'User-Agent': UA, Accept: 'application/json', Referer: 'https://x.com/' },
+                redirect: 'error',
+            });
+            if (cdn.ok) {
+                const j = await cdn.json();
+                const title = typeof (j === null || j === void 0 ? void 0 : j.text) === 'string' ? j.text.trim() : undefined;
+                const thumb = (_d = imageUrl((_c = (_b = j === null || j === void 0 ? void 0 : j.photos) === null || _b === void 0 ? void 0 : _b[0]) === null || _c === void 0 ? void 0 : _c.url)) !== null && _d !== void 0 ? _d : imageUrl(j === null || j === void 0 ? void 0 : j.video_poster);
+                if (thumb) {
+                    res.status(200).json({ thumb, title: title || undefined });
+                    return;
                 }
             }
         }
-        catch (_d) { }
+        catch (_f) { }
         // 1) Versuche direkt die Statusseite
         try {
             const html = await fetchText(url);
-            let t = extractThumb(html);
+            const thumb = imageUrl(extractThumb(html));
             const mTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
                 || html.match(/<meta[^>]+name=["']twitter:title["'][^>]+content=["']([^"']+)["']/i)
                 || html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i);
             const title = mTitle && mTitle[1] ? mTitle[1] : null;
-            if (t) {
-                if (t.includes('&amp;'))
-                    t = t.replace(/&amp;/g, '&');
-                const id = extractTweetId(url) || String(Date.now());
-                const hosted = await rehostImageToGCS(t, id);
-                res.status(200).json({ thumb: hosted, title: title || undefined });
+            if (thumb) {
+                res.status(200).json({ thumb, title: title || undefined });
                 return;
             }
         }
-        catch (_e) { }
+        catch (_g) { }
         // 2) publish.oembed (liefert oft nur HTML, aber manchmal Bilder in Cards)
         try {
             const o = await fetch(`https://publish.twitter.com/oembed?url=${encodeURIComponent(url)}`, {
                 headers: { 'User-Agent': UA, Accept: 'application/json' },
+                redirect: 'error',
             });
             if (o.ok) {
                 const j = await o.json();
                 const html = String((j === null || j === void 0 ? void 0 : j.html) || '');
                 // Schätze Bild-URL aus eingebetteten img (falls vorhanden)
                 const mImg = html.match(/<img[^>]+src=["']([^"']+)["']/i);
-                if (mImg && mImg[1]) {
-                    let t = mImg[1];
-                    if (t.includes('&amp;'))
-                        t = t.replace(/&amp;/g, '&');
-                    const id = extractTweetId(url) || String(Date.now());
-                    const hosted = await rehostImageToGCS(t, id);
+                const thumb = imageUrl(mImg === null || mImg === void 0 ? void 0 : mImg[1]);
+                if (thumb) {
                     // Versuch, Titel zu schätzen: entferne Tags aus HTML
                     const txt = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-                    res.status(200).json({ thumb: hosted, title: txt || undefined });
+                    res.status(200).json({ thumb, title: txt || undefined });
                     return;
                 }
             }
         }
-        catch (_f) { }
+        catch (_h) { }
         // 3) Fallback: r.jina.ai statisches HTML
         try {
             const jinaUrl = `https://r.jina.ai/http://${url.replace(/^https?:\/\//, '')}`;
-            const r = await fetch(jinaUrl, { headers: { 'User-Agent': UA, Accept: 'text/html' } });
+            const r = await fetch(jinaUrl, { headers: { 'User-Agent': UA, Accept: 'text/html' }, redirect: 'error' });
             if (r.ok) {
                 const html = await r.text();
-                let t = extractThumb(html);
+                const thumb = imageUrl(extractThumb(html));
                 const mTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
                     || html.match(/<meta[^>]+name=["']twitter:title["'][^>]+content=["']([^"']+)["']/i)
                     || html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i);
                 const title = mTitle && mTitle[1] ? mTitle[1] : null;
-                if (t) {
-                    if (t.includes('&amp;'))
-                        t = t.replace(/&amp;/g, '&');
-                    const id = extractTweetId(url) || String(Date.now());
-                    const hosted = await rehostImageToGCS(t, id);
-                    res.status(200).json({ thumb: hosted, title: title || undefined });
+                if (thumb) {
+                    res.status(200).json({ thumb, title: title || undefined });
                     return;
                 }
             }
         }
-        catch (_g) { }
+        catch (_j) { }
         res.status(404).json({ error: 'thumb not found' });
     }
-    catch (e) {
-        res.status(500).json({ error: (e === null || e === void 0 ? void 0 : e.message) || 'internal error' });
+    catch (_k) {
+        res.status(500).json({ error: 'internal error' });
     }
 });
 //# sourceMappingURL=x_thumb.js.map

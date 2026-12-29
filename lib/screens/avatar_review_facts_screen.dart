@@ -163,6 +163,7 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final strings = context.watch<LocalizationService>();
     return Scaffold(
       appBar: AppBar(
         title: const Text('Faktenfreigabe'),
@@ -311,7 +312,9 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
                                                       ),
                                                 )
                                               : const Icon(Icons.check),
-                                          label: const Text('Freigeben'),
+                                          label: Text(
+                                            strings.t('offer.approve'),
+                                          ),
                                           style: ElevatedButton.styleFrom(
                                             backgroundColor:
                                                 Colors.green.shade600,
@@ -329,7 +332,9 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
                                                   'rejected',
                                                 ),
                                           icon: const Icon(Icons.close),
-                                          label: const Text('Ablehnen'),
+                                          label: Text(
+                                            strings.t('offer.decline'),
+                                          ),
                                           style: ElevatedButton.styleFrom(
                                             backgroundColor:
                                                 Colors.red.shade600,
@@ -349,7 +354,9 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
                                           icon: const Icon(
                                             Icons.delete_outline,
                                           ),
-                                          label: const Text('Löschen'),
+                                          label: Text(
+                                            strings.t('avatars.details.delete'),
+                                          ),
                                           style: ElevatedButton.styleFrom(
                                             backgroundColor:
                                                 Colors.red.shade700,
@@ -383,7 +390,7 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
       child: Row(
         children: [
           Text(
-            context.read<LocalizationService>().t('Status:'),
+            context.read<LocalizationService>().t('facts.status.label'),
             style: const TextStyle(color: Colors.white70),
           ),
           const SizedBox(width: 12),

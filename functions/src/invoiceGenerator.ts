@@ -1,7 +1,7 @@
 import * as functions from 'firebase-functions/v1';
 import PDFDocument from 'pdfkit';
 import * as admin from 'firebase-admin';
-import { invoiceBasis, InvoiceBasis, invoiceXml } from './invoiceBasis';
+import { InvoiceBasis, invoiceXml } from './invoiceBasis';
 import {confirmedTerms} from './purchaseConfirmation';
 import {storageObjectPath} from './mediaDeletion';
 import {mediaKey, validMediaId} from './mediaPricing';
@@ -202,31 +202,31 @@ export async function ensurePurchaseInvoice(userId: string, txId: string) {
   const db = admin.firestore();
   const buyer = db.collection('users').doc(userId);
   const ref = buyer.collection('transactions').doc(txId);
-  const basis = await db.runTransaction(async tx => {
-    const snap = await tx.get(ref), row = snap.data();
-    if (!row) throw new functions.https.HttpsError('not-found', 'Transaktion nicht gefunden');
-    if (!['credit_purchase','media_purchase','credit_spent','credit_earned'].includes(row.type) || row.status !== 'completed' ||
-        (row.type === 'credit_earned' && txId.startsWith('sale_'))) {
-      throw new functions.https.HttpsError('failed-precondition', 'Keine bestätigte Buchung');
-    }
-    if (row.invoiceBasis) return row.invoiceBasis as InvoiceBasis;
-    const existingPath = storageObjectPath(row.invoicePdfUrl, admin.storage().bucket().name);
+  const row = (await ref.get()).data();
+  if (!row) throw new functions.https.HttpsError('not-found', 'Transaktion nicht gefunden');
+  if (!['credit_purchase','media_purchase','credit_spent','credit_earned'].includes(row.type) || row.status !== 'completed' ||
+      (row.type === 'credit_earned' && txId.startsWith('sale_'))) {
+    throw new functions.https.HttpsError('failed-precondition', 'Keine bestätigte Buchung');
+  }
+  const bucket = admin.storage().bucket();
+  const basis = row.invoiceBasis as InvoiceBasis | undefined;
+  if (!basis) {
+    // Neither today's profiles nor historical credit units prove what an old PDF says.
+    // Preserve originals and never attest a matching XML without the booking snapshot.
+    const path = storageObjectPath(row.invoicePdfUrl, bucket.name);
     const prefix = `invoices/${userId}/`;
-    const existingNumber = existingPath?.startsWith(prefix) && existingPath.endsWith('.pdf') ? existingPath.slice(prefix.length, -4) : undefined;
-    const number = row.invoiceNumber || (validMediaId(existingNumber) ? existingNumber : undefined) || 'D-' + mediaKey([userId, txId]).slice(0,24);
-    if (!validMediaId(number)) throw new functions.https.HttpsError('failed-precondition', 'Ungültige Rechnungsnummer');
-    const buyerProfile = await tx.get(buyer);
-    let sellerId = row.sellerId || (row.type === 'credit_earned' ? userId : undefined);
-    if (!sellerId && row.type !== 'credit_purchase' && validMediaId(row.avatarId)) {
-      sellerId = (await tx.get(db.collection('avatars').doc(row.avatarId))).get('userId');
+    const linked = path?.startsWith(prefix) && path.endsWith('.pdf') ? path.slice(prefix.length, -4) : undefined;
+    const number = row.invoiceNumber || linked || 'D-' + mediaKey([userId, txId]).slice(0,24);
+    if (!validMediaId(number) || (linked && linked !== number)) {
+      throw new functions.https.HttpsError('failed-precondition', 'Ungültige Rechnungsnummer');
     }
-    const seller = validMediaId(sellerId) ? await tx.get(db.collection('users').doc(sellerId)) : undefined;
-    const date = row.createdAt?.toMillis?.() ?? (typeof row.createdAt === 'number' ? row.createdAt : snap.createTime!.toMillis());
-    const fixed = invoiceBasis(row, number, date, userId, buyerProfile.data(), seller?.data());
-    tx.update(ref, {invoiceBasis:fixed, invoiceNumber:number});
-    return fixed;
-  });
-  const bucket = admin.storage().bucket(), number = basis.invoiceNumber;
+    const pdf = bucket.file(prefix + number + '.pdf');
+    if (!(await pdf.exists())[0]) {
+      throw new functions.https.HttpsError('failed-precondition', 'Historischer Beleg muss geprüft werden.');
+    }
+    return {invoiceNumber:number, invoicePdfPath:pdf.name, status:'historical_pdf_only'};
+  }
+  const number = basis.invoiceNumber;
   if (!validMediaId(number)) throw new functions.https.HttpsError('failed-precondition', 'Ungültige Rechnungsnummer');
   const base = `invoices/${userId}/${number}`;
   const pdf = bucket.file(base + '.pdf'), xml = bucket.file(base + '.xml');
@@ -249,9 +249,9 @@ export async function ensurePurchaseInvoice(userId: string, txId: string) {
 async function legacyInvoiceUrls(files: Awaited<ReturnType<typeof ensurePurchaseInvoice>>) {
   const bucket = admin.storage().bucket();
   const expires=Date.now()+15*60*1000;
-  const [pdf,xml] = await Promise.all([files.invoicePdfPath,files.invoiceXmlPath].map(path =>
-    bucket.file(path).getSignedUrl({action:'read',expires,version:'v4'})));
-  return {invoicePdfUrl:pdf[0],invoiceXmlUrl:xml[0]};
+  const signed = (path:string) => bucket.file(path).getSignedUrl({action:'read',expires,version:'v4'});
+  const [pdf,xml] = await Promise.all([signed(files.invoicePdfPath),files.invoiceXmlPath && signed(files.invoiceXmlPath)]);
+  return {invoicePdfUrl:pdf[0],...(xml && {invoiceXmlUrl:xml[0]})};
 
 }
 
@@ -265,10 +265,19 @@ export const prepareMediaPurchaseConfirmation = functions.region('us-central1')
     await ensurePurchaseInvoice(context.params.uid, context.params.transactionId);
   });
 
+async function assertInvoiceAccess(uid:string) {
+  if ((await admin.firestore().collection('accountErasures').doc(uid).get()).exists) {
+    throw new functions.https.HttpsError('permission-denied', 'Account unavailable');
+  }
+}
+
 export const ensureInvoiceFiles = functions.region('us-central1').https.onCall(async (data, context) => {
   if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
+  await assertInvoiceAccess(context.auth.uid);
   const files=await ensurePurchaseInvoice(context.auth.uid, data?.transactionId);
-  return data?.format === 'private' ? files : {...files,...await legacyInvoiceUrls(files)};
+  const urls = data?.format === 'private' ? {} : await legacyInvoiceUrls(files);
+  await assertInvoiceAccess(context.auth.uid);
+  return {...files,...urls};
 });
 
 // Older clients supply the invoice number. Resolve it against the owner's ledger.
@@ -276,9 +285,12 @@ export const generateInvoice = functions.region('us-central1').https.onCall(asyn
   const uid = context.auth?.uid;
   if (!uid || uid !== data?.userId) throw new functions.https.HttpsError('permission-denied', 'Falscher Rechnungsinhaber');
   if (!validMediaId(data.invoiceNumber)) throw new functions.https.HttpsError('invalid-argument', 'Ungültige Rechnungsnummer');
+  await assertInvoiceAccess(uid);
   const matches = await admin.firestore().collection('users').doc(uid).collection('transactions')
     .where('invoiceNumber', '==', data.invoiceNumber).limit(2).get();
   if (matches.size !== 1) throw new functions.https.HttpsError('not-found', 'Kein eindeutiger Buchungsbeleg');
   const result = await ensurePurchaseInvoice(uid, matches.docs[0].id);
-  return {url:(await legacyInvoiceUrls(result)).invoicePdfUrl, path:result.invoicePdfPath};
+  const urls = await legacyInvoiceUrls(result);
+  await assertInvoiceAccess(uid);
+  return {url:urls.invoicePdfUrl, path:result.invoicePdfPath};
 });

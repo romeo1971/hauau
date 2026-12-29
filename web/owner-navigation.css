@@ -86,11 +86,13 @@ html.owner-page body {
 .owner-page #ownerSlots .pick-target { border-color: #8ab4f8; }
 .owner-page #ownerSlots .seat-action strong { color: #fff; }
 .owner-page #ownerSlots .clear-slot { color: #8ab4f8; }
-.owner-page #content > :is(article,section), .owner-page #style .block {
+.owner-page :is(#content,#offer-start) > :is(article,section), .owner-page #style .block {
   background: #0a0a0a; border: 1px solid #262626; border-radius: 16px;
 }
-.owner-page #content > :is(article,section) { padding: 16px; }
-.owner-page #content :is(a,button), .owner-page .campaign-footer a { color: #8ab4f8; }
-.owner-page #content button { background: #151515; border-color: #444; border-radius: 10px; }
+.owner-page :is(#content,#offer-start) > :is(article,section) { padding: 16px; }
+.owner-page :is(#content,#offer-start) :is(a,button), .owner-page .campaign-footer a { color: #8ab4f8; }
+.owner-page :is(#content,#offer-start) button { background: #151515; border-color: #444; border-radius: 10px; }
+.owner-page :is(#content,#offer-start) section select { min-width: 0; max-width: 100%; }
+.owner-page #offer-start .campaign-footer { display: flex; }
 .owner-page .creator-toolbar input, .owner-page .creator-toolbar select { max-width: 100%; }
 .owner-page #style .palette-edit { grid-template-columns: minmax(0,1fr); }

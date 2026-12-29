@@ -8,7 +8,10 @@ import 'package:http/http.dart' as http;
 import 'env_service.dart';
 
 class SttService {
-  static Future<String?> transcribeFile(
+  final String avatarId, circleId, revision;
+  const SttService(this.avatarId, this.circleId, this.revision);
+
+  Future<String?> transcribeFile(
     File audioFile, {
     required bool Function() current,
   }) async {
@@ -16,18 +19,18 @@ class SttService {
     return _transcribe(await audioFile.readAsBytes(), 'audio/wav', current);
   }
 
-  static Future<String?> transcribeWebBlob(
+  Future<String?> transcribeWebBlob(
     Uint8List audioBytes, {
     String? filename,
     required bool Function() current,
   }) => _transcribe(audioBytes, 'audio/webm', current);
 
-  static Future<String?> _transcribe(
+  Future<String?> _transcribe(
     Uint8List audio,
     String contentType,
     bool Function() current,
   ) async {
-    if (!current() || audio.isEmpty) return null;
+    if (!current() || audio.isEmpty || avatarId.isEmpty) return null;
     final token = await FirebaseAuth.instance.currentUser?.getIdToken();
     if (token == null || !current()) return null;
     final response = await http
@@ -38,6 +41,9 @@ class SttService {
           headers: {
             'Authorization': 'Bearer $token',
             'Content-Type': contentType,
+            'X-Hauau-Chat': Uri.encodeComponent(
+              jsonEncode([avatarId, circleId, revision]),
+            ),
           },
           body: audio,
         )

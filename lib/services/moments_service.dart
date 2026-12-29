@@ -13,6 +13,51 @@ class MomentsService {
 
   /// Globaler Refresh-Ticker: UI hört darauf und lädt neu
   static final ValueNotifier<int> refreshTicker = ValueNotifier<int>(0);
+  static int _newPurchase = -1;
+  static bool get purchaseAdded => _newPurchase == refreshTicker.value;
+  static String? _momentId;
+  static String? get addedMoment => purchaseAdded ? _momentId : null;
+  // Only the seller's offers change on delivery. Unknown or multi-avatar
+  // changes still invalidate every timeline, including pre-existing views.
+  static const timelineLifetime = Duration(seconds: 30);
+  static int _allTimelines = 0;
+  static final _timelineChanges = <String, (int, DateTime)>{};
+  static int timelineRevision(String avatarId) {
+    if (!purchaseAdded) return refreshTicker.value;
+    final change = _timelineChanges[avatarId];
+    if (change == null) return _allTimelines;
+    // A view first opened just before expiry can reuse this revision for
+    // another full page lifetime. Retire only revisions no view still needs.
+    _timelineChanges[avatarId] = (change.$1, DateTime.now());
+    return change.$1;
+  }
+
+  // A retry can finish delivery of a Moment created by a previous call.
+  static void notifyDelivery(Map row, {String? avatarId}) {
+    final id = row['momentId'];
+    if (id is String && id.isNotEmpty && !id.contains('/')) {
+      notifyPurchase(id, avatarId: avatarId);
+    } else if (row['momentCreated'] == true) {
+      notifyPurchase(null, avatarId: avatarId);
+    }
+  }
+
+  static void notifyPurchase(String? momentId, {String? avatarId}) {
+    final next = refreshTicker.value + 1;
+    if (!purchaseAdded || avatarId == null) {
+      _allTimelines = avatarId == null ? next : refreshTicker.value;
+      _timelineChanges.clear();
+    }
+    if (avatarId != null) {
+      final now = DateTime.now();
+      final cutoff = now.subtract(timelineLifetime);
+      _timelineChanges.removeWhere((_, change) => change.$2.isBefore(cutoff));
+      _timelineChanges[avatarId] = (next, now);
+    }
+    _momentId = momentId;
+    _newPurchase = next;
+    refreshTicker.value = _newPurchase;
+  }
 
   /// Moment Collection für User
   CollectionReference<Map<String, dynamic>> _momentsCol(String userId) {
@@ -163,6 +208,8 @@ class MomentsService {
 /// newest unfinished cursor first so both representations share a chronological page.
 class MomentArchive {
   final String uid;
+  final String? _avatarId;
+  final DocumentReference<Map<String, dynamic>> _owner;
   final bool Function() _authorized;
   final _sources = <_MomentSource>[];
   final _saved = <String, Map<String, dynamic>>{};
@@ -174,12 +221,13 @@ class MomentArchive {
     this.uid,
     String? avatarId, {
     bool Function()? authorized,
-  }) : _authorized =
+  }) : _owner = db.collection('users').doc(uid),
+       _avatarId = avatarId,
+       _authorized =
            authorized ?? (() => FirebaseAuth.instance.currentUser?.uid == uid) {
-    final user = db.collection('users').doc(uid);
     for (final receipt in [false, true]) {
       final field = receipt ? 'purchasedAt' : 'acquiredAt';
-      Query<Map<String, dynamic>> base = user.collection(
+      Query<Map<String, dynamic>> base = _owner.collection(
         receipt ? 'purchased_media' : 'moments',
       );
       if (avatarId != null) base = base.where('avatarId', isEqualTo: avatarId);
@@ -253,6 +301,54 @@ class MomentArchive {
         target[doc.id] = doc.data();
       }
     }
+    _rebuild();
+  }
+
+  // A card return may reach multiple listeners. Share the in-flight lookup
+  // and keep both the current filters and the cursors for older pages.
+  final _deliveries = <String, Future<void>>{};
+  Future<void> refreshPurchases(String? momentId) {
+    if (momentId == null) return _refreshDelivery(null);
+    return _deliveries.putIfAbsent(
+      momentId,
+      () => _refreshDelivery(momentId).whenComplete(() {
+        _deliveries.remove(momentId);
+      }),
+    );
+  }
+
+  Future<void> _refreshDelivery(String? momentId) async {
+    final running = _reading;
+    if (running != null) await running;
+    if (!_authorized()) return;
+    if (momentId != null) {
+      final existing = _saved[momentId];
+      if (existing != null && existing['copyPending'] != true) return;
+      final row = (await _owner.collection('moments').doc(momentId).get())
+          .data();
+      if (!_authorized() ||
+          row == null ||
+          (_avatarId != null && row['avatarId'] != _avatarId)) {
+        return;
+      }
+      _saved[momentId] = row;
+      _rebuild();
+      return;
+    }
+    final latest = await Future.wait(
+      _sources.map((s) => s.query.limit(16).get()),
+    );
+    if (!_authorized()) return;
+    for (var i = 0; i < latest.length; i++) {
+      final target = _sources[i].receipt ? _receipts : _saved;
+      for (final doc in latest[i].docs) {
+        target.putIfAbsent(doc.id, doc.data);
+      }
+    }
+    _rebuild();
+  }
+
+  void _rebuild() {
     final pending = _sources.where((s) => !s.done);
     final cutoff = pending.isEmpty
         ? null

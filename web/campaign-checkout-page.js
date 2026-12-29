@@ -1,4 +1,4 @@
-import {hasCartPrice,pendingBasket,placementKey,restoreCartSelection} from './campaign-cart.js';
+import {hasCartPrice,openCart,pendingBasket,placementKey,restoreCartSelection} from './campaign-cart.js';
 import {showCheckout} from './campaign-checkout.js';
 import {showPaymentDocuments} from './campaign-payment-documents.js';
 import {euroOrder} from './campaign-euro-price.js';
@@ -17,6 +17,10 @@ function rememberReturn(){
   }
 }
 function goBack(){
+  if(preview&&window.frameElement?.dataset.previewCheckout===params.get('preview')){
+    window.frameElement.dispatchEvent(new parent.Event('checkout-return'));
+    return;
+  }
   if(history.state?.checkoutReturn===new URL(returnUrl,location.origin).href&&history.length>1)history.back();
   else location.replace(returnUrl);
 }
@@ -24,9 +28,12 @@ function setNavigation(labels){
   document.documentElement.lang=labels.locale;
   document.documentElement.dir=landingDirection(labels.locale);
   document.title=labels['campaignShop.checkoutTitle']+' · hauau';
+  el('loadFailed').textContent=labels['campaignShop.loadFailed'];
   back.href=returnUrl;back.textContent=labels['campaignShop.backToPage'];
   back.onclick=event=>{if(!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey&&event.button===0){event.preventDefault();goBack();}};
   for(const link of document.querySelectorAll('#checkoutFooter [data-text]'))link.textContent=labels['campaignShop.'+link.dataset.text];
+  const withdrawal=document.querySelector('#checkoutFooter [data-text="withdrawal"]');
+  if(withdrawal)withdrawal.href='/vertrag.html?aktion=widerrufen'+(labels.locale&&labels.locale!=='de'?'&lang='+encodeURIComponent(labels.locale):'');
   const accountBack=el('checkoutAccountBack');
   if(accountBack)accountBack.textContent=labels['campaignShop.checkoutTitle']+' ←';
 }
@@ -53,7 +60,9 @@ async function previewPage(){
     const url=new URL(data.returnUrl,location.href);
     if(url.origin===location.origin&&['/kampagnen-admin.html','/creator-landing.html'].includes(url.pathname))returnUrl=url.href;
   }
-  rememberReturn();
+  if(window.frameElement?.dataset.previewCheckout===params.get('preview')){
+    back.onclick=event=>{event.preventDefault();goBack();};
+  }else rememberReturn();
   const labels=await messages(supportedLandingLocale(data?.locale)||preferredLandingLanguage());
   setNavigation(labels);
   if(!Array.isArray(data?.items)||!data.items.length){inform(labels['campaignShop.emptyCart']);return;}
@@ -92,9 +101,9 @@ async function livePage(){
   const labels=await messages(preferredLandingLanguage(sessionStorage.getItem('hauau.lastShopLocale')));
   setNavigation(labels);
   if(!campaign){inform(labels['campaignShop.emptyCart']);return;}
-  const [{call,login},{cartPayment,quoteCart}]=await Promise.all([import('./promotion-client.js'),import('./campaign-storefront.js')]);
+  const [{call,login,shopProject},{cartPayment,quoteCart}]=await Promise.all([import('./promotion-client.js'),import('./campaign-storefront.js')]);
   const panel=el('checkoutAccount'),form=el('signin'),accountBack=el('checkoutAccountBack');
-  const cartKey='hauau.cart.'+campaign;
+  let cartKey,buyer;
   let turn=0,resume,shownCart;
   function showCart(){
     panel.hidden=true;host.hidden=false;
@@ -102,13 +111,21 @@ async function livePage(){
   accountBack.onclick=()=>{showCart();host.querySelector('input:checked,input,button')?.focus();};
   async function render(user,sessionCurrent,updated=false){
     if(!sessionCurrent())return;
+    if(buyer&&buyer!==user?.uid)sessionStorage.removeItem(cartKey);
+    buyer=user?.uid??null;
+    cartKey=openCart(campaign,shopProject,buyer);
     const version=++turn;
     const current=()=>version===turn&&sessionCurrent();
     resume=async()=>{
-      if(!current())return;
+      if(!current()){
+        // An authentication change can precede its notification on BFCache restore.
+        host.replaceChildren();panel.hidden=true;
+        return;
+      }
+      if(shownCart===sessionStorage.getItem(cartKey)&&!sessionStorage.getItem('hauau.cart.activeBasket.'+campaign))return;
       const next=turn+1;
       try{await render(user,sessionCurrent);}
-      catch(error){if(sessionCurrent()&&turn===next)inform(error.message);}
+      catch{if(sessionCurrent()&&turn===next)inform(labels['campaignShop.loadFailed']);}
     };
     showCart();host.replaceChildren();
     const page=await call('landing',{id:campaign});
@@ -140,19 +157,18 @@ async function livePage(){
         host.hidden=true;panel.hidden=false;form.email.focus();
       },
       onQuote:force=>quoteCart(items,campaign,user?.uid||null,labels,force,active),
-      onPay:(method,group,quote)=>cartPayment(group,campaign,user?.uid||null,labels,active)(method,quote),
+      onPay:(method,group,quote)=>cartPayment(group,campaign,user?.uid||null,labels,active,cartKey)(method,quote),
       onOffersChanged:()=>current()&&render(user,sessionCurrent,true)
     });
   }
   login(render,{registration:true,labels,allowSignOut:false});
   window.addEventListener('pageshow',event=>{
-    if(event.persisted&&(shownCart!==sessionStorage.getItem(cartKey)||sessionStorage.getItem('hauau.cart.activeBasket.'+campaign)))
-      void resume?.();
+    if(event.persisted)void resume?.();
   });
 }
 host.addEventListener('change',event=>{
   if(event.target.matches('input[name=payment]:checked'))history.replaceState({...history.state,checkoutMethod:event.target.value},'');
 });
-(preview?previewPage():livePage()).catch(error=>{
-  back.href=returnUrl;inform(error.message);
+(preview?previewPage():livePage()).catch(()=>{
+  back.href=returnUrl;inform(el('loadFailed').textContent);
 });

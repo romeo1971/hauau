@@ -20,13 +20,53 @@ def isolated_module(name, path, standins):
     return module
 
 
+class LegacyWorkerAccessTest(unittest.TestCase):
+    def test_owner_guard_precedes_provider_and_records_the_destination(self):
+        body = {"user_id": "alice", "avatar_id": "a", "full_text": "Sample"}
+        flask = SimpleNamespace(Flask=lambda _: SimpleNamespace(route=lambda *a, **k: lambda f:f),
+                                jsonify=lambda *a, **k:a[0] if a else k,
+                                request=SimpleNamespace(headers={},get_json=lambda **_:body))
+        token = Mock(return_value={"uid": "alice"})
+        db, tx, network = Mock(), Mock(), Mock()
+        db.transaction.return_value = tx
+        refs = {key:Mock() for key in ("avatars", "accountErasures", "creditPackageOrders")}
+        db.collection.side_effect = lambda name:refs[name]
+        avatar = refs["avatars"].document.return_value
+        account = refs["accountErasures"].document.return_value
+        account.get.return_value.exists = False
+        refs["creditPackageOrders"].document.return_value.get.return_value.to_dict.return_value = {}
+        lock = avatar.collection.return_value.document.return_value
+        lock.get.return_value.to_dict.return_value = {}
+        store = SimpleNamespace(transactional=lambda fn:fn,client=lambda:db,ArrayUnion=list)
+        firebase = SimpleNamespace(get_app=lambda:None, auth=SimpleNamespace(verify_id_token=token), firestore=store)
+        handler = isolated_module("old_worker", "worker_clean/app.py",
+                                  {"requests":network,"firebase_admin":firebase,"flask":flask}).process
+        self.assertEqual(handler()[1],401)
+        flask.request.headers["Authorization"]="Bearer fixture"
+        for profile in ({"userId":"bob"},{"userId":"alice","deleting":True}):
+            avatar.get.return_value.to_dict.return_value=profile
+            self.assertEqual(handler()[1],403)
+        avatar.get.return_value.to_dict.return_value={"userId":"alice"}
+        account.get.return_value.exists=True
+        self.assertEqual(handler()[1],403)
+        token.assert_called_with("fixture",check_revoked=True)
+        tx.set.assert_not_called()
+        network.get.assert_not_called()
+        account.get.return_value.exists=False
+        with patch.dict(os.environ, {"PINECONE_GLOBAL_INDEX":"demo-target","MISTRAL_API_KEY":"","PINECONE_API_KEY":""}):
+            self.assertEqual(handler()[1],500)
+        self.assertEqual(tx.set.call_args.args[1]["removeIndexes"],["demo-target"])
+        tx.delete.assert_not_called()  # The fixture does not own the new claim.
+        network.get.assert_not_called()
+
+
 class MemoryImportTest(unittest.TestCase):
     def setUp(self):
         self.requests = Mock()
         self.importer = isolated_module("memory_import", "gcf_memory_py/memory_import.py", {"requests": self.requests})
         # Transport tests isolate Firestore; the separate emulator test exercises the real ledger.
         self.ledger_type = self.importer.ImportLedger
-        ledger = Mock(key="fixture-source")
+        ledger = Mock(key="fixture-source", index="fixture-index")
         ledger.begin.return_value = (0, "fixture-revision", 0, False)
         self.importer.ImportLedger = Mock(return_value=ledger)
         self.body = dict(user_id="test-owner", avatar_id="test-avatar", full_text="X" * 6000,
@@ -176,6 +216,56 @@ class MemoryImportTest(unittest.TestCase):
     def test_separate_cloud_build_roots_ship_the_same_contract(self):
         self.assertEqual((ROOT / "gcf_memory_py/memory_import.py").read_bytes(),
                          (ROOT / "gcf_memory_worker/memory_import.py").read_bytes())
+        self.assertEqual((ROOT / "gcf_memory_py/owner_access.py").read_bytes(),
+                         (ROOT / "gcf_memory_worker/owner_access.py").read_bytes())
+
+    def test_default_routes_share_work_and_honour_explicit_targets(self):
+        self.importer.ImportLedger = self.ledger_type
+        store, db, tx = Mock(), Mock(), Mock()
+        store.client.return_value = db
+        store.transactional = lambda fn: fn
+        db.transaction.return_value = tx
+        rows = {}
+        def doc(key):
+            ref = Mock(id=key)
+            ref.get.side_effect = lambda **_: SimpleNamespace(to_dict=lambda: rows.get(key, {}).copy())
+            return ref
+        avatar = db.collection.return_value.document.return_value
+        avatar.collection.return_value.document.side_effect = doc
+        tx.update.side_effect = tx.set.side_effect = lambda ref, fields, **_: rows.setdefault(ref.id, {}).update(fields)
+        with patch.dict(sys.modules, {"firebase_admin": SimpleNamespace(firestore=store)}), \
+                patch.object(self.ledger_type, "_epoch", return_value=0):
+            os.environ.pop("PINECONE_INDEX_MODE", None)
+            for worker in (False, True):
+                rows.clear()
+                self.known.clear()
+                self.sizes.clear()
+                self.replies([])
+                post = self.requests.post.side_effect
+                def during(url, **kwargs):
+                    if "input" in kwargs["json"]:
+                        with self.assertRaises(self.importer.ImportPending):
+                            self.importer.import_text(self.body, worker=not worker)
+                    if url.endswith("/vectors/upsert"):
+                        source = kwargs["json"]["vectors"][0]["metadata"]["source_id"]
+                        self.assertEqual(rows[source]["index"], self.requests.get.call_args_list[0].args[0].split("/")[-1])
+                    return post(url, **kwargs)
+                self.requests.get.reset_mock()
+                self.requests.post.side_effect = during
+                first = self.importer.import_text(self.body, worker=worker)
+                published, = [row for row in rows.values() if row.get("revision")]
+                published.pop("index")  # pre-upgrade record with a known target in its key
+                second = self.importer.import_text(self.body, worker=not worker)
+                self.assertEqual(second, {**first, "batches": 0})
+                self.assertEqual(published["index"], first["index_name"])
+                self.assertEqual(self.sizes, [3])
+                self.requests.post.side_effect = post
+                with patch.dict(os.environ, {"PINECONE_INDEX_MODE": "per_avatar" if worker else "global"}):
+                    other = self.importer.import_text(self.body, worker=not worker)
+                self.assertNotEqual(other["index_name"], first["index_name"])
+                self.assertEqual(self.sizes, [3, 3])
+                self.assertEqual({row["index"] for row in rows.values() if row.get("revision")},
+                                 {first["index_name"], other["index_name"]})
 
     @unittest.skipUnless(os.environ.get("FIRESTORE_EMULATOR_HOST", "").startswith("127.0.0.1:"),
                          "requires local Firestore")
@@ -264,6 +354,36 @@ class MemoryImportTest(unittest.TestCase):
             self.assertEqual(self.importer.import_text(self.body, worker=True)["inserted"], 36)
             self.assertEqual(sum(self.sizes), 36)
             self.assertEqual(len(memory.visible_matches(db, uid, aid, list(self.known.values()))), 36)
+
+    @unittest.skipUnless(os.environ.get("FIRESTORE_EMULATOR_HOST", "").startswith("127.0.0.1:"),
+                         "requires local Firestore")
+    def test_explicit_target_change_cannot_inherit_an_interrupted_worker_offset(self):
+        import time
+        from google.auth.credentials import AnonymousCredentials
+        from google.cloud.firestore_v1 import Client
+        db = Client(project="demo-hauau-media", credentials=AnonymousCredentials())
+        self.addCleanup(db.close)
+        avatar = db.collection("avatars").document()
+        avatar.set({"userId":self.body["user_id"]})
+        self.body.update(avatar_id=avatar.id, full_text="X" * 72000)
+        self.importer.ImportLedger = self.ledger_type
+        self.replies([])
+        clock = SimpleNamespace(time=time.time, monotonic=lambda: 100 if len(self.known) >= 32 else 0)
+        with patch("firebase_admin.firestore.client", return_value=db), patch.dict(os.environ, {
+                "PINECONE_INDEX_MODE":"global", "PINECONE_GLOBAL_INDEX":"before"}):
+            with patch.object(self.importer, "time", clock), self.assertRaises(self.importer.ImportPending):
+                self.importer.import_text(self.body, worker=True)
+            partial, = avatar.collection("memorySources").stream()
+            self.assertEqual((partial.get("index"), partial.get("offset")), ("before", 32))
+            os.environ["PINECONE_GLOBAL_INDEX"] = "after"
+            self.known.clear()
+            self.assertEqual(self.importer.import_text(self.body)["inserted"], 36)
+            self.assertEqual(sum(self.sizes), 32 + 36)
+            self.assertEqual(len(self.known), 36)
+            rows = {r.get("index"):r.to_dict() for r in avatar.collection("memorySources").stream()}
+            self.assertEqual(set(rows), {"before", "after"})
+            self.assertNotIn("revision", rows["before"])
+            self.assertNotEqual(rows["after"]["revision"], rows["before"]["staging"])
 
     def test_python_query_rejects_partial_retired_and_mixed_sources(self):
         path = "avatars/test-avatar/texts/diary.txt"

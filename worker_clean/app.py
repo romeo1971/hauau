@@ -1,21 +1,85 @@
 import os
-import json
+import hashlib
+import time
+from uuid import uuid4
+import firebase_admin
+from firebase_admin import auth, firestore
 from flask import Flask, request, jsonify
 import requests
 
 app = Flask(__name__)
+try:
+    firebase_admin.get_app()
+except ValueError:
+    firebase_admin.initialize_app()
+
+
+def claim_import(uid, avatar_id, index, document_id):
+    db = firestore.client()
+    root = db.collection("avatars").document(avatar_id)
+    marker = root.collection("imports").document("worker-" + document_id)
+
+    claim = uuid4().hex
+
+    @firestore.transactional
+    def release(tx):
+        if (marker.get(transaction=tx).to_dict() or {}).get("claim") == claim:
+            tx.delete(marker)
+
+    @firestore.transactional
+    def reserve(tx):
+        now = int(time.time() * 1000)
+        avatar = root.get(transaction=tx).to_dict() or {}
+        if avatar.get("userId") != uid or avatar.get("deleting"):
+            return None, 403
+        if db.collection("accountErasures").document(uid).get(transaction=tx).exists:
+            return None, 403
+        orders = db.collection("creditPackageOrders").document(uid).get(transaction=tx).to_dict() or {}
+        if orders.get("deletionUntil", 0) > now:
+            return None, 403
+        if (marker.get(transaction=tx).to_dict() or {}).get("until", 0) > now:
+            return None, 409
+        # The lease covers the Gunicorn timeout. Keep the destination for
+        # erasure even if a provider accepted a write but the response was lost.
+        tx.set(marker, {"until": now + 300_000, "claim": claim})
+        tx.set(root.collection("memorySources").document("account-documents"),
+               {"uid": uid, "removeIndexes": firestore.ArrayUnion([index])}, merge=True)
+        return lambda: release(db.transaction()), 200
+
+    return reserve(db.transaction())
 
 
 @app.route("/", methods=["POST"])
 def process():
+    authorization = request.headers.get("Authorization", "")
+    if not authorization.startswith("Bearer "):
+        return jsonify(error="Unauthorized"), 401
     try:
-        body = request.get_json(silent=True) or {}
+        claims = auth.verify_id_token(authorization[7:], check_revoked=True)
+    except Exception:
+        return jsonify(error="Unauthorized"), 401
+    release = None
+    try:
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ("user_id", "avatar_id", "full_text")):
+            return jsonify(error="Invalid input"), 400
         user_id = (body.get("user_id") or "").strip()
         avatar_id = (body.get("avatar_id") or "").strip()
         full_text = (body.get("full_text") or "").strip()
         
         if not user_id or not avatar_id or not full_text:
             return jsonify({"error": "missing fields"}), 400
+
+        if claims.get("uid") != user_id or claims.get("firebase", {}).get("sign_in_provider") == "anonymous" or "/" in avatar_id:
+            return jsonify(error="Forbidden"), 403
+        index_name = os.getenv("PINECONE_GLOBAL_INDEX", "sunriza26-avatar-data")
+        source = body.get("source", "app")
+        if not isinstance(source, str):
+            return jsonify(error="Invalid input"), 400
+        doc_id = hashlib.sha256((source + "\x00" + full_text).encode()).hexdigest()
+        release, status = claim_import(user_id, avatar_id, index_name, doc_id)
+        if not release:
+            return jsonify(error="Import unavailable"), status
 
         # Simple chunking (max 3000 chars per chunk)
         chunks = []
@@ -30,8 +94,6 @@ def process():
         if not MISTRAL_KEY or not PINECONE_KEY:
             return jsonify({"error": "API keys missing"}), 500
 
-        # Get Pinecone host (Bestand: sunriza26-avatar-data; via Env übersteuerbar)
-        index_name = os.getenv("PINECONE_GLOBAL_INDEX", "sunriza26-avatar-data")
         namespace = f"{user_id}_{avatar_id}"
         host_resp = requests.get(
             f"https://api.pinecone.io/indexes/{index_name}",
@@ -45,8 +107,7 @@ def process():
         if not host:
             return jsonify({"error": "no pinecone host"}), 500
 
-        doc_id = str(int(__import__('time').time() * 1000))
-        created_at = int(__import__('time').time() * 1000)
+        created_at = int(time.time() * 1000)
         total = 0
 
         # Process in small batches
@@ -66,7 +127,7 @@ def process():
                 timeout=30
             )
             if emb_resp.status_code != 200:
-                return jsonify({"error": f"OpenAI failed: {emb_resp.text}"}), 500
+                return jsonify({"error": "Embedding unavailable"}), 500
             
             emb_data = emb_resp.json()
             
@@ -84,6 +145,7 @@ def process():
                     "id": f"{avatar_id}-{doc_id}-{chunk['index']}",
                     "values": vec,
                     "metadata": {
+                        "text": chunk["text"],
                         "user_id": user_id,
                         "avatar_id": avatar_id,
                         "chunk_index": chunk["index"],
@@ -103,7 +165,7 @@ def process():
                 timeout=30
             )
             if up_resp.status_code != 200:
-                return jsonify({"error": f"Pinecone upsert failed: {up_resp.text}"}), 500
+                return jsonify({"error": "Import failed"}), 500
             
             total += len(vectors)
             # Clear memory
@@ -111,10 +173,11 @@ def process():
 
         return jsonify({"ok": True, "inserted": total, "namespace": namespace}), 200
 
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        return jsonify(error="Import failed"), 500
+    finally:
+        if release is not None:
+            release()
 
 
 if __name__ == "__main__":

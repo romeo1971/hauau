@@ -94,7 +94,7 @@ def _chat_sources(db, uid, aid, matches):
     return content
 
 
-def visible_matches(db, uid, avatar_id, matches, *, include_chat=False):
+def visible_matches(db, uid, avatar_id, matches, *, include_chat=False, origins=None):
     avatar = db.collection("avatars").document(avatar_id)
     sources = avatar.collection("memorySources")
     ids = set()
@@ -152,6 +152,8 @@ def visible_matches(db, uid, avatar_id, matches, *, include_chat=False):
             state = states.get(meta["source_id"], {})
             if not (state.get("uid") == uid and isinstance(meta.get("revision"), str)
                     and state.get("revision") == meta["revision"] and not state.get("revoked")):
+                continue
+            if state.get("index") and origins is not None and origins[i] != state["index"]:
                 continue
         if (not meta.get("source_id") or meta.get("legacy_mixed")) and legacy_file(meta) and states.get("legacy", {}).get("suppressMixed"):
             continue

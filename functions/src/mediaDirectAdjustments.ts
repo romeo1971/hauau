@@ -3,11 +3,12 @@ import type Stripe from 'stripe';
 import {allocatedFeeBreakdown,DirectFeeReservation,DirectFeeSettlement,foreignSaleFees,refundApplicationFeeTo,roundedSaleFees} from './mediaDirectFees';
 import {allocateBasketUnits,basketGroupFees,initialBasketProgress} from './mediaBasketAmounts';
 import {fxFeeBasis} from './mediaReferenceRates';
+import {revokeCheckoutOriginal} from './libraryDelivery';
 import {splitCartAmount} from './campaignCartAmounts';
 
 type Ref=FirebaseFirestore.DocumentReference;
 const idOf=(v:string|{id:string}|null)=>typeof v==='string'?v:v?.id;
-type Source={id:string;terminalLoss:number;rows:Stripe.BalanceTransaction[]};
+type Source={id:string;terminalLoss:number;rows:Stripe.BalanceTransaction[];refund?:boolean};
 
 async function directSource(stripe:Stripe,chargeId:string,account:string,object:Stripe.Refund|Stripe.Dispute):Promise<Source>{
   const scope={stripeAccount:account};
@@ -21,16 +22,50 @@ async function directSource(stripe:Stripe,chargeId:string,account:string,object:
   if(refund.status==='succeeded'&&!refund.balance_transaction||refund.status==='failed'&&refund.balance_transaction&&!refund.failure_balance_transaction)
     throw Error('Awaiting direct refund balance transaction');
   const rows=[refund.balance_transaction,refund.failure_balance_transaction].filter((r):r is Stripe.BalanceTransaction=>!!r&&typeof r==='object');
-  return {id:refund.id,terminalLoss:refund.status==='succeeded'?refund.amount:0,rows};
+  return {id:refund.id,terminalLoss:refund.status==='succeeded'?refund.amount:0,rows,refund:true};
 }
 
 // Register immutable Stripe balance movements independently of webhook order. Only confirmed
 // refunds and lost disputes reduce the commission. A temporary dispute hold can be reinstated.
 async function recordSource(route:Ref,source:Source,s:DirectFeeSettlement) {
   const receipts=route.collection('directMovements'),unique=[...new Map(source.rows.map(r=>[r.id,r])).values()];
-  await route.firestore.runTransaction(async tx=>{
+  const withdrawn=await route.firestore.runTransaction(async tx=>{
+    let copy:{uid:string;session:string;key:string}|undefined;
     const sourceRef=route.collection('directSources').doc(source.id);
     const [order,priorSource,...existing]=await tx.getAll(route,sourceRef,...unique.map(r=>receipts.doc(r.id)));
+    const terminal=Math.max(source.terminalLoss,priorSource.get('lossMinor')||0);
+    const lossMinor=(order.get('directLossMinor')||0)+terminal-(priorSource.get('lossMinor')||0);
+    // A lost dispute can reduce commission but is not proof of a refund.
+    // Read every necessary document before recording any movements.
+    if(source.refund && source.terminalLoss>0 && lossMinor>=s.chargeMinor && s.chargeMinor>0 && s.lines[0]?.orderKey){
+      let refunded=source.terminalLoss;
+      if(refunded<s.chargeMinor){
+        const previous=await tx.get(route.collection('directSources'));
+        for(const row of previous.docs){
+          if(row.id!==source.id && (row.get('refund')===true || row.id.startsWith('re_')))refunded+=row.get('lossMinor')||0;
+        }
+      }
+      if(refunded===s.chargeMinor){
+        const cart=!!order.get('cartLines');
+        const ref=route.firestore.collection(cart?'campaignMediaOrders':'mediaCheckoutOrders').doc(s.lines[0].orderKey);
+        const purchase=await tx.get(ref);
+        if(purchase.exists&&purchase.get('stripeAccount')===order.get('stripeAccount')){
+          if(cart){
+            // A separately free item is independent of the refunded charge.
+            const lines=purchase.get('lines') as {unit:number;bundle?:{index:number}}[];
+            const revoked=new Set<number>(purchase.get('revokedFileIndexes')??[]);
+            lines.forEach((line,i)=>{
+              if(line.unit>0 || line.bundle && lines[i-line.bundle.index]?.unit>0)revoked.add(i);
+            });
+            tx.update(ref,{revokedFileIndexes:[...revoked].sort((a,b)=>a-b)});
+          }else if(purchase.get('sessionId')===order.get('saleId')){
+            tx.update(ref,{buyerAccessRevoked:true});
+            if(purchase.get('userId')&&!purchase.get('musicLicense'))
+              copy={uid:purchase.get('userId'),session:order.get('saleId'),key:ref.id};
+          }
+        }
+      }
+    }
     let grossChange=order.get('directGrossChange')||0,extraProvider=order.get('directProviderChange')||0;
     for(let i=0;i<unique.length;i++){
       if(existing[i].exists)continue;
@@ -42,13 +77,13 @@ async function recordSource(route:Ref,source:Source,s:DirectFeeSettlement) {
       tx.create(receipts.doc(row.id),{source:source.id,amount:row.amount,providerFee:provider,currency:row.currency,
         euroCentsPerUnit:factor,valuation:row.currency==='eur'?'stripe_eur_balance':'original_executed_exchange',type:row.type});
     }
-    const terminal=Math.max(source.terminalLoss,priorSource.get('lossMinor')||0);
-    const lossMinor=(order.get('directLossMinor')||0)+terminal-(priorSource.get('lossMinor')||0);
-    if(unique.every((_,i)=>existing[i].exists)&&priorSource.exists&&terminal===priorSource.get('lossMinor'))return;
-    tx.set(sourceRef,{lossMinor:terminal});
+    if(unique.every((_,i)=>existing[i].exists)&&priorSource.exists&&terminal===priorSource.get('lossMinor'))return copy;
+    tx.set(sourceRef,{lossMinor:terminal,refund:source.refund===true});
     tx.update(route,{directLossMinor:lossMinor,directGrossChange:grossChange,directProviderChange:extraProvider,
       directRevision:(order.get('directRevision')||0)+1});
+    return copy;
   });
+  if(withdrawn)await revokeCheckoutOriginal(withdrawn.uid,withdrawn.session,withdrawn.key);
 }
 
 type AdjustmentPlan={commissionMinor:number;basis:number;loss:number;revision:number};

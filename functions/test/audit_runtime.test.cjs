@@ -102,7 +102,7 @@ test('maintenance uses verified admin claims and resumes weekly work without rep
   assert.ok(second.updateTime.isEqual((await state.get()).updateTime));
   await advanceWeeklyMediaMaintenance.run({after:second});
   assert.equal((await state.get()).get('done'),true);
-  assert.equal((await image.get()).get('thumbUrl'),'image');
+  assert.equal((await image.get()).get('thumbUrl'),undefined,'never substitute an unverifiable original for a thumbnail');
   const retry = state.collection('retries').doc('00');
   const attempt = await retry.get();
   assert.equal(attempt.exists,true);

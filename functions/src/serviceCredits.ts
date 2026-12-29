@@ -1,11 +1,25 @@
 import {walletAmount, normalizeWallet} from './centWallet';
-import {debitWallet, earnedBalance, refundServiceFunds} from './marketWallet';
+import {debitWallet, earnedBalance, serviceRefundPosting} from './marketWallet';
 import {liveVoiceChat} from './chatCapabilities';
 import {accountDeletionPending} from './stripeAccountOwner';
 import * as admin from 'firebase-admin';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 
 export const liveAvatarCost = 250;
+
+// bitHuman selects the rendering model when LiveKit opens AvatarSession.
+// The agent generation API only receives the source media and prompt.
+export const isLiveAvatarModel = (value:unknown):value is 'essence'|'expression' =>
+  value === 'essence' || value === 'expression';
+
+export function livePlaybackModel(selected:unknown, readyModels:unknown[]) {
+  if (!readyModels.length) return undefined;
+  const recorded = new Set(readyModels.filter(value => value != null));
+  // Legacy receipts can lack a model. Prefer a single recorded choice over
+  // the SDK default whenever the old profile has no model of its own.
+  const model = selected ?? (recorded.size === 0 ? 'essence' : recorded.size === 1 ? [...recorded][0] : undefined);
+  return isLiveAvatarModel(model) && (!recorded.size || recorded.has(model)) ? model : undefined;
+}
 
 export function generationRef(uid: string, id: unknown) {
   if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
@@ -50,11 +64,12 @@ export async function refundLiveAvatar(tx: FirebaseFirestore.Transaction,
   const amount=debit.get('creditUnit')==='cent'?debit.get('credits'):debit.get('credits')*10;
   const refund = user.collection('transactions').doc();
   const now = admin.firestore.FieldValue.serverTimestamp();
-  tx.create(refund, {type:'service_refund', userId:uid, service:'liveAvatar', credits:amount,creditUnit:'cent',
+  const {changes,debtOffsetCents}=serviceRefundPosting(profile,amount,debit.get('earnedUsed')??0);
+  tx.create(refund, {type:'service_refund', userId:uid, service:'liveAvatar', credits:amount,creditUnit:'cent',debtOffsetCents,
     avatarId:receipt.get('avatarId'), generationRequestId:receipt.id, originalTransactionId:debitId,
     status:'completed', createdAt:now, reason});
   tx.update(debit.ref, {status:'refunded', refundTransactionId:refund.id});
-  tx.update(user, refundServiceFunds(profile, amount, debit.get('earnedUsed') ?? 0));
+  tx.update(user,changes);
   tx.update(receipt.ref, {state:'refunded', refundTransactionId:refund.id, refundedAt:now, reason});
   return {status:'refunded'};
 }
@@ -107,6 +122,9 @@ export const spendServiceCredits = onCall({ region: 'us-central1' }, async (req)
           throw new HttpsError('already-exists', 'This payment belongs to a different request.');
         }
         return { ok: true, remaining: previous.get('remaining') };
+      }
+      if (!isLiveAvatarModel(metadata.model)) {
+        throw new HttpsError('invalid-argument', 'Invalid live avatar model.');
       }
     } else if (await accountDeletionPending(tx, uid)) {
       throw new HttpsError('failed-precondition', 'Account unavailable.');

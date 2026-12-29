@@ -7,15 +7,16 @@ export const scenes = {
 export const roles = ['surface','panel','text','accent','glow','edge'];
 export const initialColors = ['#15091f','#100817','#ffffff','#ff009f','#ffb000','#e72bd4'];
 export const defaultLead='Exklusive Medien mit', defaultAccent='Geschichte, Stimme und Herz.';
-export function sceneUrl(look) {
-  return look?.background || 'campaign-art/'+(scenes[look?.scene]||scenes.coast)[1];
+export function sceneUrl(look,landscape=false) {
+  if(landscape&&look?.landscapeBackground)return look.landscapeBackground;
+  return look?.background||look?.landscapeBackground||'campaign-art/'+(scenes[look?.scene]||scenes.coast)[1];
 }
 export function sceneFor(preset) {
   const art=Object.keys(scenes).find(key=>'campaign-art/'+scenes[key][1]===preset?.art);
   if(art)return art;
   const choices={pop:['blossoms','pop','coast'],hiphop:['city','studio','coast'],electronic:['studio','city','pop'],
     rock:['forest','city','countryside'],jazz:['countryside','coast','blossoms'],classical:['coast','forest','blossoms']};
-  return choices[preset?.genre?.id]?.[['sleeve','poster','notes'].indexOf(preset?.format)]||'coast';
+  return choices[preset?.genre?.family||preset?.genre?.id]?.[['sleeve','poster','notes'].indexOf(preset?.format)]||'coast';
 }
 const hex=rgb=>'#'+rgb.map(n=>Math.round(n).toString(16).padStart(2,'0')).join('');
 const rgb=color=>[1,3,5].map(i=>parseInt(color.slice(i,i+2),16));
@@ -68,15 +69,82 @@ export function analyzeScene(source) {
   if(!source.startsWith('data:')){analyzed.set(source,task);task.catch(()=>analyzed.delete(source));}
   return task;
 }
+const isColor=value=>typeof value==='string'&&/^#[a-f0-9]{6}$/i.test(value);
+const isOffset=value=>Number.isInteger(value)&&Math.abs(value)<=100;
+export function validCopyColor(key,value){
+  return /^(lead|accent|accentEnd|subline)$/.test(key)?isColor(value):
+    /^(lead|accent|subline)Lightness$/.test(key)&&isOffset(value);
+}
+// Scale RGB around the HSL midpoint. This changes only lightness and never
+// rounds a previous step back into the source. Keep tinted stops away from B/W.
+function tone(source,offset){
+  if(!offset)return source;
+  const c=rgb(source),low=Math.min(...c),high=Math.max(...c),mid=(low+high)/2;
+  const edge=low===high?0:Math.min(10,mid,255-mid);
+  const target=Math.max(edge,Math.min(255-edge,mid+offset*255/100));
+  const scale=low===high?0:Math.min(target,255-target)/Math.min(mid,255-mid);
+  return hex(c.map(channel=>target+(channel-mid)*scale));
+}
+export function copySources(element,palette,key){
+  if(isColor(palette?.[key]))return key==='accent'&&isColor(palette.accentEnd)?[palette.accent,palette.accentEnd]:[palette[key]];
+  const roles=key==='accent'?['accent','glow']:['text'];
+  return roles.map(role=>element.style.getPropertyValue('--shop-'+role));
+}
+export function copyTones(element,palette,key){
+  const delta=palette?.[key+'Lightness'];
+  return copySources(element,palette,key).map(color=>tone(color,isOffset(delta)?delta:0));
+}
+// A suggestion is one lightness step, just like the manual buttons. Compare
+// both gradient endpoints over the least readable fifth of the sampled area.
+export function textTone(sources,offset,pixels,direction){
+  const step=5;
+  function move(sign){
+    const next=Math.max(-100,Math.min(100,offset+sign*step));
+    return sources.some(c=>tone(c,next)!==tone(c,offset))?next:offset;
+  }
+  if(direction)return move(direction);
+  const samples=[];
+  for(let i=0;i<pixels.length;i+=4)samples.push(light([pixels[i],pixels[i+1],pixels[i+2]])+.05);
+  function contrast(delta){
+    return Math.min(...sources.map(source=>{
+      const level=light(rgb(tone(source,delta)))+.05;
+      const ratios=samples.map(l=>Math.max(level,l)/Math.min(level,l)).sort((a,b)=>a-b);
+      return ratios[Math.floor(ratios.length*.2)];
+    }));
+  }
+  // Find the best direction over the full range. Two similar dark colours
+  // can favour going darker locally even when light text is more legible.
+  let best=contrast(offset),towards=0;
+  for(let delta=-100;delta<=100;delta+=step){
+    const score=contrast(delta);
+    if(score>best){best=score;towards=Math.sign(delta-offset);}
+  }
+  return towards?move(towards):offset;
+}
+export function paintCopyColors(element,textColors,landscapeTextColors) {
+  for(const [prefix,palette] of [['--shop-copy-',textColors],['--shop-wide-copy-',landscapeTextColors]]){
+    const set=(key,value)=>{
+      if(value)element.style.setProperty(prefix+key,value);
+      else element.style.removeProperty(prefix+key);
+    };
+    for(const key of ['lead','accent','subline']){
+      const [first,last]=copyTones(element,palette,key);
+      const custom=isColor(palette?.[key])||!!palette?.[key+'Lightness'];
+      set(key,custom&&!last?first:null);
+      if(key==='accent'){
+        set('start',last&&custom?first:null);
+        set('end',last&&custom?last:null);
+      }
+    }
+  }
+  element.classList.toggle('split-copy',!!landscapeTextColors);
+  element.classList.toggle('custom-wide-accent',!!element.style.getPropertyValue('--shop-wide-copy-accent'));
+  element.classList.toggle('custom-copy-accent',!!element.style.getPropertyValue('--shop-copy-accent'));
+}
 const openViewers=new WeakMap();
 export function paintLook(element,look,colors=look?.colors||initialColors) {
   roles.forEach((key,index)=>element.style.setProperty('--shop-'+key,colors[index]));
-  for(const key of ['lead','accent','subline']){
-    const value=look?.textColors?.[key],property='--shop-copy-'+key;
-    if(/^#[a-f0-9]{6}$/i.test(value))element.style.setProperty(property,value);
-    else element.style.removeProperty(property);
-  }
-  element.classList.toggle('custom-copy-accent',!!element.style.getPropertyValue('--shop-copy-accent'));
+  paintCopyColors(element,look?.textColors,look?.landscapeTextColors);
   element.classList.toggle('aurora-sunset-lights',sceneUrl(look)===sceneUrl()&&[3,4,5].every(i=>colors[i].toLowerCase()===initialColors[i]));
   const endpoints=[colors[3],colors[4]].map(c=>light(rgb(c)));
   const darkContrast=(Math.min(...endpoints)+.05)/.05;
@@ -101,7 +169,7 @@ export function styleMediaDialog(dialog,trigger){
 function applyViewerPalette(dialog,shop){
   dialog.classList.toggle('aurora-viewer',!!shop);
   dialog.classList.toggle('aurora-sunset-lights',!!shop?.classList.contains('aurora-sunset-lights'));
-  for(const key of [...roles,'button-text','scene']){
+  for(const key of [...roles,'button-text','scene','wide-scene']){
     const property='--shop-'+key;
     if(shop)dialog.style.setProperty(property,shop.style.getPropertyValue(property));
     else dialog.style.removeProperty(property);
@@ -109,19 +177,21 @@ function applyViewerPalette(dialog,shop){
   if(shop){dialog.lang=shop.lang;dialog.dir=shop.dir;}
   else{dialog.removeAttribute('lang');dialog.removeAttribute('dir');}
 }
-export async function imageDerivative(file) {
+export async function imageDerivative(file,poster=false,onSize) {
   const url=URL.createObjectURL(file);
   try{
     const img=new Image();img.src=url;await img.decode();
-    let scale=Math.min(1,1400/Math.max(img.naturalWidth,img.naturalHeight));
-    // Bound the size of the background stored with the design.
+    onSize?.(img.naturalWidth,img.naturalHeight);
+    let scale=Math.min(1,(poster?640:1400)/Math.max(img.naturalWidth,img.naturalHeight));
+    // Bound the size of artwork stored with the design, including up to four posters.
     while(scale>0){
       const canvas=document.createElement('canvas');
       canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
       canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
-      const data=canvas.toDataURL('image/webp',.83);
-      if(!data.startsWith('data:image/webp;base64,'))throw Error('format');
-      if(data.length<=180000)return data;
+      const format=poster?'image/jpeg':'image/webp';
+      const data=canvas.toDataURL(format,.83);
+      if(!data.startsWith('data:'+format+';base64,'))throw Error('format');
+      if(data.length<=(poster?100000:180000))return data;
       scale*=.8;
     }
   }finally{URL.revokeObjectURL(url);}

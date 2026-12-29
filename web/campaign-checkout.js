@@ -155,14 +155,20 @@ export function showCheckout(host,items,labels,{signedIn=false,onSignIn,onQuote,
       feedback.textContent='';
     }
     catch(error){
-      feedback.textContent=error.message;
       const reason=error.details?.reason;
+      feedback.textContent=reason==='credit_sale_unavailable'?
+        t('creditsUnavailable')||t('unavailable')||error.message:error.message;
       if(reason==='quote_expired'||reason==='quote_changed'){check.checked=false;await loadQuote(true);}
       else if(onOffersChanged&&staleOffers(error)){
         check.checked=false;await onOffersChanged();
       }
     }
-    finally{busy=false;form.inert=false;refresh();}
+    finally{
+      busy=false;form.inert=false;
+      // The one-shot expiry callback may have fired while payment was pending.
+      if(active()&&onQuote&&quote&&quote.expiresAt<=Date.now())await loadQuote(true);
+      else refresh();
+    }
   };
   refresh();
   if(onQuote&&canPayByCard)loadQuote();

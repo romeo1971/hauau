@@ -52,6 +52,14 @@ test('one transactional email per order, frozen recipient, retried transport, an
   const cardAddress=await queue({...cart,contractSnapshot:purchaseContract()},'card-buyer@example.invalid');
   await deliverConfirmation(cardAddress,transport);assert.equal(sent.get(cardAddress.id).to,'card-buyer@example.invalid');
   const uncertain=await queue(cart);await uncertain.update({firstDispatchAt:paidAt-86400000});
+  const missing=await queue({...cart,uid:null,contractSnapshot:purchaseContract()});
+  await deliverConfirmation(missing,transport);
+  assert.equal((await missing.get()).get('state'),'pending');
+  await missing.update({preparationStartedAt:paidAt-86400000,nextAttemptAt:0});
+  await deliverConfirmation(missing,transport);
+  assert.equal((await missing.get()).get('reason'),'preparation_failed');
+  assert.equal((await missing.get()).get('nextAttemptAt'),undefined);
+  assert.equal(sent.has(missing.id),false);
   await deliverConfirmation(uncertain,transport);assert.equal((await uncertain.get()).get('state'),'review');assert.equal(sent.has(uncertain.id),false);
   const unpaid=await queue({...cart,total:0});assert.equal((await unpaid.get()).exists,false);
   const simulated=await queue(cart);await deliverConfirmation(simulated);
@@ -83,8 +91,15 @@ test('one transactional email per order, frozen recipient, retried transport, an
   const second=await campaignFile(buyer,{...args,action:'begin'});
   await campaignFile(buyer,finish);
   assert.equal((await moment.get()).get('downloadCount'),3);
+  assert.equal(Buffer.from(second.recoveryKey,'base64').length,32);
   for(const offset of [0,second.chunkSize])await campaignFile(buyer,{...args,action:'chunk',attempt:second.attempt,offset});
-  await campaignFile(buyer,{...finish,attempt:second.attempt});
+  const finalAck={...finish,attempt:second.attempt};
+  await campaignFile(buyer,finalAck); // simulate loss after the commit
+  assert.equal((await campaignFile(buyer,finalAck)).recoveryKey,second.recoveryKey);
+  const deleting=db.doc('accountErasures/'+buyer);
+  await deleting.set({phase:'authentication'});
+  await assert.rejects(campaignFile(buyer,finalAck));
+  await deleting.delete();
   assert.equal((await receipt.get()).get('downloadCount'),4);
   await assert.rejects(campaignFile(buyer,{...args,action:'begin'}),/Downloadlimit/);
   const receipts=await db.doc('mediaLibraryDeliveries/'+order+'/downloads/0').collection('receipts').get();

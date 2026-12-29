@@ -203,7 +203,10 @@ test('Standard onboarding only sends the verified email, retries once and preser
   assert.equal((await pending.get()).get('stripeDirectChargeAccountId'),replacement.accountId);
 });
 
-test('gift, administrative debit and holds are auditable and exactly once',async ()=>{
+test('gift, administrative debit and holds are auditable and exactly once',async t=>{
+  t.mock.method(require('../lib/campaignCatalog'),'campaignRole',async (uid,tx)=>{
+    assert.ok(tx);return uid==='principal'?'principal':'none';
+  });
   const db=admin.firestore(),user=db.collection('users').doc(),email='wallet@example.test';
   await user.set({credits:0});
   const auth={getUserByEmail:async()=>({uid:user.id})};
@@ -212,6 +215,19 @@ test('gift, administrative debit and holds are auditable and exactly once',async
   assert.equal((await normalizeWallet(user)).credits,1000);
   assert.equal((await user.get()).get('credits'),1000);
   assert.equal((await user.collection('transactions').get()).size,1);
+  for(const [path,value] of [['creditPackageOrders/',{deletionUntil:Date.now()+60000}],['accountErasures/',{phase:'authentication'}]]){
+    const guard=db.doc(path+user.id);
+    await guard.set(value);
+    await grantCreditGift(db,auth,'principal',input); // an existing receipt can still be replayed
+    for(const change of [{credits:1},{action:'premium',credits:0,months:1},{action:'debit',credits:10,reason:'Korrektur'},
+      {action:'freeze',credits:0,reason:'test'},{action:'holdPayout',credits:0,reason:'test'}]){
+      const id=randomUUID();
+      await assert.rejects(grantCreditGift(db,auth,'principal',{email,id,...change}),{code:'failed-precondition'});
+      assert.equal((await db.doc('adminCreditGifts/'+id).get()).exists,false);
+    }
+    assert.equal((await user.get()).get('credits'),1000);
+    await guard.delete();
+  }
   const debit={email,id:randomUUID(),action:'debit',credits:100,reason:'Korrektur'};
   await grantCreditGift(db,auth,'principal',debit);
   await grantCreditGift(db,auth,'principal',debit);

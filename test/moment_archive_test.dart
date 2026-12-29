@@ -20,7 +20,17 @@ class _Store extends Fake implements FirebaseFirestore {
 
 class _User extends Fake implements DocumentReference<Row> {
   final _Store store;
-  _User(this.store);
+  @override
+  final String path;
+  @override
+  final String id;
+  _User(this.store, this.path, this.id);
+  @override
+  Future<DocumentSnapshot<Row>> get([GetOptions? options]) async {
+    store.reads.add(1);
+    return store.data[path]!.singleWhere((doc) => doc.id == id);
+  }
+
   @override
   CollectionReference<Row> collection(String path) => _Query(store, path);
 }
@@ -57,7 +67,7 @@ class _Query extends Fake implements CollectionReference<Row> {
     this.size,
   });
   @override
-  DocumentReference<Row> doc([String? id]) => _User(store);
+  DocumentReference<Row> doc([String? id]) => _User(store, path, id!);
   @override
   dynamic noSuchMethod(Invocation invocation) {
     final args = invocation.positionalArguments;
@@ -116,6 +126,80 @@ class _Query extends Fake implements CollectionReference<Row> {
 }
 
 void main() {
+  test(
+    'a delivered retry and simultaneous card signals preserve older pages and the avatar filter',
+    () async {
+      final store = _Store();
+      store.data['moments'] = [
+        for (var i = 1; i <= 38; i++)
+          _Doc('old$i', {'acquiredAt': i, 'avatarId': 'a', 'type': 'audio'}),
+      ];
+      store.data['purchased_media'] = [];
+      final archive = MomentArchive(
+        store,
+        'buyer',
+        'a',
+        authorized: () => true,
+      );
+      await archive.advance();
+      await archive.advance();
+      final before = archive.rows.map((r) => r['id']).toList();
+      expect(before.length, greaterThan(16));
+      store.reads.clear();
+      store.data['moments']!.addAll([
+        _Doc('new', {'acquiredAt': 42, 'type': 'audio', 'avatarId': 'a'}),
+        _Doc('other', {'acquiredAt': 43, 'type': 'audio', 'avatarId': 'b'}),
+      ]);
+      final pending = <Future<void>>[];
+      void receive() =>
+          pending.add(archive.refreshPurchases(MomentsService.addedMoment));
+      MomentsService.refreshTicker.addListener(receive);
+      addTearDown(() => MomentsService.refreshTicker.removeListener(receive));
+      MomentsService.notifyDelivery({
+        'momentCreated': false,
+        'momentId': 'new',
+      });
+      expect(pending, hasLength(1));
+      MomentsService.notifyPurchase('new');
+      await Future.wait(pending);
+      await archive.refreshPurchases('new');
+      expect(store.reads, [1]);
+      await archive.refreshPurchases('other');
+      expect(archive.rows.map((r) => r['id']), ['new', ...before]);
+      expect(archive.hasMore, isTrue);
+      await archive.advance();
+      expect(archive.rows.length, 39);
+      expect(archive.rows.last['id'], 'old1');
+    },
+  );
+  test(
+    'a paid Moment updates an exhausted archive with just one read and no cursor reset',
+    () async {
+      final store = _Store();
+      store.data['moments'] = [];
+      store.data['purchased_media'] = [];
+      var mine = true;
+      final archive = MomentArchive(
+        store,
+        'buyer',
+        null,
+        authorized: () => mine,
+      );
+      await archive.advance();
+      expect(archive.hasMore, isFalse);
+      store.reads.clear();
+      store.data['moments']!.add(
+        _Doc('new', {'acquiredAt': 10, 'type': 'audio', 'avatarId': 'a'}),
+      );
+      await archive.refreshPurchases('new');
+      expect(archive.rows.single['id'], 'new');
+      expect(archive.hasMore, isFalse);
+      mine = false;
+      await archive.refreshPurchases('other');
+      expect(store.reads, [1]);
+    },
+  );
+
   testWidgets(
     'filtered Moment list distinguishes loading, resumable search and an exhausted archive',
     (tester) async {

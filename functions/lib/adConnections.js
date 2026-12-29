@@ -43,6 +43,7 @@ const https_1 = require("firebase-functions/v2/https");
 const secret_manager_1 = require("@google-cloud/secret-manager");
 const config_1 = require("./config");
 const campaignCatalog_1 = require("./campaignCatalog");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const adConnectionVerification_1 = require("./adConnectionVerification");
 const ref = (channel) => admin.firestore().collection('campaignAdConnections').doc(channel);
 const missing = (channel) => new https_1.HttpsError('failed-precondition', (channel === 'meta' ? 'Meta' : 'TikTok') + ' ist noch nicht eingerichtet. Öffne im Adminbereich „Werbekonten“.');
@@ -59,6 +60,7 @@ function vault() {
                 await local(channel, version).create({ token });
                 return version;
             },
+            async discard(channel, version) { await local(channel, version).delete(); },
             async read(channel, version) {
                 const token = (await local(channel, version).get()).get('token');
                 if (typeof token !== 'string' || !token)
@@ -81,6 +83,16 @@ function vault() {
             catch ( /* Credential and provider details stay server-side. */_b) { /* Credential and provider details stay server-side. */ }
             throw new https_1.HttpsError('failed-precondition', 'Der Projektspeicher für ' + channel + ' ist nicht schreibbar. Richte die Werbekonto-Secrets und die IAM-Rechte des Kampagnendienstes ein.');
         },
+        async discard(channel, version) {
+            if (!/^\d+$/.test(version))
+                throw missing(channel);
+            try {
+                await secretClient.disableSecretVersion({ name: name(channel) + '/versions/' + version });
+            }
+            catch (_a) {
+                throw new https_1.HttpsError('internal', 'Werbezugang konnte nicht deaktiviert werden.');
+            }
+        },
         async read(channel, version) {
             var _a;
             if (!/^\d+$/.test(version))
@@ -96,6 +108,40 @@ function vault() {
         },
     };
 }
+// The Secret Manager write and the Firestore commit cannot be atomic. A
+// version created just before a crash must be unusable without the commit.
+// A space distinguishes the envelope from all accepted legacy tokens.
+const sealedPrefix = 'hauau-ad-v1 ';
+function sealToken(channel, token) {
+    const key = (0, node_crypto_1.randomBytes)(32);
+    const nonce = (0, node_crypto_1.randomBytes)(12);
+    const cipher = (0, node_crypto_1.createCipheriv)('aes-256-gcm', key, nonce);
+    cipher.setAAD(Buffer.from(channel));
+    const body = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
+    return {
+        key: key.toString('base64'),
+        payload: sealedPrefix + Buffer.concat([nonce, cipher.getAuthTag(), body]).toString('base64'),
+    };
+}
+async function readToken(storage, channel, row) {
+    const payload = await storage.read(channel, row.secretVersion);
+    if (row.sealKey === undefined && payload && !/\s/.test(payload))
+        return payload;
+    if (!row.sealKey || !payload.startsWith(sealedPrefix))
+        throw missing(channel);
+    try {
+        const bytes = Buffer.from(payload.slice(sealedPrefix.length), 'base64');
+        if (bytes.length <= 28)
+            throw missing(channel);
+        const decipher = (0, node_crypto_1.createDecipheriv)('aes-256-gcm', Buffer.from(row.sealKey, 'base64'), bytes.subarray(0, 12));
+        decipher.setAAD(Buffer.from(channel));
+        decipher.setAuthTag(bytes.subarray(12, 28));
+        return Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString('utf8');
+    }
+    catch (_a) {
+        throw missing(channel);
+    }
+}
 const summary = (row) => ({ ...row.config, accountName: row.accountName, currency: 'EUR', revision: row.revision, version: row.version, updatedAt: row.updatedAt });
 async function getAutomaticRevision(channel) {
     const revision = (await ref(channel).get()).get('revision');
@@ -110,12 +156,19 @@ async function getAutomaticConnection(channel, revision) {
     const saved = (await doc.get()).data();
     if (!saved || saved.config.channel !== channel || (revision && saved.revision !== revision))
         throw missing(channel);
-    return { ...saved.config, revision: saved.revision, token: await vault().read(channel, saved.secretVersion) };
+    return { ...saved.config, revision: saved.revision, token: await readToken(vault(), channel, saved) };
+}
+async function requireCurrentAdmin(tx, uid) {
+    if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid) || await (0, campaignCatalog_1.campaignRole)(uid, tx) === 'none')
+        throw new https_1.HttpsError('permission-denied', 'Adminberechtigung erforderlich.');
 }
 async function saveAdConnection(uid, channel, input, storage = vault(), verify = adConnectionVerification_1.verifyAdConnection) {
     var _a, _b;
     const doc = ref(channel);
-    const current = (await doc.get()).data();
+    const current = await doc.firestore.runTransaction(async (tx) => {
+        await requireCurrentAdmin(tx, uid);
+        return (await tx.get(doc)).data();
+    }, { readOnly: true });
     if (((_a = current === null || current === void 0 ? void 0 : current.version) !== null && _a !== void 0 ? _a : null) !== input.previousVersion)
         throw conflict();
     if (input.token !== undefined && typeof input.token !== 'string')
@@ -123,27 +176,58 @@ async function saveAdConnection(uid, channel, input, storage = vault(), verify =
     const entered = (_b = input.token) === null || _b === void 0 ? void 0 : _b.trim();
     if (entered && (entered.length > 8192 || /\s/.test(entered)))
         throw new https_1.HttpsError('invalid-argument', 'Ungültiger Zugangstoken.');
-    const token = entered || (current && await storage.read(channel, current.secretVersion));
+    const token = entered || (current && await readToken(storage, channel, current));
     if (!token)
         throw new https_1.HttpsError('invalid-argument', 'Zugangstoken erforderlich.');
     const { config, accountName } = await verify(channel, input, token);
     const revision = (0, node_crypto_1.createHash)('sha256').update(JSON.stringify(config, Object.keys(config).sort())).digest('hex');
     const version = (0, node_crypto_1.randomUUID)(), rotation = doc.collection('locks').doc('rotation');
-    await doc.firestore.runTransaction(async (tx) => {
+    const abandoned = await doc.firestore.runTransaction(async (tx) => {
         var _a;
+        await requireCurrentAdmin(tx, uid);
         const [latest, lock] = await tx.getAll(doc, rotation);
         if (((_a = latest.get('version')) !== null && _a !== void 0 ? _a : null) !== input.previousVersion)
             throw conflict();
         if (lock.exists && lock.get('until') > Date.now())
             throw new https_1.HttpsError('aborted', 'Eine Werbekonto-Änderung wird bereits gespeichert.');
-        tx.set(rotation, { version, until: Date.now() + 180000 });
+        // A published revision deletes its lock atomically. Only an expired,
+        // uncommitted rotation can leave an outstanding version here.
+        const orphan = lock.get('unpublished');
+        tx.set(rotation, { version, until: Date.now() + 180000, ...(orphan && { unpublished: orphan }) });
+        return orphan;
     });
+    let added;
     try {
-        const secretVersion = entered ? await storage.add(channel, token) : current.secretVersion;
-        const row = { config, accountName, revision, version, secretVersion, updatedAt: Date.now() };
+        if (abandoned) {
+            if (abandoned === (current === null || current === void 0 ? void 0 : current.secretVersion))
+                throw conflict();
+            await storage.discard(channel, abandoned);
+            await doc.firestore.runTransaction(async (tx) => {
+                if ((await tx.get(rotation)).get('version') !== version)
+                    throw conflict();
+                tx.update(rotation, { unpublished: admin.firestore.FieldValue.delete() });
+            });
+        }
+        let sealKey = current === null || current === void 0 ? void 0 : current.sealKey;
+        if (entered) {
+            const sealed = sealToken(channel, token);
+            sealKey = sealed.key;
+            added = await storage.add(channel, sealed.payload);
+            if (added !== (current === null || current === void 0 ? void 0 : current.secretVersion))
+                await doc.firestore.runTransaction(async (tx) => {
+                    if ((await tx.get(rotation)).get('version') !== version)
+                        throw conflict();
+                    tx.update(rotation, { unpublished: added });
+                });
+        }
+        const secretVersion = added !== null && added !== void 0 ? added : current.secretVersion;
+        const row = { config, accountName, revision, version, secretVersion, ...(sealKey && { sealKey }), updatedAt: Date.now() };
         await doc.firestore.runTransaction(async (tx) => {
-            const lock = await tx.get(rotation);
-            if (lock.get('version') !== version)
+            var _a;
+            await requireCurrentAdmin(tx, uid);
+            const [latest, lock] = await tx.getAll(doc, rotation);
+            if ((entered && added === (current === null || current === void 0 ? void 0 : current.secretVersion)) || lock.get('version') !== version || lock.get('until') <= Date.now() ||
+                ((_a = latest.get('version')) !== null && _a !== void 0 ? _a : null) !== input.previousVersion)
                 throw conflict();
             tx.set(doc, { ...row, updatedBy: uid });
             tx.set(doc.collection('revisions').doc(revision), { ...row, updatedBy: uid });
@@ -152,10 +236,27 @@ async function saveAdConnection(uid, channel, input, storage = vault(), verify =
         return summary(row);
     }
     catch (error) {
-        await doc.firestore.runTransaction(async (tx) => {
-            if ((await tx.get(rotation)).get('version') === version)
+        // A timeout may follow a successful commit. Never disable a version
+        // referenced by the live account or by a previously booked campaign.
+        const orphan = await doc.firestore.runTransaction(async (tx) => {
+            const lock = await tx.get(rotation);
+            if (added && added !== (current === null || current === void 0 ? void 0 : current.secretVersion)) {
+                const active = await tx.get(doc);
+                const linked = await tx.get(doc.collection('revisions').where('secretVersion', '==', added).limit(1));
+                if (active.get('secretVersion') === added || !linked.empty)
+                    return false;
+            }
+            if (lock.get('version') === version && !lock.get('unpublished'))
                 tx.delete(rotation);
-        }).catch(() => undefined);
+            return true;
+        });
+        if (orphan && added && added !== (current === null || current === void 0 ? void 0 : current.secretVersion)) {
+            await storage.discard(channel, added);
+            await doc.firestore.runTransaction(async (tx) => {
+                if ((await tx.get(rotation)).get('version') === version)
+                    tx.delete(rotation);
+            });
+        }
         throw error;
     }
 }
@@ -163,8 +264,11 @@ exports.manageAdConnections = (0, https_1.onCall)({ region: 'us-central1', timeo
     if (!auth || await (0, campaignCatalog_1.campaignRole)(auth.uid) === 'none')
         throw new https_1.HttpsError('permission-denied', 'Adminberechtigung erforderlich.');
     if ((data === null || data === void 0 ? void 0 : data.action) === 'list') {
-        const docs = await admin.firestore().getAll(ref('meta'), ref('tiktok'));
-        return { connections: docs.map(d => d.exists ? summary(d.data()) : null) };
+        return admin.firestore().runTransaction(async (tx) => {
+            await requireCurrentAdmin(tx, auth.uid);
+            const docs = await tx.getAll(ref('meta'), ref('tiktok'));
+            return { connections: docs.map(d => d.exists ? summary(d.data()) : null) };
+        }, { readOnly: true });
     }
     if ((data === null || data === void 0 ? void 0 : data.action) !== 'save' || (data.channel !== 'meta' && data.channel !== 'tiktok'))
         throw new https_1.HttpsError('invalid-argument', 'Ungültiges Werbekonto.');

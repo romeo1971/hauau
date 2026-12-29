@@ -147,9 +147,15 @@ export async function deliverConfirmation(ref:FirebaseFirestore.DocumentReferenc
     if(job.firstDispatchAt&&job.firstDispatchAt+retryWindow<=now){
       tx.update(ref,{state:'review',reason:'provider_idempotency_window',nextAttemptAt:admin.firestore.FieldValue.delete()});return;
     }
+    // Cover crashes during recipient lookup or preparation of an attachment.
+    // Keep this separate from the provider's window after a possible delivery.
+    if(!job.firstDispatchAt && job.preparationStartedAt!=null && job.preparationStartedAt+retryWindow<=now){
+      tx.update(ref,{state:'review',reason:'preparation_failed',nextAttemptAt:admin.firestore.FieldValue.delete()});return;
+    }
     const attempts=job.attempts+1;
     const idempotencyKey=job.brevoIdempotencyKey??randomUUID();
-    tx.update(ref,{state:'sending',attempts,brevoIdempotencyKey:idempotencyKey,nextAttemptAt:now+leaseMs});
+    tx.update(ref,{state:'sending',attempts,brevoIdempotencyKey:idempotencyKey,nextAttemptAt:now+leaseMs,
+      preparationStartedAt:job.preparationStartedAt??now});
     return {confirmation:job.confirmation as Confirmation,message:job.message as Message|undefined,attempts,idempotencyKey,firstDispatchAt:job.firstDispatchAt as number|undefined};
   });
   if(!claimed)return;

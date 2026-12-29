@@ -14,6 +14,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from firebase_release_lock import acquire_release_lock
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOKS = {
@@ -39,13 +40,22 @@ FUNCTIONS = [
     "sendPurchaseConfirmation", "retryPurchaseConfirmations", "prepareMediaPurchaseConfirmation", "ensureInvoiceFiles", "generateInvoice",
     "createCreditsCheckoutSession", "getCreditsCheckoutDetails", "manageCreditSubscription",
     "manageStorageSubscription", "createMediaCheckoutSession", "mediaCheckoutWebhook",
-    "cancelMediaCheckout", "purchaseMediaWithCredits", "copyMediaToMoments", "avatarPreparedContent",
+    "cancelMediaCheckout", "verifyMediaCheckoutReturn", "purchaseMediaWithCredits", "copyMediaToMoments", "avatarPreparedContent",
     "processCreditsPayment", "sellerWithdrawal", "reconcileMediaSellerTaxRefund",
+    "ghostCashCheckout", "reconcileGhostCash", "reconcileSellerWithdrawals", "reconcileSellerDisconnects",
     "setSellerDisclosure", "setAvatarBundle", "getMediaTimelineOffers", "getMediaOfferPreview", "settleMediaConnectSale", "retryMediaConnectSales",
     "createConnectedAccount", "refreshSellerStatus", "disconnectSellerAccount", "requestSellerDisconnect",
     "createSellerDashboardLink", "createCardSetupCheckout", "createSetupIntent", "getPaymentMethods",
     "deletePaymentMethod", "setDefaultPaymentMethod", "createPaymentIntentWithCard",
+    # Deploy the entire exported trigger group before activating the web build.
+    "campaignWithdrawal", "manageAdConnections", "circleAction", "timelineAdAction", "closeTimelineAds",
     "processPromotionCampaigns", "startCampaignAdBooking", "retryCampaignAdBookings",
+    # Hosting also publishes the standalone contract, campaign and admin clients.
+    "submitLegalDeclaration", "manageLegalDeclarations", "avatarSharePage",
+    "getPublicAvatars", "notifyPublicAvatarChange", "avatarAccess", "suggestCampaignCandidates",
+    "artistIndex", "notifyCampaignInvitationChange", "notifyCampaignConsentChange",
+    "ghostLabelAction", "ghostRelease", "moderateAvatar", "manageAccountErasure",
+    "onHauauAccountDeleted", "processAccountErasure",
 ]
 
 
@@ -191,14 +201,27 @@ def verify_signature(url, secret, live):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("project", choices=["hauau-dev", "hauau-prod"])
-    parser.add_argument("--mode", required=True, choices=["test", "live"])
+    parser.add_argument("--mode", required=True, choices=["test", "live"], action="append")
     parser.add_argument("--deploy", action="store_true", help="Build, Stripe-Konfiguration und Firebase-Deploy ausführen")
     args = parser.parse_args()
+    if len(args.mode) != 1:
+        parser.error("Genau einen Stripe-Modus angeben.")
+    args.mode = args.mode[0]
     project = args.project
     if project == "hauau-dev" and args.mode == "live":
         parser.error("Dev verwendet den Stripe-Testmodus.")
+    if args.deploy:
+        with (ROOT / "firebase.json").open("rb") as lock:
+            acquire_release_lock(lock.fileno())
+            release(args)
+    else:
+        release(args)
+
+
+def release(args):
+    project = args.project
     key, _ = function_config(project, "createCreditsCheckoutSession")
     if not re.fullmatch(r"(sk|rk)_" + args.mode + r"_[A-Za-z0-9_]+", key):
         raise SystemExit(f"Der bereitgestellte Shop-Schlüssel passt nicht zum gewählten Modus {args.mode}.")
@@ -230,7 +253,9 @@ def main():
             subprocess.run(["firebase", "deploy", "--project", project, "--only", targets], cwd=ROOT, check=True)
     for handler in ["createCreditsCheckoutSession", "createMediaCheckoutSession", "campaignMediaCheckout",
                     "settleMediaConnectSale", "retryMediaConnectSales", "reconcileMediaSellerTaxRefund",
-                    "manageStorageSubscription", "getPaymentMethods", "createConnectedAccount", *HOOKS]:
+                    "manageStorageSubscription", "getPaymentMethods", "createConnectedAccount", "disconnectSellerAccount",
+                    "ghostCashCheckout", "reconcileGhostCash", "sellerWithdrawal", "reconcileSellerWithdrawals",
+                    "reconcileSellerDisconnects", *HOOKS]:
         deployed, _ = function_config(project, handler)
         if deployed != key:
             if (not re.fullmatch(r"(sk|rk)_" + args.mode + r"_[A-Za-z0-9_]+", deployed)
@@ -240,7 +265,7 @@ def main():
         verify_signature(url, secret, args.mode == "live")
     if args.deploy:
         # Publish the seller fee version accepted by the pricing rules with the matching checkout.
-        subprocess.run(["firebase", "deploy", "--project", project, "--only", "firestore:rules,hosting"], cwd=ROOT, check=True)
+        subprocess.run(["firebase", "deploy", "--project", project, "--only", "firestore:indexes,firestore:rules,hosting"], cwd=ROOT, check=True)
     print(f"{project}: Stripe-{args.mode}, Checkout- und Connect-Webhooks haben die Signaturprobe bestätigt.")
 
 

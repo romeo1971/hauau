@@ -5,26 +5,16 @@ set -euo pipefail
 # Usage:
 #   ./scripts/firebase_deploy_all.sh -p hauau-dev|hauau-prod
 
-PROJECT=""
-while getopts "p:h" opt; do
-  case "$opt" in
-    p) PROJECT="$OPTARG" ;;
-    h)
-      echo "Usage: $0 -p hauau-dev|hauau-prod"
-      exit 0
-      ;;
-    *)
-      echo "Usage: $0 -p hauau-dev|hauau-prod" >&2
-      exit 2
-      ;;
-  esac
-done
-
-if [[ -z "${PROJECT}" ]]; then
-  echo "ERROR: explizites Hauau-Projekt ist Pflicht. Usage: $0 -p hauau-dev|hauau-prod" >&2
+if [[ $# == 1 && "$1" == -h ]]; then
+  echo "Usage: $0 -p hauau-dev|hauau-prod"
+  exit 0
+fi
+if [[ $# != 2 || "$1" != -p ]]; then
+  echo "ERROR: genau ein hauau-Projekt angeben. Usage: $0 -p hauau-dev|hauau-prod" >&2
   exit 2
 fi
 
+PROJECT="$2"
 case "${PROJECT}" in
   hauau-dev) FLUTTER_TARGET="lib/main.dart"; GRAVITY_TEST_ADS=true ;;
   hauau-prod) FLUTTER_TARGET="lib/main_prod.dart"; GRAVITY_TEST_ADS=false ;;
@@ -38,6 +28,11 @@ if ! command -v firebase >/dev/null 2>&1; then
   echo "ERROR: firebase CLI nicht gefunden. Install: npm i -g firebase-tools"
   exit 1
 fi
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# Keep the locked descriptor open in this shell across build and hosting.
+exec 9<firebase.json
+python3 scripts/firebase_release_lock.py
 
 echo "🔧 Baue Flutter Web..."
 sh scripts/build_web_release.sh build/web -t "${FLUTTER_TARGET}" \

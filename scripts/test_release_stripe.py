@@ -1,4 +1,8 @@
+import ast
 import json
+import re
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -6,6 +10,84 @@ import release_stripe as release
 
 
 class StripeReleaseTest(unittest.TestCase):
+    def full_release_fixture(self, *args):
+        # Only the advisory lock is real. No tools can be resolved via PATH.
+        commands = """
+            dirname() { echo scripts; }
+            assert_locked() {
+                if "$interpreter" -B scripts/firebase_release_lock.py 9<firebase.json; then
+                    echo "Release lock not held" >&2
+                    exit 7
+                fi
+            }
+            sh() { assert_locked; echo "WEB $*"; }
+            firebase() { assert_locked; echo "FIREBASE $*"; }
+            npm() { :; }
+            python3() {
+                if [[ $1 == scripts/firebase_release_lock.py ]]; then
+                    "$interpreter" -B "$1"
+                fi
+            }
+            source scripts/firebase_deploy_all.sh "$@"
+        """
+        return subprocess.run(["/bin/bash", "-c", commands, "fixture", *args],
+                              cwd=release.ROOT, env={"PATH": "", "interpreter": sys.executable},
+                              text=True, capture_output=True, timeout=5)
+
+    def test_release_requires_one_explicit_target_before_work(self):
+        for invalid in [[], ["-p", "other"], ["-p", "hauau-dev", "-p", "hauau-prod"],
+                        ["-p", "hauau-prod", "hauau-dev"], ["-p", "hauau-prod", "--"]]:
+            result = self.full_release_fixture(*invalid)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertNotIn("WEB ", result.stdout)
+            self.assertNotIn("FIREBASE ", result.stdout)
+        for project, entry in [("hauau-dev", "main.dart"), ("hauau-prod", "main_prod.dart")]:
+            result = self.full_release_fixture("-p", project)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("WEB scripts/build_web_release.sh build/web -t lib/" + entry, result.stdout)
+            self.assertIn("--project " + project, result.stdout)
+
+    def test_stripe_and_full_release_exclude_each_other_across_projects(self):
+        args = ["release_stripe.py", "hauau-prod", "--mode", "test", "--deploy"]
+        def while_locked(_):
+            blocked = self.full_release_fixture("-p", "hauau-dev")
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("bereits eine Veröffentlichung", blocked.stderr)
+            self.assertNotIn("WEB ", blocked.stdout)
+
+        with patch.object(sys, "argv", args), patch.object(release, "release", side_effect=while_locked) as run:
+            release.main()
+            run.assert_called_once()
+            with (release.ROOT / "firebase.json").open("rb") as lock:
+                release.acquire_release_lock(lock.fileno())
+                with self.assertRaisesRegex(SystemExit, "bereits eine Veröffentlichung"):
+                    release.main()
+            run.assert_called_once()
+
+    def test_standalone_pages_receive_the_same_web_options_as_flutter(self):
+        finalizer = ast.parse((release.ROOT / "scripts/finalize_web_release.py").read_text())
+        bind = next(node for node in finalizer.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "bind_standalone_firebase")
+        scope = {"json": json}
+        exec(compile(ast.Module(body=[bind], type_ignores=[]), "release-binding", "exec"), scope)
+        for page in ("promotion", "kampagnen-admin", "kasse", "creator-landing", "ghost-return"):
+            source = (release.ROOT / "web" / (page + ".html")).read_text()
+            for project in ("hauau-dev", "hauau-prod"):
+                options = {"projectId": project, "appId": "fixture"}
+                html = scope["bind_standalone_firebase"](source, options)
+                config, = re.findall(r'id="hauau-firebase-release">(.*?)</script>', html)
+                self.assertEqual(json.loads(config)["options"], options)
+
+    def test_payment_release_includes_return_and_withdrawal_group(self):
+        for name in ("verifyMediaCheckoutReturn", "campaignWithdrawal", "manageAdConnections",
+                     "submitLegalDeclaration", "manageLegalDeclarations", "avatarSharePage",
+                     "getPublicAvatars", "notifyPublicAvatarChange", "avatarAccess", "suggestCampaignCandidates",
+                     "artistIndex", "notifyCampaignInvitationChange", "notifyCampaignConsentChange",
+                     "manageAccountErasure", "processAccountErasure", "onHauauAccountDeleted",
+                     "moderateAvatar", "ghostLabelAction", "ghostRelease",
+                     "circleAction", "timelineAdAction", "closeTimelineAds"):
+            self.assertEqual(release.FUNCTIONS.count(name), 1)
+
     def test_existing_checkout_and_connect_migrate_their_own_deployed_signer_without_prompt(self):
         for project, handler, legacy in (
                 ("hauau-dev", "stripeWebhook", "STRIPE_WEBHOOK_SECRET"),

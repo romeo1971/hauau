@@ -3487,7 +3487,9 @@ class ExploreScreenState extends State<ExploreScreen> {
       whiteLabels: current.ghostGallery
           ? IconButton(
               icon: const Icon(Icons.album_outlined),
-              tooltip: 'GHOST · White Labels',
+              tooltip: context.watch<LocalizationService>().t(
+                'ghost.whiteLabels',
+              ),
               onPressed: () => openGhostGallery(context, current.id),
             )
           : null,

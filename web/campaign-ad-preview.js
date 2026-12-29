@@ -1,4 +1,4 @@
-export function campaignAdPreview(dialog,read){
+export function campaignAdPreview(dialog,read,adminText,adminError){
   const picker=dialog.querySelector('select'), player=dialog.querySelector('video');
   const message=dialog.querySelector('[role=status]'),retry=dialog.querySelector('[data-retry]');
   const saved=new Map();
@@ -27,12 +27,12 @@ export function campaignAdPreview(dialog,read){
     const turn=request,index=picker.selectedIndex,old=saved.get(index);
     selected=index;
     const current=()=>request===turn && dialog.open && Date.now()<campaign.end;
-    retry.hidden=true;message.textContent='Videoanzeige wird geladen …';
+    retry.hidden=true;message.textContent=adminText('adLoading');
     try{
       let result=await read({id:campaign.id,index,knownKey:old?.key??null});
       if(!current())return;
       if(result.preparing){
-        message.textContent='Die Videoanzeigen werden vorbereitet.';retry.hidden=false;return;
+        message.textContent=adminText('adPreparing');retry.hidden=false;return;
       }
       if(!result.unchanged){
         const parts=[],key=result.key;
@@ -41,7 +41,7 @@ export function campaignAdPreview(dialog,read){
           if(result.next==null)break;
           result=await read({id:campaign.id,index,offset:result.next,partKey:key});
           if(!current())return;
-          if(result.key!==key)throw Error('Die Videoanzeige hat sich geändert.');
+          if(result.key!==key)throw Error(adminText('adChanged'));
         }
         if(old)URL.revokeObjectURL(old.url);
         saved.set(index,{key,url:URL.createObjectURL(new Blob(parts,{type:'video/mp4'})),position:0});
@@ -51,7 +51,7 @@ export function campaignAdPreview(dialog,read){
       player.src=playing.url;player.hidden=false;message.textContent='';
     }catch(error){
       if(!current())return;
-      message.textContent=error.message;retry.hidden=false;
+      message.textContent=adminError(error);retry.hidden=false;
     }
   }
   picker.onchange=load;retry.onclick=load;

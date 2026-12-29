@@ -15,25 +15,17 @@ class GravityChatAdTurn {
     required this.turnId,
     required String uid,
     required String avatar,
-    required String locale,
     required this.headers,
-  }) : _body = jsonEncode({
-         'turnId': turnId,
-         'userId': uid,
-         'avatarId': avatar,
-         'locale': locale,
-         'timezone': DateTime.now().timeZoneName,
-       }) {
+  }) : _body = {'turnId': turnId, 'userId': uid, 'avatarId': avatar} {
     _pending = _request();
   }
 
   final String turnId;
   final Map<String, String> headers;
-  final String _body;
+  final Map<String, String> _body;
   late final Future<http.Response?> _pending;
-  Uri? _impression;
 
-  Future<http.Response?> _request() async {
+  Future<http.Response?> _request({String action = 'reserve'}) async {
     try {
       final local =
           _localPort > 0 && ['localhost', '127.0.0.1'].contains(Uri.base.host);
@@ -46,7 +38,11 @@ class GravityChatAdTurn {
             )
           : Uri.parse('${EnvService.cloudFunctionsBaseUrl()}/gravityChatAd');
       return await http
-          .post(uri, headers: headers, body: _body)
+          .post(
+            uri,
+            headers: headers,
+            body: jsonEncode({..._body, 'action': action}),
+          )
           .timeout(const Duration(seconds: 15));
     } on Exception {
       return null;
@@ -56,15 +52,7 @@ class GravityChatAdTurn {
   Future<Map<String, dynamic>> call(Map<String, dynamic> data) async {
     if (data['turnId'] != turnId) return {};
     if (data['action'] == 'displayed') {
-      final url = _impression;
-      _impression = null;
-      if (url != null) {
-        try {
-          await http.get(url).timeout(const Duration(seconds: 5));
-        } on Exception {
-          // A tracking pixel can be delivered even if the browser blocks reading its response.
-        }
-      }
+      if (data['ticket'] == turnId) await _request(action: 'displayed');
       return {};
     }
     if (data['action'] != 'reserve') return {};
@@ -74,10 +62,26 @@ class GravityChatAdTurn {
     if (response?.statusCode == 202) response = await _request();
     if (response == null || response.statusCode != 200) return {};
     final result = jsonDecode(response.body) as Map<String, dynamic>;
-    if (result['creative'] is! Map || result['impressionUrl'] is! String) {
-      return {};
-    }
-    _impression = Uri.parse(result['impressionUrl'] as String);
-    return {'creative': result['creative'], 'ticket': turnId};
+    final creative = result['creative'];
+    if (creative is! Map || creative['headline'] is! String) return {};
+    return {'creative': preview(creative), 'ticket': turnId};
+  }
+
+  // Older backends returned tracking links. Only a separate, direct
+  // destination may be opened by a deliberate tap in the test banner.
+  static Map<String, dynamic> preview(Map<dynamic, dynamic> creative) {
+    final raw = creative['destination'];
+    final destination = raw is String ? Uri.tryParse(raw) : null;
+    return {
+      for (final key in ['headline', 'description', 'cta', 'brand'])
+        key: creative[key] is String ? creative[key] : '',
+      if (destination != null &&
+          destination.scheme == 'https' &&
+          destination.host.isNotEmpty &&
+          destination.userInfo.isEmpty &&
+          !destination.hasQuery &&
+          !destination.hasFragment)
+        'clickUrl': destination.toString(),
+    };
   }
 }

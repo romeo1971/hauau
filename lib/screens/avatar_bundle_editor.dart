@@ -6,6 +6,7 @@ import '../services/avatar_bundle_service.dart';
 import '../services/localization_service.dart';
 import '../services/media_rights.dart';
 import '../widgets/custom_currency_select.dart';
+import '../widgets/media_credit_loss_dialog.dart';
 
 class AvatarBundleEditor extends StatefulWidget {
   const AvatarBundleEditor({super.key, required this.service});
@@ -333,6 +334,23 @@ class _AvatarBundleEditorState extends State<AvatarBundleEditor> {
     });
     try {
       final paid = amount > 0;
+      final creditPrice = paid ? int.tryParse(credits.text) : null;
+      final effective = mediaPriceCredits(amount, currency, creditPrice);
+      if (creditSaleLosesMoney(effective) &&
+          effective !=
+              mediaPriceCredits(
+                current.price,
+                current.currency,
+                current.credits,
+              )) {
+        if (!await confirmCreditLoss(context, [effective]) ||
+            !mounted ||
+            uid != widget.service.currentUid ||
+            current != draft ||
+            conflict) {
+          return;
+        }
+      }
       if (paid && !await MediaRights.ensureSeller(context)) return;
       for (final entry in entries) {
         final file = catalog!.files[entry.key]!;
@@ -357,7 +375,7 @@ class _AvatarBundleEditorState extends State<AvatarBundleEditor> {
         title.text.trim(),
         amount,
         currency,
-        paid ? int.tryParse(credits.text) : null,
+        creditPrice,
         [...entries],
       );
       final revision = await widget.service.save(next, proofs);

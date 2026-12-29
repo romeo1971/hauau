@@ -2,11 +2,34 @@
 import json
 from pathlib import Path
 import plistlib
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from scripts import apple_firebase_config as apple
+
+
+class NativeReleaseTarget(unittest.TestCase):
+    def test_native_entry_points_and_default(self):
+        # Use a shell fixture instead of starting Flutter or a native build.
+        for platform in ("ios", "apk"):
+            for args in ([], ["dev"], ["prod"], ["typo"], ["dev", "prod"]):
+                result = subprocess.run(
+                    ["/bin/bash", "-c", """
+                    function flutter() { printf '%s\\n' "$*"; }
+                    source "$@"
+                    """, "fixture", "scripts/dev.sh", "build:" + platform, *args],
+                    cwd=Path(__file__).resolve().parents[1], env={"PATH": "/usr/bin:/bin"},
+                    capture_output=True, text=True, timeout=4)
+                if args not in ([], ["dev"], ["prod"]):
+                    self.assertEqual(result.returncode, 2)
+                    self.assertNotIn("--release", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0)
+                    target = args[0] if args else "dev"
+                    self.assertEqual(result.stdout.splitlines()[-1],
+                                     f"build {platform} --release -t lib/main_{target}.dart")
 
 
 class AppleFirebaseTest(unittest.TestCase):

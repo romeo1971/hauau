@@ -43,6 +43,7 @@ exports.isEditorialCampaign = isEditorialCampaign;
 exports.isLandingLive = isLandingLive;
 exports.mayPreview = mayPreview;
 exports.campaignAccess = campaignAccess;
+exports.accessibleCampaign = accessibleCampaign;
 exports.summary = summary;
 exports.ownerInvitation = ownerInvitation;
 exports.consent = consent;
@@ -57,6 +58,7 @@ const mediaPricing_1 = require("./mediaPricing");
 const campaignApplications_1 = require("./campaignApplications");
 const campaignSeats_1 = require("./campaignSeats");
 const adConnections_1 = require("./adConnections");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const campaigns = () => admin.firestore().collection('ownerCampaigns');
 exports.campaigns = campaigns;
 const stamp = () => admin.firestore.FieldValue.serverTimestamp();
@@ -68,7 +70,7 @@ function campaignRef(id) {
         throw new https_1.HttpsError('invalid-argument', 'Invalid campaign.');
     return (0, exports.campaigns)().doc(id);
 }
-function landingLook(input) {
+function landingLook(input, creator) {
     var _a;
     if (input == null)
         return undefined;
@@ -94,31 +96,48 @@ function landingLook(input) {
     const colors = input.colors;
     if (colors !== undefined && (!Array.isArray(colors) || colors.length !== 6 || colors.some(c => typeof c !== 'string' || !/^#[a-f0-9]{6}$/i.test(c))))
         throw invalid();
-    const textColors = {};
-    if (input.textColors !== undefined) {
-        if (!input.textColors || typeof input.textColors !== 'object' || Array.isArray(input.textColors))
+    function textPalette(palette) {
+        if (!palette || typeof palette !== 'object' || Array.isArray(palette))
             throw invalid();
-        for (const [key, value] of Object.entries(input.textColors)) {
-            if (!['lead', 'accent', 'subline'].includes(key) || typeof value !== 'string' || !/^#[a-f0-9]{6}$/i.test(value))
+        const result = {};
+        const roles = ['lead', 'accent', 'subline'];
+        if (creator)
+            roles.push('accentEnd');
+        for (const [key, value] of Object.entries(palette)) {
+            if (creator && ['leadLightness', 'accentLightness', 'sublineLightness'].includes(key)) {
+                if (typeof value !== 'number' || !Number.isInteger(value) || Math.abs(value) > 100)
+                    throw invalid();
+                result[key] = value;
+                continue;
+            }
+            if (!roles.includes(key) || typeof value !== 'string' || !/^#[a-f0-9]{6}$/i.test(value))
                 throw invalid();
-            textColors[key] = value.toLowerCase();
+            result[key] = value.toLowerCase();
         }
+        if (result.accentEnd !== undefined && result.accent === undefined)
+            throw invalid();
+        return result;
     }
+    const textColors = input.textColors === undefined ? {} : textPalette(input.textColors);
     return { master: 'showcase-v1', scene, ...(colors && { colors }), ...(input.lead !== undefined && { lead: headline(input.lead) }),
         ...(Object.keys(textColors).length && { textColors }),
+        // Missing inherits portrait colors. An explicit {} restores the default landscape gradient.
+        ...(creator && input.landscapeTextColors !== undefined && { landscapeTextColors: textPalette(input.landscapeTextColors) }),
         ...(input.accentText !== undefined && { accentText: headline(input.accentText) }), ...(input.artist && { artist: raster(input.artist) }),
-        ...(input.background && { background: raster(input.background) }) };
+        ...(input.background && { background: raster(input.background) }),
+        ...(creator && input.landscapeBackground !== undefined && { landscapeBackground: raster(input.landscapeBackground) }) };
 }
-function design(input) {
+function design(input, pageKind) {
     const title = (0, campaignCatalog_1.clean)(input === null || input === void 0 ? void 0 : input.title), description = (0, campaignCatalog_1.clean)(input === null || input === void 0 ? void 0 : input.description, 1600);
     const color = (0, campaignCatalog_1.clean)(input === null || input === void 0 ? void 0 : input.color, 7), layout = input === null || input === void 0 ? void 0 : input.layout;
     if (!title || !/^#[0-9a-f]{6}$/i.test(color) || !['grid', 'editorial'].includes(layout))
         throw new https_1.HttpsError('invalid-argument', 'Invalid landing page.');
     const preset = input === null || input === void 0 ? void 0 : input.preset;
     const theme = typeof preset === 'string' && /^thema1~(sleeve|poster|notes|neon)~[a-f0-9]{8}(?:~[\p{L}\p{N}][\p{L}\p{N} -]{0,31}){1,8}$/u.test(preset);
-    if (preset != null && !theme && !/^(pop|hiphop|electronic|rock|jazz|classical)-(sleeve|poster|notes)$/.test(typeof preset === 'string' ? preset : ''))
+    const genrePreset = typeof preset === 'string' && /^([a-z]+)-(sleeve|poster|notes)$/.exec(preset);
+    if (preset != null && !theme && !(genrePreset && campaignSeats_1.campaignGenres.includes(genrePreset[1])))
         throw new https_1.HttpsError('invalid-argument', 'Unbekannte Landingpage-Vorlage.');
-    const look = landingLook(input === null || input === void 0 ? void 0 : input.look);
+    const look = landingLook(input === null || input === void 0 ? void 0 : input.look, pageKind === 'creator');
     return { title, description, color, layout, ...(look && { look }), ...(preset && { preset }) };
 }
 var campaignSeats_2 = require("./campaignSeats");
@@ -168,6 +187,8 @@ async function createOffer(uid, data, creativeVersions) {
         const owners = [...new Set(offers.map(o => o.sellerId))];
         if (owners.length > 10)
             throw (0, exports.problem)('Bis zu zehn Owner pro Kampagne.');
+        if (offers.some(o => o.avatar.get('deleting')) || (await (0, stripeAccountOwner_1.activeAccountOwners)(db, owners, tx)).size !== owners.length)
+            throw (0, exports.problem)('Owner nicht mehr verfügbar.');
         if (round && !positioned && owners.length !== offers.length)
             throw (0, exports.problem)('Pro Owner ist ein Medium möglich.');
         if (!round && paid && owners.length !== 4)
@@ -260,6 +281,9 @@ async function inviteMore(uid, data) {
         if (seats.length + additions.length > 10)
             throw (0, exports.problem)('Pro Kampagne sind bis zu zehn Kandidaten möglich.');
         const candidates = additions.map(campaignApplications_1.requestItem);
+        if (additions.some(o => o.avatar.get('deleting')) ||
+            (await (0, stripeAccountOwner_1.activeAccountOwners)(ref.firestore, candidates.map(item => item.ownerId), tx)).size !== candidates.length)
+            throw (0, exports.problem)('Owner nicht mehr verfügbar.');
         (0, campaignApplications_1.inviteApplicants)(tx, applications, ref.id);
         for (const item of candidates) {
             tx.set(ref.firestore.doc('users/' + item.ownerId + '/campaignInvitations/' + ref.id), { title: 'Hi ' + item.owner + ' – möchtest du einen Kampagnenplatz?', media: [item.name], deadline: c.get('deadline'), createdAt: (0, exports.stamp)() });
@@ -298,7 +322,8 @@ function isEditorialCampaign(c) {
     return c.exists && !c.get('creatorLandingId') && c.get('pageKind') !== 'creator';
 }
 function isLandingLive(c, now = Date.now()) {
-    if (!c.exists || c.get('published') !== true || c.get('creatorLandingId'))
+    var _a;
+    if (!c.exists || c.get('published') !== true || c.get('creatorLandingId') || ((_a = c.get('fundingHolds')) === null || _a === void 0 ? void 0 : _a.length))
         return false;
     if (c.get('pageKind') === 'creator') {
         const items = c.get('items');
@@ -323,22 +348,30 @@ function mayPreview(c, uid, now = Date.now()) {
             (['funded', 'published', 'submitted'].includes(c.get('status')) && now < c.get('start')));
 }
 async function campaignAccess(tx, campaignId, offer, previewUid, position) {
+    return !!await accessibleCampaign(tx, campaignId, offer, previewUid, position);
+}
+async function accessibleCampaign(tx, campaignId, offer, previewUid, position) {
     var _a;
     if (!campaignId || offer.avatar.get('deleting'))
-        return false;
+        return null;
     const c = await tx.get(campaignRef(campaignId));
     if (!c.exists || !(mayPreview(c, previewUid) || (isLandingLive(c) && (0, avatarPublication_1.isLiveAvatar)(offer.avatar))))
-        return false;
+        return null;
     const lineup = (0, campaignSeats_1.isRound)(c) && c.get('status') === 'recruiting' ? (0, campaignSeats_1.candidatesOf)(c).filter(i => i.ownerId === previewUid) : c.get('items');
     const version = (0, campaignSeats_1.sourceVersion)(offer);
-    return position === undefined ? lineup.some((i) => i.version === version) :
+    const found = position === undefined ? lineup.some((i) => i.version === version) :
         Number.isInteger(position) && position >= 1 && position <= 4 && ((_a = lineup[position - 1]) === null || _a === void 0 ? void 0 : _a.version) === version;
+    return found ? c : null;
 }
 function summary(c) {
+    var _a;
     const x = c.data();
+    const covered = (uid) => { var _a; return !((_a = x.fundingHolds) === null || _a === void 0 ? void 0 : _a.includes((0, mediaPricing_1.mediaKey)(['owner', c.id, uid]))); };
+    const confirmed = x.positioned ? (0, campaignSeats_1.seatsOf)(c).filter(s => s.state === 'paid' && covered(s.uid)).reduce((n, s) => { var _a; return n + (((_a = s.positions) === null || _a === void 0 ? void 0 : _a.length) || 0); }, 0) :
+        x.confirmed.filter(covered).length;
     return { id: c.id, page: x.page, items: x.items.map(({ version, ownerId, ...item }) => item), status: x.status,
         paid: x.paid, ownerBudget: x.ownerBudget, ownerFee: x.ownerFee, net: x.net, deadline: x.deadline, start: x.start, end: x.end,
-        creative: x.creative, metaBudget: x.metaBudget, tiktokBudget: x.tiktokBudget, ...(x.facebookBudget != null && { facebookBudget: x.facebookBudget, instagramBudget: x.instagramBudget }), confirmed: x.positioned ? (0, campaignSeats_1.seatsOf)(c).filter(s => s.state === 'paid').reduce((n, s) => { var _a; return n + (((_a = s.positions) === null || _a === void 0 ? void 0 : _a.length) || 0); }, 0) : x.confirmed.length, ...(x.positioned && { positioned: true }),
+        creative: x.creative, metaBudget: x.metaBudget, tiktokBudget: x.tiktokBudget, ...(x.facebookBudget != null && { facebookBudget: x.facebookBudget, instagramBudget: x.instagramBudget }), confirmed, ...(((_a = x.fundingHolds) === null || _a === void 0 ? void 0 : _a.length) && { fundingReview: true }), ...(x.positioned && { positioned: true }),
         ...((0, campaignSeats_1.isRound)(c) && { seatLimit: x.seatLimit, genre: x.genre, invitedCount: x.owners.length }) };
 }
 function ownerInvitation(c, uid) {
@@ -358,6 +391,9 @@ async function consent(uid, id, signature, reply = 'accept', nextRound = false, 
     return ref.firestore.runTransaction(async (tx) => {
         const c = await tx.get(ref);
         if (!isEditorialCampaign(c) || !c.get('owners').includes(uid))
+            throw new https_1.HttpsError('permission-denied', 'Invitation required.');
+        const recipients = await (0, campaignSeats_1.invitationRecipients)(tx, ref.firestore, c.get('owners'));
+        if (!recipients.has(uid))
             throw new https_1.HttpsError('permission-denied', 'Invitation required.');
         if ((0, campaignSeats_1.isRound)(c)) {
             if (reply === 'accept' && c.get('positioned') === true && !withPlacements)
@@ -394,7 +430,7 @@ async function consent(uid, id, signature, reply = 'accept', nextRound = false, 
                 tx.create(ref.collection('consents').doc(uid), { uid, signature, includeQuestions, acceptedAt: (0, exports.stamp)(), net: (0, campaignSeats_1.ownerQuote)(c, uid).net, mediaVersion: (0, campaignSeats_1.candidatesOf)(c).find(i => i.ownerId === uid).version,
                     ...(c.get('positioned') && { placements: (0, campaignSeats_1.candidatesOf)(c).filter(i => i.ownerId === uid).map(i => ({ version: i.version, positions: i.positions || [] })) }), nextRound });
             }
-            (0, campaignSeats_1.writeSeats)(tx, c, seats, now);
+            (0, campaignSeats_1.writeSeats)(tx, c, seats, now, recipients);
             return { state: seat.state, until: seat.until, paid: c.get('paid') };
         }
         if (reply !== 'accept')

@@ -46,7 +46,7 @@ async function authenticateMediaCheckout(stripe, session, expected, beforeCaptur
         details.card.three_d_secure.authentication_flow === 'challenge';
     if (verified && beforeCapture) {
         try {
-            await beforeCapture(charge.created * 1000);
+            await beforeCapture(charge.created * 1000, intent.status === 'requires_capture');
         }
         catch (error) {
             if (((_f = error.details) === null || _f === void 0 ? void 0 : _f.reason) !== 'music_review')

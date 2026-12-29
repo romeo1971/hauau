@@ -62,7 +62,7 @@ async function source(tx:Tx, avatar:Doc, post:Post) {
     generation=String((await admin.storage().bucket().file(path).getMetadata())[0].generation);
     if (!await permitsMusicSample(offer,generation)) throw changed();
   }
-  const version = mediaKey([offer.key,offer.mediaUrl,String(offer.sourceCreatedAt.seconds),
+  const version = mediaKey([offer.key,offer.sourceIdentityUrl ?? offer.mediaUrl,String(offer.sourceCreatedAt.seconds),
     String(offer.sourceCreatedAt.nanoseconds),generation ?? '',doc.get('rightsReceipt')]);
   const cover=separatePreviewUrl(offer.thumbUrl,offer.mediaUrl) ??
     timelineCoverImages(doc.get('coverImages'),offer.mediaUrl,true)[0]?.thumbUrl ?? null;
@@ -171,8 +171,12 @@ async function fanListing(tx:Tx,avatar:Doc,circle:Doc,member:Doc,knownCovers?:un
     try{
       const media=await source(tx,avatar,posts[p.index]);
       if(media.version!==p.version)return null;
-      const cached=Array.isArray(knownCovers) && knownCovers.length<=5 && knownCovers.includes(p.version);
-      return {...p,count:counts[i].get('count')??0,cover:cached?null:await postCover(media)};
+      // The source identity survives link rotation. Its displayed cover does not.
+      const generated=!media.cover&&(media.offer.mediaType==='image'||media.offer.mediaType==='video');
+      const link=generated?null:await postCover(media);
+      const coverVersion=mediaKey([p.version,generated?'frame':'link',link??'']);
+      const cached=Array.isArray(knownCovers)&&knownCovers.length<=5&&knownCovers.includes(coverVersion);
+      return {...p,coverVersion,count:counts[i].get('count')??0,cover:cached?null:generated?await postCover(media):link};
     }catch(error){
       if(Number((error as any).code)===404||error instanceof HttpsError&&['failed-precondition','permission-denied','not-found'].includes(error.code))return null;
       throw error;
@@ -191,21 +195,58 @@ export async function fanPostAccess(tx:Tx,avatar:Doc,uid:string,circleId:unknown
   if(media.version!==posts[i].version)throw changed();
   return posts[i];
 }
+// A participant must be able to advance through every post of this exact
+// publication. Return the first source for the creative without reading it twice.
+async function playablePublication(tx:Tx,avatar:Doc,circle:Doc,revision:unknown){
+  const posts=checkedCircle(avatar,circle,revision);
+  if(!validMediaId(revision)||!Array.isArray(posts)||!posts.length||posts.length>5||
+      posts.some(p=>!p||!validMediaId(p.documentId)||!['video','audio','image','document'].includes(p.type)))throw changed();
+  const sources=await Promise.all(posts.map(async post=>{
+    const current=await source(tx,avatar,post);
+    if(current.version!==post.version||!current.generation||!sourcePath(current.offer,current.offer.mediaUrl))throw changed();
+    return current;
+  })).catch(error=>{
+    if(Number(error?.code)===404)throw changed();
+    throw error;
+  });
+  return {posts,media:sources[0]};
+}
 export async function circleCreative(tx:Tx,avatar:Doc,id:unknown,uid:string,revision?:string,knownCover?:string){
   if(!validMediaId(id)||!isLiveAvatar(avatar)||avatar.get('userId')!==uid)throw denied();
   const circle=await tx.get(avatar.ref.collection('circles').doc(id));
-  const posts=checkedCircle(avatar,circle,revision??circle.get('revision'));
-  const first=posts[0],media=await source(tx,avatar,first);
-  if(media.version!==first.version)throw changed();
-  const cover=media.cover??knownCover??await postCover(media);
+  const {posts,media}=await playablePublication(tx,avatar,circle,revision??circle.get('revision'));
+  const cover=media.cover??(knownCover?.startsWith('data:image/jpeg;base64,')?knownCover:await postCover(media));
   return {circle:{avatarId:avatar.id,id,title:circle.get('title'),revision:circle.get('revision')},
-    cover,name:circle.get('title'),artist:String(avatar.get('displayName')||avatar.get('name')||''),version:first.version};
+    postTitles:posts.map(p=>p.title),
+    cover,name:circle.get('title'),artist:String(avatar.get('displayName')||avatar.get('name')||''),version:media.version};
 }
 export function checkedCircle(avatar:Doc,circle:Doc,revision:unknown) {
   if (!avatar.exists || avatar.get('deleting') || !validMediaId(avatar.get('userId')) ||
       circle.get('active') !== true || circle.get('ownerId') !== avatar.get('userId')) throw denied();
   if (circle.get('revision') !== revision) throw changed();
   return circle.get('posts') as PublishedPost[];
+}
+// A sponsor needs at least one path a new participant can complete, even
+// when an older Circle still says active after losing a media source.
+export async function availableCircleChat(tx:Tx,avatar:Doc):Promise<boolean>{
+  if(!isLiveAvatar(avatar))return false;
+  const query=avatar.ref.collection('circles').where('active','==',true).orderBy(FieldPath.documentId());
+  let page=await tx.get(query.limit(10));
+  for(;;){
+    for(const circle of page.docs){
+      const revision=circle.get('revision');
+      if(!validMediaId(revision)||circle.get('ownerId')!==avatar.get('userId'))continue;
+      try{
+        await playablePublication(tx,avatar,circle,revision);
+        return true;
+      }catch(error){
+        if(Number((error as any).code)!==404&&!(error instanceof HttpsError&&
+          ['failed-precondition','permission-denied','not-found'].includes(error.code)))throw error;
+      }
+    }
+    if(page.size<10)return false;
+    page=await tx.get(query.startAfter(page.docs[9]).limit(10));
+  }
 }
 export async function chatMembership(tx:Tx,avatar:Doc,uid:string,id:unknown,revision:unknown) {
   if (!validMediaId(id)) throw denied();

@@ -1,6 +1,6 @@
 import {musicLicensing} from './campaign-music-licensing.js';
 import {enterUserView,ghostManagement} from './campaign-ghost.js';
-import {landingLanguage} from './campaign-language.js';
+import {campaignError,documentLanguage,landingDirection,landingLanguage} from './campaign-language.js';
 import {chatAdReporting} from './campaign-chat-ads.js';
 import {lookEditor} from './campaign-look-editor.js';
 import {sceneFor} from './campaign-look.js';
@@ -12,22 +12,41 @@ import {productPriceCents} from './campaign-euro-price.js';
 import {openPreviewCheckout,previewReturn,forgetPreviewReturn} from './campaign-checkout-preview.js';
 import {adConnectionPanel} from './campaign-ad-connections.js';
 import {campaignAdPreview} from './campaign-ad-preview.js';
-import {setupCuration,mediaRef,ownerCount} from './campaign-curation.js';
+import {setupCuration,mediaRef} from './campaign-curation.js';
 import {DraftSelection} from './campaign-draft-selection.js';
-import {genres,presets,findPreset,renderEdition,renderQuestions,showMediaPrice} from './campaign-templates.js';
+import {genres,genreName,presets,findPreset,renderEdition,renderQuestions,showMediaPrice} from './campaign-templates.js';
 
-const shopLabels=await curationLabels();
+const preferred=documentLanguage();
+// Tamil is offered on public shop pages only.
+document.documentElement.lang=preferred==='ta'?'de':preferred;
+document.documentElement.dir=landingDirection(document.documentElement.lang);
+const messages=await curationLabels();
+const language=document.documentElement.lang;
+const shopLabels={...messages,locale:language};
+const adminText=key=>shopLabels['campaignAdmin.'+key];
+const adminError=error=>campaignError(error,shopLabels);
+el('timelineImpressions').textContent=(1000).toLocaleString(language);
+el('search').placeholder=shopLabels[el('search').dataset.placeholder];
+for(const element of document.querySelectorAll('[data-title]'))element.title=shopLabels[element.dataset.title];
+for(const element of document.querySelectorAll('[data-aria]')){
+  element.setAttribute('aria-label',shopLabels[element.dataset.aria]);
+}
+for(const element of document.querySelectorAll('[data-insert]')){
+  const copy=shopLabels[element.dataset.insert],value=element.querySelector('strong');
+  if(!copy)continue;
+  const [before,after]=copy.split(/\{(?:email|project)\}/);
+  element.replaceChildren(before,value,after);
+}
 let ghostSession;
 const ghostDesk=ghostManagement(shopLabels,()=>ghostSession);
 for(const element of document.querySelectorAll('[data-label]')){
   if(shopLabels[element.dataset.label])element.textContent=shopLabels[element.dataset.label];
 }
-const chatAdStats = chatAdReporting();
+const chatAdStats = chatAdReporting(adminText,adminError);
 const lookLabel=key=>shopLabels['campaignLook.'+key]||key;
 for(const e of document.querySelectorAll('[data-look]'))e.textContent=lookLabel(e.dataset.look);
-const translatePreview=(language,texts)=>call('previewTranslation',{language,texts});
 const appearance=lookEditor({changed:saveDraft,label:lookLabel,baseLabels:shopLabels,
-  translate:translatePreview,initialLanguage:sessionStorage.getItem('hauau.previewLanguage')||'de'});
+  initialLanguage:sessionStorage.getItem('hauau.previewLanguage')||language});
 const masterId='showcase-master-text-v1';
 const copyFields=[['headerLead','masterLead','defaultLead'],['headerAccent','masterAccent','defaultAccent'],['description','masterDescription','creatorLine']];
 let masterRevision=0;
@@ -54,7 +73,7 @@ el('saveMasterCopy').onclick=async event=>{
     const result=await call('saveTemplate',{id:masterId,page,revision:masterRevision});
     loadMaster({page,revision:result.revision},true);state.textContent=lookLabel('masterSaved');
   }catch(error){
-    state.textContent=error.message;
+    state.textContent=adminError(error);
     if(error.code==='functions/aborted'){await loadTemplates();state.textContent=lookLabel('masterConflict');}
   }finally{save.disabled=false;fields.forEach(field=>field.readOnly=false);}
 };
@@ -65,12 +84,12 @@ function effectiveCopy(design){
     accentText:design.look?.accentText?.trim()||el('headerAccent').placeholder}};
 }
 const draftMedia=new DraftSelection();
-let draft=crypto.randomUUID(),sponsorId=crypto.randomUUID(),templates=[],tariff,revision,currentUser;
-const musicPolicy=musicLicensing(()=>currentUser,shopLabels);
-const connections=adConnectionPanel();
-const clips=campaignAdPreview(el('adClipDialog'),input=>invoke('paidPromotion',{action:'adPreview',...input}));
-const tabNames={connections:'Werbekonten',discover:'Avatare finden',catalog:'Kampagne erstellen',applications:'Owner-Anfragen',overview:'Kampagnen',sponsoring:'Sponsoring',pricing:'Preise',gifts:el('gifts').querySelector('h2').textContent,declarations:'Vertragserklärungen',roles:'Admins'};
-tabNames.ghost='GHOST · White Labels';
+let draft=crypto.randomUUID(),sponsorId=crypto.randomUUID(),templates=[],tariff,priceDraft,revision,currentUser;
+const musicPolicy=musicLicensing(()=>currentUser,shopLabels,adminError);
+const connections=adConnectionPanel(adminText,adminError);
+const clips=campaignAdPreview(el('adClipDialog'),input=>invoke('paidPromotion',{action:'adPreview',...input}),adminText,adminError);
+const tabNames={connections:adminText('accounts'),discover:el('pageTitle').textContent,catalog:adminText('catalog'),applications:adminText('applications'),overview:adminText('overview'),sponsoring:adminText('sponsoring'),pricing:adminText('pricing'),gifts:el('gifts').querySelector('h2').textContent,declarations:adminText('declarations'),roles:adminText('admins')};
+tabNames.ghost='GHOST · '+adminText('whiteLabels');
 const navPaths={
   ghost:'M4 21V10a8 8 0 0 1 16 0v11l-4-3-4 3-4-3z M9 10h1 M14 10h1',
   connections:'M3 7h18v12H3z M3 11h18 M7 15h4',
@@ -89,7 +108,7 @@ function navIcon(id){
   svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
   path.setAttribute('d',navPaths[id]);svg.append(path);return svg;
 }
-let activeTab, overviewRequest, overviewLoaded=false, overviewCampaigns=[];
+let activeTab, routeVersion=0, overviewRequest, overviewLoaded=false, overviewCampaigns=[],overviewGeneration=0;
 function toggleMenu(open){
   el('desk').classList.toggle('menu-open',open);
   el('menuToggle').setAttribute('aria-expanded',String(open));
@@ -114,16 +133,27 @@ document.addEventListener('keydown',event=>{
   }
 });
 async function showRoute(){
-  if(el('desk').hidden)return;
+  const desk=el('desk');
+  if(!adminRights?.current()||desk.hidden)return;
   const [requested,part]=location.hash.slice(1).split('/');
   const links=[...el('tabs').querySelectorAll('a')];
   const id=links.some(a=>a.hash==='#'+requested)?requested:links.some(a=>a.hash==='#discover')?'discover':'roles';
   const step=['landingpage','einladung'].includes(part)?part:'media';
+  const visit=++routeVersion,rights=adminRights;
+  const needsCampaign=id==='pricing'?!rights.pricesReady:['catalog','applications','overview'].includes(id)&&!rights.campaignReady;
   const previous=activeTab;activeTab=id;
   for(const link of links){
     if(link.hash==='#'+id)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
   }
-  for(const name of Object.keys(tabNames))el(name).hidden=name!==id;
+  for(const name of Object.keys(tabNames))el(name).hidden=name!==id||needsCampaign;
+  if(desk.hasAttribute('aria-busy')){
+    desk.removeAttribute('aria-busy');
+    for(const control of document.querySelectorAll('.header-controls, #discoverNext, .artist-toolbar, #discover details, #adminFooter'))control.inert=false;
+  }
+  const hasHome=!el('adminFooter').hidden;
+  if(id==='discover'&&history.state?.hauauSearchHome!==hasHome)
+    history.replaceState({...history.state,hauauSearchHome:hasHome},'');
+  el('adminHome').hidden=id==='discover';
   for(const link of el('editorNav').querySelectorAll('a')){
     const chosen=link.dataset.step===step;
     el(link.dataset.step).hidden=!chosen;
@@ -134,21 +164,37 @@ async function showRoute(){
   toggleMenu(false);el('account').open=false;
   el('pageTitle').textContent=tabNames[id];el('startCampaign').hidden=id!=='overview';el('discoverNext').hidden=id!=='discover';
   if(previous)window.scrollTo(0,0);
+  const loading=el('campaignLoading');
+  loading.hidden=!needsCampaign;
+  if(needsCampaign){
+    loading.textContent=shopLabels['creatorAd.loading'];
+    try{await (id==='pricing'?loadPrices():prepareCampaign());}
+    catch(error){
+      if(visit===routeVersion&&rights.current())
+        loading.replaceChildren(adminError(error),' ',button(shopLabels['campaignShop.retryTranslation'],showRoute));
+      return;
+    }
+    if(visit!==routeVersion||!rights.current())return;
+    loading.hidden=true;el(id).hidden=false;
+  }
   try{
     if(id==='ghost')await ghostDesk();
     if(id==='discover')await curator.discover();
     if(id==='catalog'&&step==='media')await curator.lists();
-    if(previous===id)return;
+    if(previous===id&&!needsCampaign)return;
     if(id==='overview'){
       if(!overviewLoaded)await refreshOverview();
       else void chatAdStats.load();
     }
     if(id==='connections')await connections.open();
     if(id==='applications')await applications();
-    if(id==='declarations')await declarations();
+    if(id==='declarations'&&!el('requests').childElementCount)await declarations();
     if(id==='gifts')await Promise.all([walletHistory(),loadPayoutPolicy()]);
     if(id==='pricing'&&!el('timelinePackage').hidden)await loadTimelinePrice();
-  }catch(error){if(activeTab===id)status(error.message);}
+  }catch(error){
+    if(!rights.current())return;
+    if(activeTab===id)status(adminError(error));
+  }
 }
 window.addEventListener('hashchange',showRoute);
 let activePreset=null, activeGenre=genres[0], lastTemplate='', publicOrigin, draftKey;
@@ -156,8 +202,8 @@ const page=()=>effectiveCopy(editPage());
 const campaignUrl=id=>new URL('/promotion.html?campaign='+encodeURIComponent(id),publicOrigin||location.origin).href;
 const inviteUrl=id=>'/promotion.html?offer='+encodeURIComponent(id);
 function target(){
-  el('target').replaceChildren(node('strong','Ziel-URL für die Anzeigen'),node('p',campaignUrl(draft)),
-    button('URL kopieren',()=>copyLink(campaignUrl(draft))));
+  el('target').replaceChildren(node('strong',adminText('target')),node('p',campaignUrl(draft)),
+    button(adminText('copyTarget'),()=>copyLink(campaignUrl(draft),shopLabels['campaignShop.linkCopied'])));
 }
 const draftFields=['seatLimit','title','description','color','layout','paid','deadline','start','end','facebookBudget','instagramBudget','discount'];
 let designSave, lastDesign='';
@@ -232,7 +278,7 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)designSave?
 function saveDraft(){
   if(!draftKey)return;
   const fields=Object.fromEntries(draftFields.map(id=>[id,id==='paid'?el(id).checked:el(id).value]));
-  const snapshot={id:draft,copyVersion:1,preset:activePreset?.id,template:el('templates').value,
+  const snapshot={id:draft,copyVersion:1,preset:activePreset?.id,template:el('templates').value,templateRevision,
     look:appearance.design(),genre:activeGenre.id,fields,items:draftMedia.items};
   const current=editPage(),encoded=JSON.stringify(current);
   if(designSave&&encoded!==lastDesign){lastDesign=encoded;designSave.queue(current);}
@@ -245,7 +291,7 @@ function saveDraft(){
     localStorage.setItem(draftKey+'.recent',draft);
   }catch{status(lookLabel('deviceStorageFull'));}
 }
-async function restoreDraft(uid){
+async function restoreDraft(rights){
   const session=readStored(sessionStorage,draftKey);
   const preferred=session?.id||localStorage.getItem(draftKey+'.recent');
   let remote,closed=false,unavailable;
@@ -256,7 +302,7 @@ async function restoreDraft(uid){
     if(['functions/permission-denied','functions/unauthenticated'].includes(error.code))throw error;
     unavailable=oldDesignServer(error)?'designUpdate':'designUnavailable';
   }
-  if(currentUser!==uid)return;
+  if(!rights.current())return;
   const id=remote?.id||preferred||draft;
   const saved=closed?null:session||readStored(localStorage,draftCacheKey(id));
   const journalKey=draftCacheKey(id)+'.pending';
@@ -280,6 +326,7 @@ async function restoreDraft(uid){
     appearance.restore(saved.look,saved.pendingLook);
     draftMedia.restore(saved.items,Number(el('seatLimit').value));
     el('templates').value=saved.template||'';
+    templateRevision=saved.templateRevision??0;
     if(!saved.fields.seatLimit)dateDefaults(true);
 
   }else defaults();
@@ -299,13 +346,14 @@ async function restoreDraft(uid){
 }
 function drawGallery(){
   el('roundGenre').value=activeGenre.id;
+  curator.setGenre(activeGenre.id);
   lastTemplate=el('templates').value;
   el('legacyLayout').hidden=true;
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden)el('preview').querySelectorAll('audio,video').forEach(m=>m.pause());});
 function showPreview(design,items,places=Number(el('seatLimit').value),back={}){
   design=effectiveCopy(design);
-  const language=landingLanguage(shopLabels,translatePreview,{preview:true});
+  const language=landingLanguage(shopLabels,{preview:true});
   const labels=language.labels;
   const dialog=el('previewDialog');
   const basket=campaignCart({labels,selected:new Set(back.selected),checkout:chosen=>openPreviewCheckout({
@@ -346,7 +394,7 @@ function showPreview(design,items,places=Number(el('seatLimit').value),back={}){
   async function loadPublicName(id){
     const [p]=(await invoke('getPublicAvatars',{id})).items;
     const first=p?.firstNamePublic?p.firstName:'',last=p?.lastNamePublic?p.lastName:'',nick=p?.nicknamePublic?p.nickname:'';
-    const publicName=[first,nick&&(first||last?'„'+nick+'“':nick),last].filter(Boolean).join(' ')||'Avatar';
+    const publicName=[first,nick&&(first||last?'„'+nick+'“':nick),last].filter(Boolean).join(' ')||shopLabels['moments.avatar'];
     paint(refs.filter(ref=>ref.avatarId===id).map(ref=>({...ref,publicName})));
   }
   if(refs.length)call('previewMediaPrices',{items:refs}).then(rows=>{
@@ -430,18 +478,18 @@ function selection(){curator.draw();}
 function slotPrice(){
   return tariff.ownerBudget+Math.round(tariff.ownerFee*(100-Number(el('discount').value))/100);
 }
-const curator=setupCuration({draftMedia,chooseFromRound,slotPrice,changed(){selection();saveDraft();}});
+const curator=setupCuration({labels:shopLabels,adminError,draftMedia,chooseFromRound,slotPrice,prepareCampaign,changed(){selection();saveDraft();}});
 function chooseFromRound(i){
     const g=genres.find(g=>g.id===i.genre);
     if(!g)throw Error(curator.label('styleUnknown'));
-    if(g!==activeGenre&&conflictingSelection(g))throw Error(curator.label('styleRequired').replace('{style}',g.name));
+    if(g!==activeGenre&&conflictingSelection(g))throw Object.assign(Error(),{requiredStyle:genreName(g.id,shopLabels)});
     if(g!==activeGenre)chooseGenre(g);
     curator.choose(i);
 }
 function applications(){
   return curator.applications(i=>{chooseFromRound(i);location.hash='catalog';});
 }
-el('refreshApplications').append(button('Aktualisieren',applications));
+el('refreshApplications').append(button(shopLabels['avatars.refreshTooltip'],applications));
 function conflictingSelection(g){
   return draftMedia.items.some(i=>(i.poolId||i.requestId)&&i.genre&&i.genre!==g.id);
 }
@@ -450,14 +498,14 @@ function chooseGenre(g){
     el('roundGenre').value=activeGenre.id;status(curator.label('lockedStyle'));return;
   }
   if(g===activeGenre)return;
-  const defaultTitle=!el('title').value||[activeGenre.name+' · hauau-Auswahl',activeGenre.name+' · Hauau-Auswahl'].includes(el('title').value)||el('title').value===activePreset?.name;
+  const defaultTitle=!el('title').value||[genreName(activeGenre.id,shopLabels)+' · hauau-Auswahl',genreName(activeGenre.id,shopLabels)+' · Hauau-Auswahl',genreName(activeGenre.id,shopLabels)+' · hauau'].includes(el('title').value)||el('title').value===activePreset?.name;
   activeGenre=g;
   if(activePreset?.tags){drawGallery();selection();saveDraft();return;}
   activePreset=presets.find(p=>p.genre===g);el('templates').value='';
-  if(defaultTitle)el('title').value=g.name+' · hauau-Auswahl';
+  if(defaultTitle)el('title').value=genreName(g.id,shopLabels)+' · hauau';
   el('color').value=activePreset.page.color;drawGallery();selection();saveDraft();
 }
-el('roundGenre').replaceChildren(...genres.map(g=>new Option(g.name,g.id)));
+el('roundGenre').replaceChildren(...genres.map(g=>new Option(genreName(g.id,shopLabels),g.id)));
 el('roundGenre').onchange=()=>chooseGenre(genres.find(g=>g.id===el('roundGenre').value));
 let previousSeatCount=4;
 el('seatLimit').onchange=()=>{
@@ -481,6 +529,7 @@ el('seatLimit').onchange=()=>{
   paidMode();selection();saveDraft();
 };
 function defaults(){
+  pendingTemplateId=null;
   el('seatLimit').value='4';previousSeatCount=4;el('paid').checked=true;activePreset=findPreset('thema1~sleeve~00000000~modern');
   el('templates').value='';el('title').value=activePreset.page.title;
   el('description').value='';el('color').value=activePreset.page.color;el('layout').value='grid';
@@ -496,35 +545,71 @@ function dateDefaults(onlyEmpty){
   }
 }
 async function loadTemplates(){
-  const result=await call('templates');loadMaster(result.items.find(t=>t.id===masterId));
+  const owner=adminRights,result=await call('templates');
+  if(!owner.current())return;
+  loadMaster(result.items.find(t=>t.id===masterId));
   templates=result.items.filter(t=>t.id!==masterId).map(t=>{const p=findPreset(t.id);return p?.tags?{...t,page:{...t.page,preset:p.id}}:t;});
   publicOrigin=result.publicOrigin;
   const previous=el('templates').value;
-  el('templates').replaceChildren(new Option('Eigener Entwurf',''),...templates.map(t=>new Option(findPreset(t.id)?.name||t.page.title,t.id)));
+  el('templates').replaceChildren(new Option(adminText('draft'),''),...templates.map(t=>new Option(findPreset(t.id)?.name||t.page.title,t.id)));
   el('templates').value=templates.some(t=>t.id===previous)?previous:'';
 }
-el('templates').onchange=()=>{const t=templates.find(t=>t.id===el('templates').value),preset=findPreset(t?.page.preset);
+let pendingTemplateId,templateRevision=0;
+el('templates').onchange=()=>{pendingTemplateId=null;const t=templates.find(t=>t.id===el('templates').value),preset=findPreset(t?.page.preset);
   if(preset&&!preset.tags&&conflictingSelection(preset.genre)){
     el('templates').value=lastTemplate;status(curator.label('lockedStyle'));return;
   }
+  templateRevision=t?.revision??0;
   activePreset=preset;if(t){
   for(const k of ['title','description','color','layout'])el(k).value=t.page[k];
   appearance.restore(t.page.look||{scene:sceneFor(preset)});
   if(activePreset&&!activePreset.tags){activeGenre=activePreset.genre;}
 }drawGallery();saveDraft();};
-el('templateActions').append(button('Vorlage speichern',async()=>{
+el('templateActions').append(button(adminText('saveTemplate'),async()=>{
   appearance.requireReady();
-  const id=el('templates').value||crypto.randomUUID();await call('saveTemplate',{id,page:page()});await loadTemplates();el('templates').value=id;lastTemplate=id;saveDraft();status('Vorlage gespeichert.');
+  const picker=el('templates'),selected=picker.value,owner=adminRights;
+  const id=selected||pendingTemplateId||crypto.randomUUID(),draftId=draft;
+  if(!selected)pendingTemplateId=id;
+  const design=page(),expected=selected?templateRevision:0;
+  let result;
+  try{
+    result=await call('saveTemplate',{id,page:design,revision:expected});
+  }catch(error){
+    if(!owner.current())return;
+    if(error.code!=='functions/aborted')throw error;
+    await loadTemplates();
+    if(!owner.current()||draft!==draftId||picker.value!==selected||(!selected&&pendingTemplateId!==id))return;
+    // Keep the edits as a separate draft. The user can save a new template
+    // or select the updated original without silently overwriting it.
+    picker.value=lastTemplate='';
+    pendingTemplateId=null;
+    templateRevision=0;
+    saveDraft();
+    status(adminText('draft')+' · '+lookLabel('masterConflict'));
+    return;
+  }
+  if(!owner.current())return;
+  const revision=result.revision??expected+1;
+  const stored=templates.find(t=>t.id===id);
+  if(stored)Object.assign(stored,{page:design,revision});
+  else templates.push({id,page:design,revision});
+  const option=[...picker.options].find(o=>o.value===id);
+  if(option)option.textContent=findPreset(id)?.name||design.title;
+  else picker.add(new Option(design.title,id));
+  if(draft!==draftId||picker.value!==selected||(!selected&&pendingTemplateId!==id))return;
+  templateRevision=revision;
+  pendingTemplateId=null;
+  picker.value=id;lastTemplate=id;saveDraft();status(adminText('savedTemplate'));
 }));
 el('paid').onchange=()=>{paidMode();selection();saveDraft();};
 const date=id=>new Date(el(id).value).getTime();
-el('invite').append(button('Einladung senden',async()=>{
+el('invite').append(button(shopLabels['campaignAdmin.files.sendOne'],async()=>{
   appearance.requireReady();
   const id=draft,paid=el('paid').checked,seatLimit=Number(el('seatLimit').value),groups=draftMedia.invitations(seatLimit);
   const items=[...groups.values()].flatMap(files=>[...files.values()]);
-  if(!el('title').value.trim()||!groups.size||groups.size>10)throw Error('Titel und ein bis zehn Owner auswählen.');
+  if(!el('title').value.trim()||!groups.size||groups.size>10)throw Error(adminText('selectOwners'));
   if(!['deadline','start','end'].every(k=>Number.isFinite(date(k)))||date('deadline')<=Date.now()||date('start')<date('deadline')+(paid?86400000:0)||date('end')<=date('start'))
-    throw Error('Termine prüfen. Bei bezahlten Plätzen müssen nach der Zusagefrist mindestens 24 Stunden bis zum Start bleiben.');
+    throw Error(adminText('dates'));
   const budgets=paid?drawAdBudget():{};
   if(!budgets)throw Error(curator.label('splitInvalid'));
   const create=paid?input=>invoke('paidPromotion',{action:'createWithPlatformBudgets',...input}):input=>call('createWithPlacements',input);
@@ -537,127 +622,195 @@ el('invite').append(button('Einladung senden',async()=>{
     curator.consumed(items);draftMedia.items=[];draft=crypto.randomUUID();defaults();
     designSave=trackDesign(draft,0,null);lastDesign=JSON.stringify(editPage());designStatus('');
     drawGallery();selection();paidMode();target();saveDraft();
-    overviewLoaded=false;location.hash='overview';status('Einladungen an '+ownerCount(groups.size)+' zugestellt.');
+    overviewLoaded=false;location.hash='overview';status(adminText('sent').replace('{count}',groups.size));
   }finally{el('catalog').inert=false;}
 }));
-const fields=[['ownerBudget',null],['ownerFee',null],['feeDiscount','Standardrabatt auf die Gebühr (%)'],['sponsor','100 Sponsoreneinblendungen (Cent netto)']];
+const fields=[['ownerBudget',null],['ownerFee',null],['feeDiscount',adminText('discount')],['sponsor',adminText('sponsorCost')]];
 function number(container,label,value,update){
   const l=node('label',label),i=node('input');i.type='number';i.min=0;i.step=1;i.value=value;i.oninput=()=>update(i.value===''?NaN:Number(i.value));l.append(i);container.append(l);
 }
 function packRows(){
   el('packs').replaceChildren();
-  for(const p of tariff.packages){const row=node('div');row.className='row';number(row,'Credits',p.credits,v=>p.credits=v);number(row,'Paketpreis (Cent)',p.cents,v=>p.cents=v);number(row,'Rabatt (%)',p.discount,v=>p.discount=v);
-    row.append(button('Entfernen',()=>{tariff.packages=tariff.packages.filter(x=>x!==p);packRows();}));el('packs').append(row);}
+  for(const p of priceDraft.packages){const row=node('div');row.className='row';number(row,shopLabels['campaignShop.creditUnit'],p.credits,v=>p.credits=v);number(row,adminText('packPrice'),p.cents,v=>p.cents=v);number(row,adminText('reduction'),p.discount,v=>p.discount=v);
+    row.append(button(shopLabels['campaignShop.remove'],()=>{priceDraft.packages=priceDraft.packages.filter(x=>x!==p);packRows();}));el('packs').append(row);}
 }
-let timelinePriceVersion;
-let fanLimits;
-el('fanLimits').onsubmit=async event=>{
-  event.preventDefault();
-  const form=event.currentTarget,button=form.querySelector('button');
-  if(button.disabled||!fanLimits)return;
-  button.disabled=true;
-  try{
-    fanLimits=await call('setFanVideoSettings',{seconds:form.elements.seconds.valueAsNumber,days:form.elements.days.valueAsNumber,previous:fanLimits});
-    status(shopLabels['creatorLanding.saved']);
-  }catch(error){status(error.message);await loadTimelinePrice();}
-  finally{button.disabled=false;}
-};
+let timelinePriceVersion,fanLimits,pricingRequest;
+const fanForm=el('fanLimits'),priceForm=el('timelinePriceForm');
 async function loadTimelinePrice(){
-  const [{quote},limits]=await Promise.all([call('timelinePackagePrice'),call('fanVideoSettings')]);
-  fanLimits=limits;
-  const form=el('fanLimits');
-  form.elements.seconds.value=limits.seconds;form.elements.days.value=limits.days;
-  form.querySelector('button').disabled=false;
-  timelinePriceVersion=quote?.version??null;
-  el('timelinePrice').value=quote?(quote.cents/100).toFixed(2):'';
-  el('timelinePriceForm').querySelector('button').disabled=false;
+  if(timelinePriceVersion!==undefined&&fanLimits)return;
+  if(pricingRequest)return pricingRequest;
+  const owner=adminRights;
+  pricingRequest=Promise.all([call('timelinePackagePrice'),call('fanVideoSettings')]).then(([{quote},limits])=>{
+    if(!owner.current())return;
+    fanLimits=limits;
+    for(const key of ['seconds','days']){
+      const input=fanForm.elements[key];
+      if(!input.value)input.value=limits[key];
+    }
+    timelinePriceVersion=quote?.version??null;
+    const input=el('timelinePrice');
+    if(!input.value)input.value=quote?(quote.cents/100).toFixed(2):'';
+    for(const form of [priceForm,fanForm])form.querySelector('button').disabled=false;
+  }).finally(()=>{if(owner.current())pricingRequest=null;});
+  return pricingRequest;
 }
-el('timelinePriceForm').onsubmit=async event=>{
+fanForm.onsubmit=async event=>{
   event.preventDefault();
-  const save=event.submitter, input=el('timelinePrice');
+  const form=event.currentTarget,button=form.querySelector('button'),owner=adminRights;
+  if(button.disabled||!fanLimits)return;
+  const {seconds,days}=form.elements;
+  button.disabled=seconds.readOnly=days.readOnly=true;
+  try{
+    const saved=await call('setFanVideoSettings',{seconds:seconds.valueAsNumber,days:days.valueAsNumber,previous:fanLimits});
+    if(!owner.current())return;
+    fanLimits=saved;status(shopLabels['creatorLanding.saved']);
+  }catch(error){
+    if(!owner.current())return;
+    status(adminError(error));
+    const current=await call('fanVideoSettings').catch(()=>null);
+    if(current&&owner.current())fanLimits=current;
+  }finally{button.disabled=seconds.readOnly=days.readOnly=false;}
+};
+priceForm.onsubmit=async event=>{
+  event.preventDefault();
+  const save=event.submitter,input=el('timelinePrice'),owner=adminRights;
   if(!save||save.disabled||timelinePriceVersion===undefined)return;
   save.disabled=input.disabled=true;
   try{
     const {quote}=await call('setTimelinePackagePrice',{previous:timelinePriceVersion,cents:Math.round(input.valueAsNumber*100)});
+    if(!owner.current())return;
     timelinePriceVersion=quote.version;status(shopLabels['creatorLanding.saved']);
-  }catch(error){status(error.message);await loadTimelinePrice();}
-  finally{save.disabled=input.disabled=false;}
+  }catch(error){
+    if(!owner.current())return;
+    status(adminError(error));
+    const current=await call('timelinePackagePrice').catch(()=>null);
+    if(current&&owner.current())timelinePriceVersion=current.quote?.version??null;
+  }finally{save.disabled=input.disabled=false;}
 };
-async function loadPrices(){
-  const [result]=await Promise.all([call('prices'),curator.localize()]);tariff=result.values;revision=result.revision;el('tariffs').replaceChildren();
-  for(const [k,label] of fields)number(el('tariffs'),label||curator.label(k==='ownerFee'?'slotFeeLabel':'slotBudgetLabel'),tariff[k],v=>tariff[k]=v);
-  packRows();el('budget').textContent=curator.label('slotTerms').replace('{budget}',money(tariff.ownerBudget)).replace('{fee}',money(tariff.ownerFee));
+function updateTariff(result){
+  tariff=result.values;revision=result.revision;
+  el('budget').textContent=curator.label('slotTerms').replace('{budget}',money(tariff.ownerBudget)).replace('{fee}',money(tariff.ownerFee));
   if(draftKey){paidMode();selection();}
 }
-el('priceActions').append(button('Weiteres Paket',()=>{tariff.packages.push({credits:100,cents:125,discount:0});packRows();}),button('Preise speichern',async()=>{await call('setPrices',{values:tariff,revision});await loadPrices();status('Preise gespeichert.');}));
-el('sponsorActions').append(button('Buchungslink erstellen',async()=>{const r=await call('bookSponsor',{id:sponsorId,avatarId:el('avatar').value,partner:el('partner').value});
-  sponsorId=crypto.randomUUID();el('sponsorActions').append(actionLink('Sponsorangebot öffnen','/promotion.html?sponsor='+r.id));}));
-async function overview(){
-  const r=await call('dashboard');overviewCampaigns=r.campaigns;el('bookings').replaceChildren();
-  const when=ms=>new Date(ms).toLocaleString('de-DE',{dateStyle:'short',timeStyle:'short'});
-  const state={recruiting:'Einladungsrunde offen',invited:'Einladungen verschickt',funded:'Finanziert',submitted:'Anzeigen geschaltet',published:'Freigegeben',finished:'Beendet',expired:'Abgelaufen',closed:'Abgeschlossen'};
-  const payments={outstanding:'Zahlung offen',open:'Checkout offen',paid:'Bezahlt',refunded:'Erstattet',refundPending:'Erstattung läuft',refundReview:'Erstattung prüfen',free:'Kostenfreier Platz'};
+function showPrices(result){
+  updateTariff(result);
+  priceDraft=structuredClone(tariff);
+  el('tariffs').replaceChildren();
+  for(const [k,label] of fields)number(el('tariffs'),label||curator.label(k==='ownerFee'?'slotFeeLabel':'slotBudgetLabel'),tariff[k],v=>priceDraft[k]=v);
+  packRows();
+}
+function loadPrices(){
+  const owner=adminRights;
+  if(owner.pricesReady)return;
+  return owner.priceRequest??=call('prices').then(result=>{
+    if(!owner.current())return;
+    showPrices(result);owner.pricesReady=true;
+  }).finally(()=>{owner.priceRequest=null;});
+}
+el('priceActions').append(button(adminText('morePack'),()=>{
+  priceDraft.packages.push({credits:100,cents:125,discount:0});packRows();
+}),button(adminText('savePrices'),async()=>{
+  const owner=adminRights;
+  const panels=[el('tariffs'),el('packs'),el('priceActions')];
+  for(const panel of panels)panel.inert=true;
+  try{
+    const saved=await call('setPrices',{values:priceDraft,revision});
+    if(!owner.current())return;
+    showPrices(saved);status(adminText('pricesSaved'));
+  }catch(error){
+    if(!owner.current())return;
+    if(error.code==='functions/invalid-argument'){status(adminText('priceInvalid'));return;}
+    if(error.code==='functions/aborted'){
+      const current=await call('prices');
+      if(!owner.current())return;
+      // Preserve the draft. The next explicit save uses the new revision.
+      updateTariff(current);
+      status(shopLabels['campaignLook.designConflict']);
+      return;
+    }
+    throw error;
+  }finally{for(const panel of panels)panel.inert=false;}
+}));
+el('sponsorActions').append(button(adminText('bookingLink'),async()=>{const r=await call('bookSponsor',{id:sponsorId,avatarId:el('avatar').value,partner:el('partner').value});
+  sponsorId=crypto.randomUUID();el('sponsorActions').append(actionLink(adminText('openSponsor'),'/promotion.html?sponsor='+r.id));}));
+async function overview(after,more){
+  const owner=currentUser;
+  let generation=overviewGeneration;
+  const r=await call('dashboard',after?{after}:{});
+  if(generation!==overviewGeneration||currentUser!==owner)return;
+  if(!after){generation=++overviewGeneration;overviewCampaigns=[];el('bookings').replaceChildren();}
+  more?.remove();
+  overviewCampaigns.push(...r.campaigns);
+  const when=ms=>new Date(ms).toLocaleString(language,{dateStyle:'short',timeStyle:'short'});
+  const state={recruiting:adminText('recruiting'),invited:adminText('invited'),funded:adminText('funded'),submitted:adminText('submitted'),published:adminText('published'),finished:adminText('finished'),expired:shopLabels['creatorAd.expired'],closed:adminText('closed')};
+  const payments={outstanding:shopLabels['creatorAd.open'],open:adminText('open'),paid:adminText('paid'),refunded:shopLabels['creatorAd.refunded'],refundPending:adminText('refundPending'),refundReview:adminText('refundReview'),free:adminText('free')};
+  const delivery={stopped:adminText('adStopped'),submitting:adminText('preparing'),submitted:adminText('submitted')};
+  const sponsorship={active:shopLabels['timelineAd.active'],paused:shopLabels['timelineAd.paused'],complete:adminText('closed'),offered:adminText('sponsorOffered'),unavailable:shopLabels['campaign.unavailable']};
   for(const c of r.campaigns){
     const a=node('article'), slots=node('div');
-    const phase=c.live?'Onepager live':Date.now()>=c.end?'Laufzeit beendet':(['funded','published'].includes(c.status)?'Start geplant':state[c.status]||c.status);
-    a.append(node('h3',c.page.title),node('p',phase+' · '+c.confirmed+'/'+(c.seatLimit??c.items.length)+(c.paid?' Plätze bezahlt':' Plätze freigegeben')),
-      node('p',when(c.start)+' – '+when(c.end)+' · Einladungsfrist '+when(c.deadline)));
-    if(c.seatLimit)a.append(node('p',c.invitedCount+' eingeladen · '+c.reserved+' reserviert · '+c.waiting+' auf der Warteliste'));
+    const phase=c.fundingReview?adminText('fundingReview'):c.live?adminText('live'):Date.now()>=c.end?adminText('ended'):(['funded','published'].includes(c.status)?adminText('planned'):state[c.status]||adminText('attention'));
+    a.append(node('h3',c.page.title),node('p',phase+' · '+c.confirmed+'/'+(c.seatLimit??c.items.length)+' '+adminText(c.paid?'paidSlots':'releasedSlots')),
+      node('p',when(c.start)+' – '+when(c.end)+' · '+adminText('deadline')+' '+when(c.deadline)));
+    if(c.seatLimit)a.append(node('p',c.invitedCount+' '+shopLabels['offer.invited']+' · '+c.reserved+' '+shopLabels['offer.reserved']+' · '+c.waiting+' '+shopLabels['offer.waitlist']));
     if(c.adMode==='automatic'){
-      const booking={waiting:'Wartet auf vollständige Finanzierung',preparing:'Anzeigen werden vorbereitet',scheduled:'Anzeigen gebucht',test:'Testzahlung · keine Werbeausgaben',attention:'Prüfung erforderlich',finished:'Werbung beendet'};
-      a.append(node('p','Anzeigenbuchung · '+(booking[c.adBooking]||'Ausstehend')));
+      const booking={waiting:adminText('waiting'),preparing:adminText('preparing'),scheduled:adminText('scheduled'),test:adminText('test'),attention:adminText('attention'),finished:adminText('adEnd')};
+      a.append(node('p',adminText('adBooking')+' · '+(booking[c.adBooking]||shopLabels['payment.pending'])));
     }
     if(c.paid){
       const channels=c.facebookBudget==null?[['Meta','meta'],['TikTok','tiktok']]:[['Facebook','facebook'],['Instagram','instagram'],['TikTok','tiktok']];
-      for(const [name,key] of channels)a.append(node('p',name+' · '+money(c[key+'Budget'])+(c[key+'Budget']?' · '+(c[key+'State']||'ausstehend'):'')));
+      for(const [name,key] of channels)a.append(node('p',name+' · '+money(c[key+'Budget'])+(c[key+'Budget']?' · '+(delivery[c[key+'State']]||shopLabels['payment.pending']):'')));
     }
-    for(const error of c.errors)a.append(node('p',error));
+    for(const error of new Set(c.errors.map(code=>adminText(code)||adminText('attention'))))a.append(node('p',error));
     const url=actionLink(campaignUrl(c.id),campaignUrl(c.id));url.className='booking-url';a.append(url);
     const controls=node('div');controls.className='actions';
-    controls.append(button('Werbeplätze prüfen',async()=>{
+    controls.append(button(adminText('placements'),async()=>{
       const result=await call('placements',{id:c.id});
       slots.replaceChildren(...result.items.map(row=>{
         const line=node('div');line.className='placement-row';
         line.append(node('strong',row.media.map(i=>[i.owner,i.name,...(i.positions||[]).map(n=>curator.label('seat').replace('{n}',n))].join(' · ')).join(', ')),
-          node('span',row.state?({invited:'Eingeladen',reserved:'Reserviert bis '+when(row.until),paid:'Bestätigt',waiting:'Warteliste',declined:'Abgelehnt',expired:'Reservierung abgelaufen',pool:'Kandidatenpool'})[row.state]:row.acceptedAt?'Zugestimmt · '+when(row.acceptedAt):'Eingeladen · Zusage offen'),
-          node('span',row.state&&row.payment==='outstanding'&&row.state!=='reserved'?'':(payments[row.payment]||row.payment)+(row.paidAt?' · '+when(row.paidAt):'')));
+          node('span',row.state?({invited:shopLabels['offer.invited'],reserved:shopLabels['offer.reservedUntil'].replace('{date}',when(row.until)),paid:adminText('confirmed'),waiting:shopLabels['offer.waitlist'],declined:shopLabels['offer.declined'],expired:adminText('expired'),pool:adminText('pool')})[row.state]:row.acceptedAt?adminText('accepted')+' · '+when(row.acceptedAt):adminText('pendingInvite')),
+          node('span',row.state&&row.payment==='outstanding'&&row.state!=='reserved'?'':(payments[row.payment]||adminText('attention'))+(row.paidAt?' · '+when(row.paidAt):'')));
         return line;
       }));
-    }),button('Vorschau',()=>showPreview(c.page,c.items,c.seatLimit??4,{campaignId:c.id})),button('Ziel-URL kopieren',()=>copyLink(campaignUrl(c.id))),
-      button('Einladungslink kopieren',()=>copyLink(inviteUrl(c.id))),
-      button('Auswertung',async()=>a.append(node('p',await campaignReport(c.id,c.paid)))));
+    }),button(adminText('preview'),()=>showPreview(c.page,c.items,c.seatLimit??4,{campaignId:c.id})),button(adminText('copyTarget'),()=>copyLink(campaignUrl(c.id),shopLabels['campaignShop.linkCopied'])),
+      button(adminText('copyInvite'),()=>copyLink(inviteUrl(c.id),shopLabels['campaignShop.linkCopied'])),
+      button(adminText('results'),async()=>a.append(node('p',await campaignReport(c.id,c.paid,shopLabels)))));
     if(c.adMode==='automatic'&&c.paid&&['funded','submitted'].includes(c.status)&&c.items.length&&Date.now()<c.end)
-      controls.prepend(button('Videoanzeigen ansehen',()=>clips.open(c)));
+      controls.prepend(button(adminText('viewAds'),()=>clips.open(c)));
     if(c.seatLimit&&c.status==='recruiting'&&Date.now()<c.deadline&&c.invitedCount<10)
-      controls.append(button('Weitere Owner einladen',()=>curator.remaining(c,slots,refreshOverview)));
+      controls.append(button(adminText('inviteMore'),()=>curator.remaining(c,slots,refreshOverview)));
     if(c.seatLimit&&c.paid&&c.adMode!=='automatic'&&!c.adsBound&&['recruiting','funded'].includes(c.status)&&Date.now()<c.end){
       const details=node('details'),meta=node('input'),tiktok=node('input');
-      details.append(node('summary','Anzeigen verbinden'),node('p','Geplantes Budget für Meta '+money(c.metaBudget)+' und für TikTok '+money(c.tiktokBudget)+'.'));
-      for(const [label,input] of [['Meta-Kampagnen-ID',meta],['TikTok-Kampagnen-ID',tiktok]]){
+      details.append(node('summary',adminText('connect')),node('p',shopLabels['creatorAd.budget']+' · Meta '+money(c.metaBudget)+' · TikTok '+money(c.tiktokBudget)));
+      for(const [label,input] of [['Meta · '+adminText('campaignId'),meta],['TikTok · '+adminText('campaignId'),tiktok]]){
         const field=node('label',label);input.inputMode='numeric';field.append(input);details.append(field);
       }
-      details.append(button('Anzeigen prüfen und verbinden',async()=>{
-        if(!/^\d+$/.test(meta.value)||!/^\d+$/.test(tiktok.value))throw Error('Beide Kampagnen-IDs eingeben.');
+      details.append(button(adminText('bind'),async()=>{
+        if(!/^\d+$/.test(meta.value)||!/^\d+$/.test(tiktok.value))throw Error(adminText('both'));
         await invoke('paidPromotion',{action:'bindAds',id:c.id,meta:meta.value,tiktok:tiktok.value});await refreshOverview();
       }));a.append(details);
     }
     a.append(controls,slots);el('bookings').append(a);
   }
-  for(const s of r.sponsors)el('bookings').append(node('p',s.partner+' · '+s.status+' · '+s.count+'/100 Einblendungen'));
-  if(!el('bookings').children.length)el('bookings').append(node('p','Bisher liegen keine Kampagnen oder Buchungen vor.'));
+  for(const s of r.sponsors)el('bookings').append(node('p',s.partner+' · '+(sponsorship[s.status]||adminText('attention'))+(s.status==='paused'?' · '+s.id:'')+' · '+s.count+'/100 '+shopLabels['timelineAd.view']+
+    (s.payment?' · '+(payments[s.payment]||adminText('attention'))+' · '+s.id:'')));
+  if(r.next)el('bookings').append(button(shopLabels['timelineAd.more'],control=>
+    generation===overviewGeneration&&currentUser===owner&&overview(r.next,control)));
+  if(!el('bookings').children.length)el('bookings').append(node('p',adminText('noBookings')));
   overviewLoaded=true;
 }
 function refreshOverview(){
-  overviewRequest??=Promise.all([overview(),chatAdStats.load()]).finally(()=>{overviewRequest=null;});
-  return overviewRequest;
+  if(overviewRequest)return overviewRequest;
+  const request=Promise.all([overview(),chatAdStats.load()]).finally(()=>{if(overviewRequest===request)overviewRequest=null;});
+  overviewRequest=request;return request;
 }
-el('refresh').append(button('Aktualisieren',refreshOverview));el('appoint').append(button('Admin ernennen',async()=>{await call('appoint',{email:el('adminEmail').value});el('adminEmail').value='';status('Admin ernannt.');}));
+el('refresh').append(button(shopLabels['avatars.refreshTooltip'],refreshOverview));el('appoint').append(button(adminText('appoint'),async()=>{await call('appoint',{email:el('adminEmail').value});el('adminEmail').value='';status(adminText('appointed'));}));
 let historyGeneration=0;
-const walletActions={gift:'Credits schenken',premium:el('giftForm').operation.querySelector('[value=premium]').textContent,debit:'Credits abziehen',freeze:'Guthaben sperren',unfreeze:'Guthaben freigeben',holdPayout:'Auszahlungen sperren',releasePayout:'Auszahlungen freigeben'};
+const walletActions={gift:adminText('gift'),premium:el('giftForm').operation.querySelector('[value=premium]').textContent,debit:adminText('debit'),freeze:adminText('freeze'),unfreeze:adminText('unfreeze'),holdPayout:adminText('hold'),releasePayout:adminText('release')};
 const giftUnits={days:'day',weeks:'week',months:'month'};
 const giftUnitOf=gift=>Object.keys(giftUnits).find(unit=>gift[unit]!=null);
 const giftCountLabel=(unit,count)=>new Intl.NumberFormat(document.documentElement.lang,{style:'unit',unit:giftUnits[unit],unitDisplay:'long'}).format(count);
-const giftDeadline=ms=>(shopLabels['storage.giftUntil']??'Premium · {date}').replace('{date}',new Date(ms).toLocaleDateString(document.documentElement.lang));
+const giftDeadline=ms=>shopLabels['storage.giftUntil'].replace('{date}',new Date(ms).toLocaleDateString(document.documentElement.lang));
 const historyLocale=document.documentElement.lang;
 const bookingTime=new Intl.DateTimeFormat(historyLocale,{dateStyle:'short',timeStyle:'medium'});
 const periodDate=new Intl.DateTimeFormat(historyLocale,{dateStyle:'short'});
@@ -675,7 +828,7 @@ function renderHistory(items,operation){
   if(!items.length){
     const empty=body.insertRow().insertCell();
     empty.colSpan=2+Number(!el('historyAmount').hidden)+Number(!el('historyPeriod').hidden);
-    empty.textContent=shopLabels['adminGifts.empty']??'Keine Buchungen';
+    empty.textContent=shopLabels['adminGifts.empty'];
   }
   for(const row of items){
     const tr=node('tr'), booked=node('td');
@@ -758,7 +911,11 @@ async function walletHistory(index=historyIndex){
     renderHistory(historyPages[index].items,operation.value);
     el('walletPage').textContent=String(index+1);
   }catch(error){
-    if(generation===historyGeneration)status(error.message);
+    if(generation!==historyGeneration)return;
+    if(accessRevoked(error)){
+      clearPrincipalData();
+    }
+    status(adminError(error));
   }finally{
     if(generation===historyGeneration){
       el('walletPrev').disabled=historyIndex===0;
@@ -770,20 +927,35 @@ historyFilters.onchange=()=>walletHistory(0);
 historyFilters.onsubmit=event=>{event.preventDefault();walletHistory(0);};
 el('walletPrev').onclick=()=>walletHistory(historyIndex-1);
 el('walletNext').onclick=()=>walletHistory(historyIndex+1);
-async function loadPayoutPolicy(){
-  const {tariff}=await call('payoutTariff');
-  el('feePolicy').textContent=tariff?'Hinterlegter Stripe-Vertragstarif':'Der Auszahlungstarif ist noch offen.';
+async function loadPayoutPolicy(update){
+  const owner=adminRights,generation=principalGeneration;
+  if(!owner?.current()||owner.role!=='principal')return;
+  let tariff;
+  try{
+    if(update){
+      await call('setPayoutTariff',update);
+      if(!owner.current()||generation!==principalGeneration)return;
+    }
+    ({tariff}=await call('payoutTariff'));
+    if(!owner.current()||generation!==principalGeneration)return;
+  }catch(error){
+    if(!owner.current()||generation!==principalGeneration)return;
+    if(accessRevoked(error))clearPrincipalData();
+    throw error;
+  }
+  if(update)status(adminText('feeSaved'));
+  el('feePolicy').textContent=tariff?adminText('feeSet'):adminText('feeMissing');
   el('feePayer').value=tariff?(tariff.direct?'direct':'platform'):'';
   el('payoutFixed').value=tariff?.fixedCents??'';el('payoutPercent').value=tariff?tariff.basisPoints/100:'';
 }
-el('savePayoutFee').append(button('Auszahlungstarif speichern',async()=>{
+el('savePayoutFee').append(button(adminText('saveFee'),async()=>{
   const mode=el('feePayer').value,direct=mode==='direct';
-  if(!mode||(!direct&&(!el('payoutFixed').value||!el('payoutPercent').value)))throw Error('Vertragstarif vollständig eintragen.');
-  if(!window.confirm('Diesen Tarif für neue Auszahlungen übernehmen?'))return;
-  await call('setPayoutTariff',{direct,fixedCents:direct?0:el('payoutFixed').valueAsNumber,basisPoints:direct?0:Math.round(el('payoutPercent').valueAsNumber*100)});
-  await loadPayoutPolicy();status('Auszahlungstarif gespeichert.');
+  if(!mode||(!direct&&(!el('payoutFixed').value||!el('payoutPercent').value)))throw Error(adminText('feeInvalid'));
+  if(!window.confirm(adminText('acceptFee')))return;
+  await loadPayoutPolicy({direct,fixedCents:direct?0:el('payoutFixed').valueAsNumber,basisPoints:direct?0:Math.round(el('payoutPercent').valueAsNumber*100)});
 }));
 function enableCreditGifts(user) {
+  const rights=adminRights;
   const form=el('giftForm'), submit=form.querySelector('button');
   const storageKey='hauau.creditGift.'+user.auth.app.options.projectId+'.'+user.uid;
   let pending=JSON.parse(sessionStorage.getItem(storageKey));
@@ -800,7 +972,7 @@ function enableCreditGifts(user) {
   function showPending() {
     form.recipient.readOnly=form.credits.readOnly=!!pending;
     form.operation.disabled=form.reason.readOnly=!!pending;
-    submit.textContent=pending?'Buchung prüfen und abschließen':'Buchung bestätigen';
+    submit.textContent=pending?adminText('retryBooking'):adminText('confirm');
     if(pending){form.recipient.value=pending.email;form.credits.value=pending.credits;form.operation.value=pending.operation??'gift';form.reason.value=pending.reason??'';}
     const premium=form.operation.value==='premium';
     form.credits.disabled=!['gift','debit'].includes(form.operation.value);
@@ -813,36 +985,52 @@ function enableCreditGifts(user) {
     }
     form.reason.required=form.operation.value!=='gift'&&!premium;
   }
-  el('walletLookup').replaceChildren(button('Guthaben der eingegebenen E-Mail prüfen',async()=>{
-    if(currentUser!==user.uid || !form.recipient.reportValidity())return;
-    const email=form.recipient.value.trim();
-    const row=await call('walletStatus',{email});
-    if(currentUser===user.uid)status(email+' · '+row.credits+' Credits, davon '+row.withdrawable+
-      ' auszahlbar.'+(row.frozen?' Guthaben gesperrt.':'')+(row.payoutHold?' Auszahlung gesperrt.':''));
+  el('walletLookup').replaceChildren(button(adminText('lookup'),async()=>{
+    if(!rights.current() || !form.recipient.reportValidity())return;
+    const email=form.recipient.value.trim(),generation=principalGeneration;
+    let row;
+    try{row=await call('walletStatus',{email});}
+    catch(error){
+      if(!rights.current()||generation!==principalGeneration)return;
+      if(accessRevoked(error))clearPrincipalData();
+      throw error;
+    }
+    if(rights.current()&&generation===principalGeneration&&email===form.recipient.value.trim())status(email+' · '+row.credits+' '+shopLabels['campaignShop.creditUnit']+' · '+adminText('withdrawable')+' '+row.withdrawable+
+      (row.frozen?' · '+adminText('frozen'):'')+(row.payoutHold?' · '+adminText('held'):''));
   }));
   form.operation.onchange=showPending;
   form.giftUnit.onchange=showCounts;
   showPending();
   form.onsubmit=async event=>{
     event.preventDefault();
-    if(submit.disabled||currentUser!==user.uid)return;
+    if(submit.disabled||!rights.current())return;
+    const generation=principalGeneration;
     const email=form.recipient.value.trim().toLowerCase(), credits=form.credits.disabled?0:form.credits.valueAsNumber;
     const operation=form.operation.value,reason=form.reason.value.trim();
-    if(!Number.isSafeInteger(credits)||(!form.credits.disabled&&credits<1)){status('Bitte eine positive ganze Creditanzahl eingeben.');return;}
+    if(!Number.isSafeInteger(credits)||(!form.credits.disabled&&credits<1)){status(adminText('invalidCredits'));return;}
     const premium=operation==='premium',unit=form.giftUnit.value,count=Number(form.giftCount.value);
-    const amount=premium?giftCountLabel(unit,count):credits?credits+' Credits':'';
-    if(!pending&&!window.confirm([walletActions[operation],email,amount].filter(Boolean).join(' · ')+'?'))return;
+    const amount=premium?giftCountLabel(unit,count):credits?credits+' '+shopLabels['campaignShop.creditUnit']:'';
     submit.disabled=true;
     try {
-      pending??={id:crypto.randomUUID(),email,credits,operation,reason,...(premium&&{[unit]:count})};
+      if(!pending){
+        const {recipientKey}=await call('walletStatus',{email,recipientOnly:true});
+        if(!rights.current()||generation!==principalGeneration)return;
+        if(!recipientKey)throw Error(shopLabels['auth.errorNetworkFailed']);
+        if(form.recipient.value.trim().toLowerCase()!==email||form.operation.value!==operation||
+          form.reason.value.trim()!==reason||(!form.credits.disabled&&form.credits.valueAsNumber!==credits)||
+          (premium&&(form.giftUnit.value!==unit||Number(form.giftCount.value)!==count)))return;
+        if(!window.confirm([walletActions[operation],email,amount].filter(Boolean).join(' · ')+'?'))return;
+        pending={id:crypto.randomUUID(),recipientKey,email,credits,operation,reason,...(premium&&{[unit]:count})};
+      }
       sessionStorage.setItem(storageKey,JSON.stringify(pending));
       showPending();
-      const receipt=await call('giftCredits',pending);
+      // A legacy retry without an account binding may only replay a receipt.
+      const receipt=await call('giftCredits',{...pending,recipientKey:pending.recipientKey??''});
       sessionStorage.removeItem(storageKey);
       pending=null;
-      if(currentUser!==user.uid)return;
+      if(!rights.current()||generation!==principalGeneration)return;
       form.reset();
-      status(premium?email+' · '+giftDeadline(receipt.giftUntil):'Buchung bestätigt. Guthaben danach: '+receipt.balanceAfter.toLocaleString('de-DE')+' Credits.');
+      status(premium?email+' · '+giftDeadline(receipt.giftUntil):adminText('booked')+' '+receipt.balanceAfter.toLocaleString(language)+' '+shopLabels['campaignShop.creditUnit']);
       el('historyOperation').value=operation;
       resetHistory();
       await walletHistory();
@@ -850,47 +1038,174 @@ function enableCreditGifts(user) {
       if(['functions/not-found','functions/failed-precondition','functions/invalid-argument','functions/permission-denied'].includes(error.code)){
         sessionStorage.removeItem(storageKey);pending=null;
       }
-      if(currentUser===user.uid)status(error.message);
-    } finally {if(currentUser===user.uid){showPending();submit.disabled=false;}}
+      if(!rights.current()||generation!==principalGeneration)return;
+      if(accessRevoked(error))clearPrincipalData();
+      status(adminError(error));
+    } finally {
+      if(rights.current()&&generation===principalGeneration){showPending();submit.disabled=false;}
+    }
   };
 }
-let declarationCursor;
+let declarationCursor, declarationRead=0, principalGeneration=0;
+function accessRevoked(error){
+  return ['permission-denied','unauthenticated'].includes(error.code?.replace(/^functions\//,''));
+}
+function clearPrincipalData(){
+  ++principalGeneration;
+  el('giftForm').reset();
+  el('giftForm').querySelector('button').disabled=true;
+  el('walletLookup').replaceChildren();
+  resetHistory();
+  clearDeclarations();
+  el('feePayer').value=el('payoutFixed').value=el('payoutPercent').value='';
+  el('feePolicy').textContent='';
+  verifyAdminRights();
+}
+function clearDeclarations(){
+  ++declarationRead;
+  declarationCursor=undefined;
+  el('requests').replaceChildren();
+  el('declarationActions').replaceChildren();
+}
+async function declarationRequest(rights,input){
+  if(!rights?.current()||rights.role!=='principal')return;
+  try{
+    const result=await invoke('manageLegalDeclarations',input);
+    if(rights.current())return result;
+  }catch(error){
+    if(!rights.current())return;
+    if(accessRevoked(error)){
+      clearPrincipalData();
+    }
+    throw error;
+  }
+}
 async function declarations(more=false){
   const box=el('requests'), controls=el('declarationActions');
-  const page=await invoke('manageLegalDeclarations',{action:'list',...(more&&{after:declarationCursor})});
+  const rights=adminRights,read=++declarationRead;
+  if(!controls.childElementCount)controls.append(button(shopLabels['avatars.refreshTooltip'],()=>declarations()));
+  const page=await declarationRequest(rights,{action:'list',lang:language,...(more&&{after:declarationCursor})});
+  if(!page||read!==declarationRead)return;
   if(!more)box.replaceChildren();
   for(const row of page.items){
     const item=node('article'),details=node('p',row.text);
     details.style.whiteSpace='pre-line';item.append(details);
-    if(row.handled)item.append(node('p','Bearbeitet'));
-    else item.append(button('Als bearbeitet markieren',async()=>{
-      if(!window.confirm('Erklärung nach Bearbeitung als erledigt markieren?'))return;
-      await invoke('manageLegalDeclarations',{action:'handled',id:row.id});await declarations();
+    item.dataset.declaration=row.id;
+    if(row.handled||rights.handled?.has(row.id))item.append(node('p',adminText('handled')));
+    else item.append(button(adminText('mark'),async()=>{
+      const pending=rights.pendingMarks??=new Set();
+      if(pending.has(row.id)||!window.confirm(adminText('markConfirm')))return;
+      pending.add(row.id);
+      const generation=principalGeneration;
+      try{
+        if(await declarationRequest(rights,{action:'handled',id:row.id})&&generation===principalGeneration){
+          (rights.handled??=new Set()).add(row.id);
+          const current=[...box.children].find(entry=>entry.dataset.declaration===row.id);
+          current?.querySelector('button')?.replaceWith(node('p',adminText('handled')));
+        }
+      }finally{pending.delete(row.id);}
     }));
     box.append(item);declarationCursor=row.id;
   }
-  if(!box.children.length)box.append(node('p','Keine Erklärungen eingegangen.'));
-  controls.replaceChildren(button('Aktualisieren',()=>declarations()));
-  if(page.more)controls.append(button('Weitere laden',()=>declarations(true)));
+  if(!box.children.length)box.append(node('p',adminText('noDeclarations')));
+  controls.replaceChildren(button(shopLabels['avatars.refreshTooltip'],()=>declarations()));
+  if(page.more)controls.append(button(shopLabels['timelineAd.more'],()=>declarations(true)));
 }
-el('accountErasure').append(button('Konto prüfen',async()=>{
+el('accountErasure').append(button(adminText('checkAccount'),async()=>{
   const owner=currentUser;
   const email=el('eraseEmail').value.trim();
   const target=await invoke('manageAccountErasure',{action:'lookup',email});
   if(currentUser!==owner || el('eraseEmail').value.trim()!==email)return;
-  if(!window.confirm(`Konto ${target.email} (UID ${target.uid}) dauerhaft löschen? Eigene Avatare werden entfernt. Kommentare und Antworten bleiben mit dem letzten Anzeigenamen erhalten. Dieser Vorgang ist endgültig.`))return;
+  if(!window.confirm(shopLabels['adminComments.confirmAccount'].replace('{account}',()=>target.email+' ('+target.uid+')')))return;
   await invoke('manageAccountErasure',{action:'erase',email,confirmedUid:target.uid});
   if(currentUser!==owner)return;
   el('eraseEmail').value='';
-  status('Löschung beauftragt.');
-  el('accountErasure').append(button('Löschstatus prüfen',async b=>{
+  status(adminText('requested'));
+  el('accountErasure').append(button(adminText('checkErasure'),async b=>{
     const result=await invoke('manageAccountErasure',{action:'status',uid:target.uid});
     if(currentUser!==owner)return;
-    status(result.state==='done'?'Konto gelöscht.':'Löschung läuft.');
+    status(result.state==='done'?adminText('deleted'):adminText('deleting'));
     if(result.state==='done')b.remove();
   }));
 }));
 let adminRights;
+let deletedPage = 0;
+const deletedList = el('deletedList'), deletedPages = el('deletedPages');
+function resetDeletedComments() {
+  ++deletedPage;
+  deletedList.replaceChildren();
+  deletedPages.replaceChildren();
+}
+async function loadDeletedComments(held,after=null) {
+  const rights=adminRights;
+  if(!rights?.platformAdmin)return;
+  if(!after) {
+    if(deletedList.querySelector('textarea[data-dirty]') && !confirm(shopLabels['adminComments.discard']))return;
+    resetDeletedComments();
+  }
+  const page=deletedPage;
+  const current=()=>rights===adminRights && page===deletedPage;
+  const result=await invoke('moderateAvatar',{action:'listDeleted',held,after});
+  if(!current())return;
+  for(const item of result.items){
+    const card=node('article');
+    const stamp=item.createdAt?new Date(item.createdAt).toLocaleString(language):'';
+    const location=item.path.split('/');
+    const context=[shopLabels['feed.deletedUser'],stamp,held?shopLabels['access.held']:'',
+      shopLabels['moments.avatar']+' '+location[1],location[3]==='feed'?'':'Circle',location[5]].filter(Boolean).join(' · ');
+    const original=node('p',item.text);
+    original.style.whiteSpace='pre-wrap';
+    const label=node('label',shopLabels['feed.adminNote']);
+    const note=node('textarea'),actions=node('div'),response=node('span');
+    note.rows=3;note.maxLength=1200;note.value=item.note;
+    label.append(note);actions.className='actions';response.setAttribute('role','status');
+    const update=()=>{
+      const dirty=note.value.trim()!==item.note;
+      note.toggleAttribute('data-dirty',dirty);
+      save.disabled=!dirty;response.textContent='';
+    };
+    const save=node('button',shopLabels['creatorLanding.save']);
+    const remove=node('button',shopLabels['avatars.details.delete']);
+    save.type=remove.type='button';
+    async function apply(deleting){
+      if(!current() || note.readOnly || (deleting?remove:save).disabled)return;
+      if(deleting && !confirm(shopLabels['access.deleteComment']+'\n\n'+item.text))return;
+      const value=note.value.trim();
+      if(!deleting && !value && !confirm(shopLabels['adminComments.removeNote']))return;
+      save.disabled=remove.disabled=note.readOnly=true;
+      response.textContent='';
+      try{
+        const reply=await invoke('moderateAvatar',{action:deleting?'deleteDeleted':'noteDeleted',
+          held,path:item.path,version:item.version,...(!deleting&&{note:value})});
+        if(!current())return;
+        if(deleting){
+          card.remove();
+          if(!deletedList.childElementCount&&!deletedPages.childElementCount)
+            deletedList.append(node('p',shopLabels['access.empty']));
+          return;
+        }
+        item.version=reply.version;item.note=note.value=value;
+        update();response.textContent=shopLabels['adminComments.saved'];
+      }catch(error){
+        if(current())response.textContent=error.code==='functions/aborted'?shopLabels['adminComments.changed']:adminError(error);
+      }finally{
+        if(current()){
+          remove.disabled=note.readOnly=false;
+          save.disabled=note.value.trim()===item.note;
+        }
+      }
+    }
+    note.oninput=update;save.onclick=()=>apply(false);remove.onclick=()=>apply(true);update();
+    actions.append(save,remove,response);
+    card.append(node('p',context),original,label,actions);deletedList.append(card);
+  }
+  deletedPages.replaceChildren();
+  if(!deletedList.childElementCount)deletedList.append(node('p',shopLabels['access.empty']));
+  if(result.next)deletedPages.append(button(shopLabels['timelineAd.more'],()=>loadDeletedComments(held,result.next)));
+}
+el('deletedFilters').append(
+  button(shopLabels['feed.comments'],()=>loadDeletedComments(false)),
+  button(shopLabels['access.held'],()=>loadDeletedComments(true)));
 let checkingRights;
 function verifyAdminRights(){
   const saved=adminRights;
@@ -902,6 +1217,9 @@ function verifyAdminRights(){
     if(role!==saved.role || (role==='principal'||token.claims.isAdmin===true)!==saved.platformAdmin){
       clearAdminSession();
       location.reload();
+    }else if(role==='principal'&&!el('walletLookup').childElementCount){
+      enableCreditGifts(saved.user);
+      el('giftForm').querySelector('button').disabled=false;
     }
   }).catch(()=>{
     if(adminRights!==saved)return;
@@ -912,27 +1230,46 @@ function verifyAdminRights(){
 }
 document.addEventListener('visibilitychange',verifyAdminRights);
 window.addEventListener('pageshow',event=>{if(event.persisted)verifyAdminRights();});
+function setAdminFooter(user){
+  const home=el('userHome');
+  home.title=shopLabels['ghost.userView'];
+  el('adminFooter').hidden=!user;
+  home.onclick=user?()=>enterUserView(user):null;
+}
+// The search has no campaign dependency. Editor routes and the previous-round
+// picker share one initialization per authorized session.
+function prepareCampaign(){
+  const rights=adminRights;
+  if(!rights?.current()||rights.role==='none')throw Error(shopLabels['auth.errorNetworkFailed']);
+  return rights.campaign??=Promise.all([loadTemplates(),loadPrices(),curator.localize()]).then(async()=>{
+    if(!rights.current())return;
+    const {user}=rights;
+    draftKey='hauau.campaignDraft.'+user.auth.app.options.projectId+'.'+user.uid;
+    await restoreDraft(rights);
+    if(rights.current())rights.campaignReady=true;
+  }).catch(error=>{rights.campaign=null;throw error;});
+}
 adminSession(async (user,authenticated)=>{
   let rights;
   const current=()=>authenticated()&&(!rights || rights===adminRights);
   const {role}=await call('role');if(!current())return;
   const platformAdmin=role==='principal'||(await user.getIdTokenResult(true)).claims.isAdmin===true;
   if(!current())return;
-  rights=adminRights={user,role,platformAdmin};
+  if(role==='none'&&!platformAdmin){location.replace('/');return;}
+  if(!['none','principal','admin'].includes(role))throw Error(shopLabels['auth.errorNetworkFailed']);
+  rights=adminRights={user,role,platformAdmin,current};
+  el('accountEmail').textContent=user.email||'';
+  setAdminFooter(role==='principal'?user:null);
+  el('deletedAuthors').hidden=!platformAdmin;
   el('appoint').closest('.block').hidden=role!=='principal';
-  if(role==='none' && platformAdmin){
-    currentUser=user.uid;
-    el('account').hidden=false;el('adminLabel').hidden=false;
-    el('tabs').replaceChildren(actionLink('Kontoverwaltung','#roles'));
+  currentUser=user.uid;
+  el('adminLabel').hidden=false;el('account').hidden=false;
+  if(role==='none'){
+    el('menuToggle').hidden=true;
+    el('tabs').replaceChildren(actionLink(adminText('manage'),'#roles'));
     el('desk').hidden=false;await showRoute();return;
   }
-  if(role==='none'){location.replace('/');return;}
-  if(role!=='principal' && role!=='admin')throw Error(shopLabels['auth.errorNetworkFailed']);
-  currentUser=user.uid;
   ghostSession=user;
-  const view=el('userView');view.textContent=shopLabels['ghost.userView'];view.hidden=role!=='principal';
-  view.onclick=role==='principal'?()=>enterUserView(user):null;
-  el('adminLabel').hidden=false;el('account').hidden=false;
   document.title=el('adminLabel').textContent+' · hauau';
   connections.session(user.uid,user.auth.app.options.projectId);
   if(role==='principal'){enableCreditGifts(user);el('timelinePackage').hidden=false;}
@@ -941,16 +1278,14 @@ adminSession(async (user,authenticated)=>{
     if((id==='roles'&&!platformAdmin)||(['gifts','declarations','ghost'].includes(id)&&role!=='principal'))continue;
     const link=actionLink(label,'#'+id);link.prepend(navIcon(id));el('tabs').append(link);
   }
-  await Promise.all([loadTemplates(),loadPrices()]);
-  if(!current())return;
-  draftKey='hauau.campaignDraft.'+user.auth.app.options.projectId+'.'+user.uid;
-  await restoreDraft(user.uid);if(!current())return;
   el('desk').hidden=false;el('menuToggle').hidden=false;await showRoute();
-  if(!current())return;
+  if(!current()||!rights.campaignReady)return;
   const back=previewReturn(draftKey);
   if(back&&(back.campaignId||back.draft===draft)&&!el('previewDialog').open){
     if(back.campaignId){
-      const campaign=overviewCampaigns.find(c=>c.id===back.campaignId);
+      const campaign=overviewCampaigns.find(c=>c.id===back.campaignId)||
+        (await call('dashboard',{id:back.campaignId})).campaigns.find(c=>c.id===back.campaignId);
+      if(!current())return;
       if(campaign)showPreview(campaign.page,campaign.items,campaign.seatLimit??4,back);
     }else{
       const count=Number(el('seatLimit').value);
@@ -961,9 +1296,12 @@ adminSession(async (user,authenticated)=>{
 
 function clearAdminSession(){
   adminRights=undefined;
+  clearDeclarations();
+  resetDeletedComments();el('deletedAuthors').hidden=true;
+  ++overviewGeneration;overviewRequest=null;overviewLoaded=false;overviewCampaigns=[];el('bookings').replaceChildren();
   el('desk').hidden=true;el('menuToggle').hidden=true;el('adminLabel').hidden=true;
-  currentUser=undefined;ghostSession=null;el('userView').hidden=true;el('userView').onclick=null;
-  el('timelinePackage').hidden=true;el('timelinePriceForm').reset();timelinePriceVersion=undefined;
+  currentUser=undefined;ghostSession=null;setAdminFooter(null);
+  el('timelinePackage').hidden=true;priceForm.reset();fanForm.reset();timelinePriceVersion=fanLimits=pricingRequest=undefined;pendingTemplateId=null;
   el('ghostAvatar').replaceChildren();el('ghostLabels').replaceChildren();
   musicPolicy.reset();
   historyFilters.reset();

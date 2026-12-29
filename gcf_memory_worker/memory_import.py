@@ -29,13 +29,16 @@ def digest(value):
 
 
 class ImportLedger:
-    def __init__(self, uid, aid, doc, index, attrs, source):
+    def __init__(self, uid, aid, doc, index, attrs, source, alternate=None):
         from firebase_admin import firestore
         self.store = firestore
         self.db = firestore.client()
         self.avatar = self.db.collection("avatars").document(aid)
         self.sources = self.avatar.collection("memorySources")
         self.key = digest(json.dumps(["gcf", index, doc]))
+        self.index = index
+        self.peer = ((alternate, digest(json.dumps(["gcf", alternate, doc])))
+                     if alternate and alternate != index else None)
         self.ref = self.sources.document(self.key)
         self.uid, self.source = uid, source
         self.path, self.name = attrs.get("file_path"), attrs.get("file_name")
@@ -69,26 +72,46 @@ class ImportLedger:
         @self.store.transactional
         def reserve(tx):
             epoch = self._epoch(tx)
-            row = self.ref.get(transaction=tx).to_dict() or {}
-            revision = digest(self.key + ":" + str(epoch))
-            if row.get("revision") == revision and not row.get("revoked"):
-                return epoch, revision, row["count"], True
-            same = row.get("staging") == revision
-            if same and row.get("leaseUntil", 0) > time.time():
-                raise ImportPending()
-            offset = row.get("offset", 0) if same else 0
+            # Both default routes read the same two records before either can write.
+            # Never change the ledger pointers inside a retryable transaction.
+            targets = [(self.index, self.key)]
+            if self.peer:
+                targets.append(self.peer)
+            resume = None
+            for index, key in sorted(targets):
+                row = self.sources.document(key).get(transaction=tx).to_dict() or {}
+                revision = digest(key + ":" + str(epoch))
+                if row.get("uid") != self.uid:
+                    continue
+                if row.get("revision") == revision and not row.get("revoked"):
+                    # The target is part of the pre-existing key. Recover its
+                    # readable name on a confirmed retry of an older import.
+                    if not row.get("index"):
+                        tx.update(self.sources.document(key), {"index": index})
+                    return epoch, revision, row["count"], True, index, key
+                if row.get("staging") == revision:
+                    if row.get("leaseUntil", 0) > time.time():
+                        raise ImportPending()
+                    if not row.get("revoked") and (resume is None or row.get("offset", 0) > resume[2]):
+                        resume = index, key, row.get("offset", 0)
+            index, key, offset = resume or (self.index, self.key, 0)
+            revision = digest(key + ":" + str(epoch))
             # Avatar deletion checks these deadlines in milliseconds in the same transaction.
             tx.create(self.marker, {"until": int(time.time() * 1000) + 300_000})
-            tx.set(self.ref, {"uid": self.uid, "writer": self.writer, "leaseUntil": time.time() + 300,
-                              "staging": revision, "offset": offset}, merge=True)
-            return epoch, revision, offset, False
-        return reserve(self.db.transaction())
+            tx.set(self.sources.document(key),
+                   {"uid": self.uid, "index": index, "writer": self.writer, "leaseUntil": time.time() + 300,
+                    "staging": revision, "offset": offset}, merge=True)
+            return epoch, revision, offset, False, index, key
+        epoch, revision, offset, done, self.index, self.key = reserve(self.db.transaction())
+        self.ref = self.sources.document(self.key)
+        return epoch, revision, offset, done
 
     def checkpoint(self, epoch, revision, count, complete=False):
         @self.store.transactional
         def update(tx):
             row = self.ref.get(transaction=tx).to_dict() or {}
-            if self._epoch(tx) != epoch or row.get("writer") != self.writer or row.get("staging") != revision:
+            if (self._epoch(tx) != epoch or row.get("writer") != self.writer
+                    or row.get("staging") != revision or row.get("index") != self.index):
                 raise ImportConflict("Import superseded")
             fields = {"offset": count, "leaseUntil": time.time() + 300}
             if complete:
@@ -159,8 +182,11 @@ def import_text(body, *, worker=False):
     base = os.getenv("PINECONE_INDEX", "avatars-index")
     mode = os.getenv("PINECONE_INDEX_MODE", "global" if worker else "per_avatar")
     clean = lambda s: re.sub("[^a-z0-9-]", "-", s.lower())[:24]
-    index = (f"{base}-{clean(uid)}-{clean(aid)}"[:45] if mode == "per_avatar"
-             else os.getenv("PINECONE_GLOBAL_INDEX", "sunriza26-avatar-data"))
+    personal = f"{base}-{clean(uid)}-{clean(aid)}"[:45]
+    shared = os.getenv("PINECONE_GLOBAL_INDEX", "sunriza26-avatar-data")
+    index, alternate = (personal, shared) if mode == "per_avatar" else (shared, personal)
+    if "PINECONE_INDEX_MODE" in os.environ:
+        alternate = None  # An explicitly selected index is also used for targeted reimports.
     ns = f"{uid}_{aid}"
     only_embed = os.getenv("ONLY_EMB") == "1"
     source = body.get("source") or "app"
@@ -175,12 +201,15 @@ def import_text(body, *, worker=False):
             doc = digest(doc + ":" + attrs["file_path"])
     if attrs.get("file_path") and not attrs.get("file_name"):
         attrs["file_name"] = attrs["file_path"].rsplit("/", 1)[-1]
-    ledger = None if only_embed else ImportLedger(uid, aid, doc, index, attrs, source)
+    ledger = None if only_embed else ImportLedger(uid, aid, doc, index, attrs, source, alternate)
     epoch, revision, offset, done = ledger.begin() if ledger else (0, doc, 0, False)
+    if ledger:
+        index = ledger.index
     result = {"ok": True, "namespace": ns, "index_name": index, "model": model, "only_embeddings": only_embed}
     if done:
         return {**result, "inserted": offset, "batches": 0}
     pending_epoch = epoch if offset else None
+    revoked = False
     host = None
     try:
         deadline = time.monotonic() + 65
@@ -249,14 +278,17 @@ def import_text(body, *, worker=False):
                 ledger.checkpoint(epoch, revision, offset)
         if ledger:
             ledger.checkpoint(epoch, revision, inserted, complete=True)
-        return {**result, "inserted": inserted, "batches": batches}
     finally:
         if ledger:
             # A new writer for the same edition may reuse these vectors.
             # Delete only if the underlying source was actually revoked.
-            if ledger.release(pending_epoch) is True and pending_epoch is not None and host:
+            revoked = ledger.release(pending_epoch) is True
+            if revoked and pending_epoch is not None and host:
                 cleanup = requests.post(f"https://{host}/vectors/delete", headers={"Api-Key": pc_key},
                                         json={"namespace": ns, "filter": {"source_id": {"$eq": ledger.key},
                                                                           "revision": {"$eq": revision}}}, timeout=30)
                 cleanup.raise_for_status()
             ledger.marker.delete()
+    if revoked:
+        raise ImportConflict("Import superseded")
+    return {**result, "inserted": inserted, "batches": batches}

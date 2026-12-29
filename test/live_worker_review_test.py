@@ -72,7 +72,8 @@ class LiveWorker(unittest.IsolatedAsyncioTestCase):
         self.db = Ref(self.rows)
         self.db.project = "hauau-dev"
         self.participant = Obj(identity=UID, sid="sid", metadata=json.dumps([AVATAR, "kreis", "v1"]))
-        self.room = Obj(name=ROOMS[self.db.project], remote_participants={UID:self.participant}, metadata="")
+        self.room = Obj(name=ROOMS[self.db.project], remote_participants={UID:self.participant}, metadata="",
+                        local_participant=Obj(set_attributes=AsyncMock()))
         self.pc, self.mistral = Mock(), Mock()
         self.mistral.embeddings.create.return_value = Obj(data=[Obj(embedding=[1., 2.], index=0)])
         self.hit = Obj(id="fact-f", score=.9, metadata={
@@ -118,8 +119,11 @@ class LiveWorker(unittest.IsolatedAsyncioTestCase):
         self.room.metadata = "wrong-agent"
         await self.scope["entrypoint"](ctx)
         start.assert_not_awaited()
+        self.room.local_participant.set_attributes.assert_not_awaited()
         self.room.metadata = ""
         await self.scope["entrypoint"](ctx)
+        self.room.local_participant.set_attributes.assert_awaited_once_with({
+            "hauau.agent": hashlib.sha256(b"agent").hexdigest(), "hauau.visitor": self.participant.sid})
         options = start.await_args.kwargs["room_input_options"]
         self.assertEqual(options.participant_identity, UID)
         self.assertIs(options.text_enabled, False)
@@ -128,6 +132,26 @@ class LiveWorker(unittest.IsolatedAsyncioTestCase):
             self.participant.metadata = json.dumps(data)
             with self.assertRaises(PermissionError):
                 self.bind()
+
+    async def test_live_session_uses_the_model_of_the_ready_receipt(self):
+        avatar = self.scope["bithuman"].AvatarSession
+        avatar.return_value.start = AsyncMock()
+        ctx = Obj(room=self.room, connect=AsyncMock(), wait_for_participant=AsyncMock(return_value=self.participant))
+        for model in ("essence", "expression"):
+            self.rows[PAYMENT]["model"] = model
+            self.rows[ROOT]["liveAvatar"]["model"] = model
+            await self.scope["entrypoint"](ctx)
+            self.assertEqual(avatar.call_args.kwargs["model"], model)
+        self.rows[ROOT]["liveAvatar"]["model"] = "essence"
+        with self.assertRaises(PermissionError):
+            await self.bind().verify()
+        del self.rows[ROOT]["liveAvatar"]["model"]
+        session = self.bind()
+        await session.verify()
+        self.assertEqual(session.config["bithuman_model"], "expression")
+        self.rows[PAYMENT]["model"] = "other"
+        with self.assertRaises(PermissionError):
+            await self.bind().verify()
 
     async def test_index_model_dimension_and_namespace(self):
         self.pc.return_value.Index.assert_called_once_with("avatars-index-own-er-a----avatar")

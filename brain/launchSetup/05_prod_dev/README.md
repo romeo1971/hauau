@@ -4,41 +4,22 @@ Ziel: **2 getrennte Umgebungen** (Firebase + Keys + Hosting Deploy), ohne dass m
 
 ## A) Flutter Entry-Points (Dev vs Prod)
 
-### Dev Entry
+### Dev
 
-Quelle: `lib/main.dart`
+`lib/main.dart` und `lib/main_dev.dart` verwenden `lib/firebase_options_dev.dart`.
 
-- ruft `bootstrapHauauApp(...)` mit:
-  - `envFileName: '.env.dev'`
-  - `firebaseOptions: DefaultFirebaseOptions.currentPlatform` aus `lib/firebase_options_dev.dart`
+### Prod
 
-### Prod Entry
+`lib/main_prod.dart` verwendet `lib/firebase_options_hauau_prod.dart`.
 
-Quelle: `lib/main_prod.dart`
+Für iOS und Android wählen `bash scripts/dev.sh build:ios prod` und
+`bash scripts/dev.sh build:apk prod` den Prod-Einstieg. Ohne Ziel bleibt Dev der Standard.
 
-- ruft `bootstrapHauauApp(...)` mit:
-  - `envFileName: '.env.prod'`
-  - `firebaseOptions: DefaultFirebaseOptions.currentPlatform` aus `lib/firebase_options.dart`
+## B) Clientkonfiguration
 
-**Merksatz:** *Prod/Dev werden über unterschiedliche `main_*.dart` + unterschiedliche `firebase_options*.dart` + unterschiedliche `.env.*` getrennt.*
-
-## B) Env-Files (Secrets/URLs)
-
-Quelle: `bootstrapHauauApp()` in `lib/main.dart` lädt per `flutter_dotenv`:
-
-- `.env.dev`
-- `.env.prod`
-
-Wichtig:
-
-- Diese Dateien sind typischerweise **nicht** im Repo (Secrets) → im neuen Projekt wieder anlegen.
-- Die App validiert Keys strikt (fehlende/leer → Warnung/Fehlerlog); dadurch merkst du früh, wenn ein Key fehlt.
-
-Checkliste:
-
-- `.env.dev` anlegen (Dev Keys/URLs)
-- `.env.prod` anlegen (Prod Keys/URLs)
-- `.gitignore`: `.env*` ausschließen (außer ggf. `.env.example`)
+`bootstrapHauauApp()` in `lib/main.dart` übergibt die öffentlichen Einstellungen aus
+`lib/config/public_client_settings.dart` an `dotenv.loadFromString`.
+Vertrauliche Anbieterdaten gehören nicht in die Clientkonfiguration.
 
 ## C) Firebase Projects (2 Projekte)
 
@@ -52,7 +33,7 @@ Ihr habt zwei Firebase-Projekte:
 Dateien:
 
 - Dev: `lib/firebase_options_dev.dart` → `projectId: 'hauau-dev'`
-- Prod: `lib/firebase_options.dart` (und parallel `lib/firebase_options_hauau_prod.dart`) → `projectId: 'hauau-prod'`
+- Prod: `lib/firebase_options_hauau_prod.dart` → `projectId: 'hauau-prod'`
 
 **Was wir gemacht haben (für neues Projekt wiederholen):**
 
@@ -101,10 +82,9 @@ cd /Users/hhsw/Desktop/hauau/hauau && bash scripts/firebase_deploy_all.sh -p hau
    Wenn Befehle mit “geschützten Leerzeichen” eingefügt werden, interpretiert zsh sie als *einen* Token → `no such file or directory`.  
    Lösung: Befehle mit **normalen Spaces** tippen oder aus Plain-Text kopieren.
 
-2. **PasswordGate nur auf Prod-Domain aktiv**  
-   Quelle: `lib/widgets/password_gate.dart`  
-   Auf `hauau.de/www.hauau.de` wird Passwort verlangt, auf Dev/localhost nicht.  
-   Für neue Projekte: Domain-Liste anpassen (oder Feature-Flag).
+2. **Öffentlicher Start von hauau**  
+   `lib/widgets/password_gate.dart` zeigt den Inhalt auf localhost, Dev und den Produktionsdomains direkt an.
+   Die Zugangsprüfung für private Avatare und die Kontoberechtigungen gelten separat.
 
 3. **Web: Background-Video vs. Mobile Autoplay**  
    iOS/Safari blockt Autoplay/Audio; deshalb existieren in `AuthScreen` Video-Fallback (Standbild) + PNG-Poster.

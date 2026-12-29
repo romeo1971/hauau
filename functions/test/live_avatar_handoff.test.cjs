@@ -1,8 +1,18 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
-const { spendServiceCredits, generationRef } = require('../lib/serviceCredits');
+const { spendServiceCredits, generationRef, livePlaybackModel } = require('../lib/serviceCredits');
 const { createPaidLiveAvatar, getPaidLiveAvatarStatus, reconcileLiveAvatarPayments } = require('../lib/liveAvatarGeneration');
+
+test('live playback selects only an authorized session model',()=>{
+  assert.equal(livePlaybackModel('essence',[]),undefined);
+  assert.equal(livePlaybackModel('essence',['expression']),undefined);
+  assert.equal(livePlaybackModel('unknown',['unknown']),undefined);
+  assert.equal(livePlaybackModel(undefined,['expression','essence']),undefined);
+  assert.equal(livePlaybackModel(undefined,['expression']),'expression');
+  assert.equal(livePlaybackModel(undefined,[undefined]),'essence');
+  assert.equal(livePlaybackModel('expression',['expression']),'expression');
+});
 
 test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRESTORE_EMULATOR_HOST}, async t => {
   assert.match(process.env.FIRESTORE_EMULATOR_HOST, /^(localhost|127\.0\.0\.1):\d+$/);
@@ -15,7 +25,7 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
   await assert.rejects(spendServiceCredits.run({auth:{uid:'paused'},data:{service:'liveAvatar'}}),{code:'unavailable'});
   await assert.rejects(createPaidLiveAvatar.run({auth:{uid:'paused'},data:{}}),{code:'unavailable'});
   process.env.LIVE_VOICE_CHAT='1';
-  async function fixture(quote={credits:250,creditUnit:'cent'}, pay=true) {
+  async function fixture(quote={credits:250,creditUnit:'cent'}, pay=true,model='expression') {
     const user = db.collection('users').doc(), avatar = db.collection('avatars').doc(), requestId = 'request';
     // A historical wallet is migrated on the first charge. Its 40 old units are 400 cent credits.
     await Promise.all([user.set({credits:40}), avatar.set({userId:user.id})]);
@@ -23,7 +33,7 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
     const asset = 'https://storage.googleapis.com/demo-avatar-handoff.appspot.com/avatars/' + avatar.id + '/';
     const payment = generationRef(user.id, requestId);
     const spend = () => spendServiceCredits.run(call({...quote, service:'liveAvatar', avatarId:avatar.id,
-      metadata:{model:'expressive'}, generationRequestId:requestId}));
+      metadata:{model}, generationRequestId:requestId}));
     if (pay) await spend();
     return {user, avatar, payment, spend,
       create: () => createPaidLiveAvatar.run(call({avatarId:avatar.id, requestId, imageUrl:asset+'image', audioUrl:asset+'audio'})),
@@ -52,6 +62,27 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
     assert.equal(refund.get('originalTransactionId'), receipt.get('transactionId'));
     assert.equal(txs.docs.find(d => d.id !== refund.id).get('status'),'refunded');
   }
+  await t.test('a model is chosen for LiveKit and unsupported jobs never reach generation',async t=>{
+    const invalid=await fixture(undefined,false,'expressive');
+    await assert.rejects(invalid.spend(),{code:'invalid-argument'});
+    assert.equal((await invalid.user.get()).get('credits'),40);
+    assert.equal((await invalid.payment.get()).exists,false);
+    const calls=provider(t,(_,options)=>options.method==='POST'?reply({agent_id:'live'}):reply({data:{status:'ready'}}));
+    const old=await fixture();
+    await old.payment.update({model:'other'});
+    assert.equal((await old.create()).status,'refunded');
+    assert.equal(calls.mock.callCount(),0);
+    await refunded(old);
+    for (const model of ['essence','expression']){
+      const f=await fixture(undefined,true,model);
+      assert.equal((await f.create()).status,'submitted');
+      assert.equal((await f.status()).status,'ready');
+      assert.equal((await f.avatar.get()).get('liveAvatar.model'),model);
+      assert.equal((await f.payment.get()).get('model'),model);
+      const request=calls.mock.calls.at(-2).arguments[1];
+      assert.deepEqual(Object.keys(JSON.parse(request.body)).sort(),['audio','image','prompt']);
+    }
+  });
   await t.test('deletion preflight and erasure block new debits and provider claims', async t => {
     const calls = provider(t, () => { throw Error('unexpected provider request'); });
     const unpaid = await fixture(undefined,false), paid = await fixture();

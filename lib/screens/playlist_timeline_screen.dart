@@ -592,13 +592,14 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
 
   @override
   Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
     final coverW = 100.0; // gleich wie in playlist_list_screen
     final coverH = 178.0; // gleich wie in playlist_list_screen
 
     if (!_firstLoadDone || _loadFailed) {
       return Scaffold(
         appBar: AppBar(
-          title: const Text('Timeline'),
+          title: Text(loc.t('playlist.timeline.title')),
           iconTheme: const IconThemeData(color: Colors.white),
         ),
         body: Center(
@@ -617,11 +618,15 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Timeline'),
+        title: Text(loc.t('playlist.timeline.title')),
         iconTheme: const IconThemeData(color: Colors.white),
         actions: [
           IconButton(
-            tooltip: _showAssets ? 'Media aus' : 'Media an',
+            tooltip: loc.t(
+              _showAssets
+                  ? 'playlist.timeline.hideMedia'
+                  : 'playlist.timeline.showMedia',
+            ),
             onPressed: () => setState(() => _showAssets = !_showAssets),
             icon: _showAssets
                 ? ShaderMask(
@@ -965,15 +970,15 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                       onTap: _openAssetsPicker,
                                       child: Row(
                                         mainAxisSize: MainAxisSize.min,
-                                        children: const [
-                                          Icon(
+                                        children: [
+                                          const Icon(
                                             Icons.add,
                                             color: Colors.white,
                                             size: 20,
                                           ),
-                                          SizedBox(width: 6),
+                                          const SizedBox(width: 6),
                                           Text(
-                                            'Media Assets',
+                                            loc.t('gallery.title'),
                                             style: TextStyle(
                                               color: Colors.white,
                                             ),
@@ -986,15 +991,15 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                     onTap: _openAssetsPicker,
                                     child: Row(
                                       mainAxisSize: MainAxisSize.min,
-                                      children: const [
-                                        Icon(
+                                      children: [
+                                        const Icon(
                                           Icons.add,
                                           color: Colors.white,
                                           size: 22,
                                         ),
-                                        SizedBox(width: 8),
+                                        const SizedBox(width: 8),
                                         Text(
-                                          'Media',
+                                          loc.t('gallery.title'),
                                           style: TextStyle(color: Colors.white),
                                         ),
                                       ],
@@ -1022,9 +1027,9 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                       color: Colors.white,
                                     ),
                                     cursorColor: Colors.white,
-                                    decoration: const InputDecoration(
+                                    decoration: InputDecoration(
                                       isDense: true,
-                                      hintText: 'Suche nach Medien...',
+                                      hintText: loc.t('gallery.searchMedia'),
                                       hintStyle: TextStyle(
                                         color: Colors.white54,
                                         fontSize: 12,
@@ -1155,8 +1160,8 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                     ),
                                     child: Row(
                                       children: [
-                                        const Text(
-                                          'Timeline',
+                                        Text(
+                                          loc.t('playlist.timeline.title'),
                                           style: TextStyle(
                                             color: Colors.white,
                                             fontSize: 14,
@@ -1195,9 +1200,11 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   Widget _buildMediaGrid() {
     final items = _filtered;
     if (items.isEmpty) {
-      return const Center(
+      return Center(
         child: Text(
-          'Keine Medien gefunden',
+          context.watch<LocalizationService>().t(
+            'campaignAdmin.files.noSuggestions',
+          ),
           style: TextStyle(color: Colors.white60),
         ),
       );
@@ -1434,7 +1441,13 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Fehler beim Speichern der Assets: $error')),
+          SnackBar(
+            content: Text(
+              context.read<LocalizationService>().t(
+                'avatars.details.saveFailed',
+              ),
+            ),
+          ),
         );
       }
     } finally {
@@ -1450,8 +1463,8 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
           shaderCallback: (bounds) => const LinearGradient(
             colors: [AppColors.magenta, AppColors.lightBlue],
           ).createShader(bounds),
-          child: const Text(
-            'Klicke Media Assets hinzufügen, um zu starten.',
+          child: Text(
+            context.watch<LocalizationService>().t('playlist.timeline.add'),
             textAlign: TextAlign.center,
             style: TextStyle(
               color: Colors.white,
@@ -1817,9 +1830,11 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                   : null,
             ),
             child: _timeline.isEmpty
-                ? const Center(
+                ? Center(
                     child: Text(
-                      'Timeline mit Media Assets befüllen',
+                      context.watch<LocalizationService>().t(
+                        'playlist.timeline.dragHint',
+                      ),
                       textAlign: TextAlign.center,
                       style: TextStyle(color: Colors.white70, fontSize: 14),
                     ),
@@ -2185,14 +2200,22 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                                     // Delete Button
                                                     GestureDetector(
                                                       onTap: () async {
+                                                        final strings = context
+                                                            .read<
+                                                              LocalizationService
+                                                            >();
                                                         final confirm = await showDialog<bool>(
                                                           context: context,
                                                           builder: (ctx) => AlertDialog(
-                                                            title: const Text(
-                                                              'Asset entfernen?',
+                                                            title: Text(
+                                                              strings.t(
+                                                                'profile.remove',
+                                                              ),
                                                             ),
-                                                            content: const Text(
-                                                              'Dieses Asset aus der Timeline entfernen?',
+                                                            content: Text(
+                                                              strings.t(
+                                                                'playlists.removeTimeline',
+                                                              ),
                                                             ),
                                                             actions: [
                                                               TextButton(
@@ -2201,8 +2224,10 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                                                       ctx,
                                                                       false,
                                                                     ),
-                                                                child: const Text(
-                                                                  'Abbrechen',
+                                                                child: Text(
+                                                                  strings.t(
+                                                                    'buttons.cancel',
+                                                                  ),
                                                                 ),
                                                               ),
                                                               TextButton(
@@ -2211,8 +2236,10 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                                                       ctx,
                                                                       true,
                                                                     ),
-                                                                child: const Text(
-                                                                  'Entfernen',
+                                                                child: Text(
+                                                                  strings.t(
+                                                                    'profile.remove',
+                                                                  ),
                                                                 ),
                                                               ),
                                                             ],
@@ -2510,13 +2537,13 @@ class _MiniToggleButton extends StatelessWidget {
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
                   ).createShader(b),
-                  child: const Text(
-                    'Media Assets',
+                  child: Text(
+                    context.watch<LocalizationService>().t('gallery.title'),
                     style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                   ),
                 )
-              : const Text(
-                  'Media Assets',
+              : Text(
+                  context.watch<LocalizationService>().t('gallery.title'),
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,

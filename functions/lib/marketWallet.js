@@ -38,6 +38,10 @@ exports.earnedBalance = earnedBalance;
 exports.debitWallet = debitWallet;
 exports.postSellerFunds = postSellerFunds;
 exports.refundServiceFunds = refundServiceFunds;
+exports.serviceRefundPosting = serviceRefundPosting;
+exports.creditSaleUnavailable = creditSaleUnavailable;
+exports.creditSaleCovered = creditSaleCovered;
+exports.creditSaleProceeds = creditSaleProceeds;
 exports.mediaCommission = mediaCommission;
 exports.bookMediaSale = bookMediaSale;
 exports.digitalConsent = digitalConsent;
@@ -97,9 +101,32 @@ function refundServiceFunds(profile, amount, earned) {
         ...(0, centWallet_1.walletChanges)(profile, { credits: amount - earned + settled.walletDelta, creditsSpent: -amount }),
     };
 }
+// Record the debt actually cleared in the same transaction. The original
+// service amount stays in the receipt's credit unit, the offset is in cents.
+function serviceRefundPosting(profile, amount, earned) {
+    var _a;
+    const changes = refundServiceFunds(profile, amount, earned);
+    const debtOffsetCents = ((_a = profile === null || profile === void 0 ? void 0 : profile.sellerDebtCents) !== null && _a !== void 0 ? _a : 0) - changes.sellerDebtCents;
+    return { changes, debtOffsetCents };
+}
 exports.mediaMinimumFeeCents = 7;
 // Amounts are EUR cents, including credit sales. A fully reversed sale has no commission.
 exports.mediaCommissionBps = 1000;
+function creditSaleUnavailable() {
+    return new https_1.HttpsError('failed-precondition', 'Diese Auswahl kann gerade nicht mit Credits gekauft werden. Es wurden keine Credits abgebucht.', { reason: 'credit_sale_unavailable' });
+}
+// Use the very same balance rules as posting the sale. Existing debt may
+// remain or decrease. Purchased or gifted credits never cover a shortfall.
+function creditSaleCovered(profile, net) {
+    var _a;
+    // Only a new sale that draws on existing proceeds requires an unfrozen wallet.
+    if (profile.creditsFrozen && net < 0)
+        return false;
+    return postSellerFunds(profile, net).changes.sellerDebtCents <= ((_a = profile.sellerDebtCents) !== null && _a !== void 0 ? _a : 0);
+}
+function creditSaleProceeds(gross, fee) {
+    return gross - fee.commissionCents - fee.licenseCents;
+}
 function mediaCommission(grossCents, minimumCents, basisPoints = exports.mediaCommissionBps) {
     return grossCents === 0 ? 0 : Math.max(minimumCents, Math.round(grossCents * basisPoints / 10000));
 }

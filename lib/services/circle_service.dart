@@ -1,6 +1,8 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'moments_service.dart';
+import 'owner_start_session.dart';
 
 typedef CircleRow = Map<String, dynamic>;
 
@@ -110,6 +112,10 @@ class CircleService {
     return row;
   }
 
+  // A local snapshot neither grants nor revokes an existing membership.
+  static bool confirmedMember(DocumentSnapshot<CircleRow> snapshot) =>
+      !snapshot.metadata.isFromCache && !snapshot.metadata.hasPendingWrites;
+
   Stream<String?> memberRevisions(String circleId, String uid) => _db
       .collection('avatars')
       .doc(avatarId)
@@ -118,21 +124,30 @@ class CircleService {
       .collection('members')
       .doc(uid)
       .snapshots(includeMetadataChanges: true)
-      .where((s) => !s.metadata.isFromCache)
+      .where(confirmedMember)
       .map((s) => s.data()?['revision'] as String?)
       .distinct();
 
   Future<void> redeem(String circleId, CircleRow post) async {
-    await _functions.httpsCallable('purchaseMediaWithCredits').call({
-      'paymentMethod': 'ghost',
-      'circleId': circleId,
-      'revision': post['revision'],
-      'expectedGhostPoints': post['redeemPoints'],
-      'avatarId': avatarId,
-      'documentId': post['documentId'],
-      'mediaId': post['mediaId'],
-      'mediaType': post['type'],
-    });
+    final buyer = currentOwnerLogin();
+    if (buyer == null) throw StateError('Account changed');
+    final result = await _functions
+        .httpsCallable('purchaseMediaWithCredits')
+        .call({
+          'expectedBuyerId': buyer.uid,
+          'paymentMethod': 'ghost',
+          'circleId': circleId,
+          'revision': post['revision'],
+          'expectedGhostPoints': post['redeemPoints'],
+          'avatarId': avatarId,
+          'documentId': post['documentId'],
+          'mediaId': post['mediaId'],
+          'mediaType': post['type'],
+        });
+    if (currentOwnerLogin() != buyer) throw StateError('Account changed');
+    final row = result.data as Map;
+    if (row['ok'] != true) throw StateError('Delivery unavailable');
+    MomentsService.notifyDelivery(row, avatarId: avatarId);
   }
 
   static String newId() =>

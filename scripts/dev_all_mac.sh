@@ -1,42 +1,26 @@
 #!/usr/bin/env bash
-# Startet Backend, Agent und Flutter-App in separaten Terminal-Tabs (macOS)
-# Killt vorher ggf. laufende Prozesse
+# Start hauau in independent Terminal sessions. Leave existing processes alone.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+if [[ ! -f "$root/backend/app/main.py" || ! -f "$root/agent.py" || ! -f "$root/lib/main.dart" ]]; then
+  echo "hauau-Projekt unvollständig." >&2
+  exit 1
+fi
+if lsof -nP -iTCP:8000 -sTCP:LISTEN >/dev/null; then
+  echo "Port 8000 ist belegt. Kein Dienst wurde gestartet oder beendet." >&2
+  exit 1
+fi
 
-set -e
-
-echo "KILLALL …"
-pkill -f "uvicorn.*backend.app.main" || true
-lsof -ti tcp:8000 | xargs -r kill -9 || true
-pkill -f "basic-mcp/agent.py" || true
-pkill -f "flutter_tools" || true
-pkill -f "dart .*flutter" || true
-
-# Pfade
-BACKEND_DIR="/Users/hhsw/Desktop/hauau/hauau"
-AGENT_DIR="/Users/hhsw/Desktop/sunriza/chatAgent/basic-mcp"
-
-# Befehle
-BACKEND_CMD="cd $BACKEND_DIR; uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload"
-AGENT_CMD="cd $AGENT_DIR; python3 agent.py console"
-APP_CMD="cd $BACKEND_DIR; flutter run"
-
-echo "Starte Terminal-Tabs …"
-osascript <<APPLESCRIPT
-tell application "Terminal"
-  activate
-
-  do script "${BACKEND_CMD}"
-  delay 1
-
-  tell application "System Events" to keystroke "t" using command down
-  do script "${AGENT_CMD}" in front window
-  delay 1
-
-  tell application "System Events" to keystroke "t" using command down
-  do script "${APP_CMD}" in front window
-end tell
+osascript - "$root" <<'APPLESCRIPT'
+on run argv
+  set projectRoot to item 1 of argv
+  set projectCommand to "cd " & quoted form of projectRoot & " && "
+  set backendCommand to "cd " & quoted form of (projectRoot & "/backend") & " && "
+  tell application "Terminal"
+    activate
+    do script (backendCommand & "uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload")
+    do script (projectCommand & "python3 agent.py console")
+    do script (projectCommand & "flutter run")
+  end tell
+end run
 APPLESCRIPT
-
-echo "Fertig. Tabs offen: Backend, Agent, Flutter."
-
-

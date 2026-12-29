@@ -74,7 +74,7 @@ function catalogFile(avatar, type, doc) {
     const uid = avatar.get('userId'), key = (0, mediaPricing_1.mediaKey)([avatar.id, type, doc.id]);
     return { mediaType: type, documentId: doc.id, mediaId: row.id || doc.id,
         name: row.originalFileName || row.id || doc.id, rights: memberRights(row, uid),
-        version: (0, campaignSeats_1.sourceVersion)({ key, sellerId: uid, mediaUrl: row.url, sourceCreatedAt: doc.createTime }) };
+        version: (0, campaignSeats_1.sourceVersion)({ key, sellerId: uid, mediaUrl: (0, mediaPricing_1.identityUrl)(row), sourceCreatedAt: doc.createTime }) };
 }
 exports.getAvatarBundleEditor = (0, https_1.onCall)({ region: 'us-central1' }, async ({ auth, data }) => {
     const avatar = scope(auth === null || auth === void 0 ? void 0 : auth.uid, data === null || data === void 0 ? void 0 : data.avatarId), uid = auth.uid;
@@ -82,7 +82,7 @@ exports.getAvatarBundleEditor = (0, https_1.onCall)({ region: 'us-central1' }, a
         var _a, _b;
         const owner = await tx.get(avatar);
         assertOwner(owner, uid);
-        const fields = ['id', 'url', 'originalFileName', 'voiceClone', 'rightsUid', 'rightsMode', 'rightsReceipt', 'rightsAt', 'saleSuspended'];
+        const fields = ['id', 'url', 'downloadRotation', 'originalFileName', 'voiceClone', 'rightsUid', 'rightsMode', 'rightsReceipt', 'rightsAt', 'saleSuspended'];
         const result = { maxFiles: avatarBundleLimits_1.maxBundleFiles, next: null, bundles: [], files: [] };
         if (data.view === 'details') {
             if (!(0, mediaPricing_1.validMediaId)(data.id))

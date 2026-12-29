@@ -43,6 +43,7 @@ const avatarHttpAccess_1 = require("./avatarHttpAccess");
 const avatarTraining_1 = require("./avatarTraining");
 const circles_1 = require("./circles");
 const chatCapabilities_1 = require("./chatCapabilities");
+const serviceCredits_1 = require("./serviceCredits");
 const config_1 = require("./config");
 const mediaPricing_1 = require("./mediaPricing");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
@@ -109,7 +110,8 @@ async function speechAccess(uid, data, action, maintenance = false) {
                 return deny();
             const grants = await tx.get(db.collection('liveAvatarPayments').doc(owner).collection('requests')
                 .where('agentId', '==', settings.agentId));
-            if (!grants.docs.some(g => g.get('avatarId') === avatar && g.get('state') === 'ready'))
+            const models = grants.docs.filter(g => g.get('avatarId') === avatar && g.get('state') === 'ready').map(g => g.get('model'));
+            if (!(0, serviceCredits_1.livePlaybackModel)(row.get('liveAvatar.model'), models))
                 return deny();
         }
         const turn = data.turn_id;

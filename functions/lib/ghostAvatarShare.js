@@ -46,16 +46,17 @@ exports.ghostAvatarShare = (0, https_1.onCall)({ region: 'us-central1' }, async 
     var _a;
     const { action, avatarId, browser, token } = data !== null && data !== void 0 ? data : {};
     const member = auth && ((_a = auth.token.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) !== 'anonymous' ? auth.uid : null;
-    if (!(0, mediaPricing_1.validMediaId)(avatarId) || typeof browser !== 'string' || !tokenPattern.test(browser) ||
-        (action !== 'link' && action !== 'open') || (action === 'open' &&
+    const guestLink = action === 'previewLink';
+    if (!(0, mediaPricing_1.validMediaId)(avatarId) || (!guestLink && (typeof browser !== 'string' || !tokenPattern.test(browser))) ||
+        (!guestLink && action !== 'link' && action !== 'open') || (action === 'open' &&
         (typeof token !== 'string' || !tokenPattern.test(token)))) {
         throw new https_1.HttpsError('invalid-argument', 'Invalid avatar share.');
     }
-    if (data.viewer !== member || (action === 'link' && !member)) {
+    if (data.viewer !== member || (action === 'link' && !member) || (guestLink && member)) {
         throw new https_1.HttpsError('unauthenticated', 'Account changed.');
     }
     const db = admin.firestore();
-    const browserKey = (0, mediaPricing_1.mediaKey)(['browser', avatarId, browser]);
+    const browserKey = guestLink ? '' : (0, mediaPricing_1.mediaKey)(['browser', avatarId, browser]);
     const links = db.collection('ghostShareLinks');
     const source = (uid) => db.collection('ghostShareSources').doc((0, mediaPricing_1.mediaKey)([avatarId, uid]));
     const visits = db.collection('ghostShareVisits');
@@ -65,18 +66,33 @@ exports.ghostAvatarShare = (0, https_1.onCall)({ region: 'us-central1' }, async 
             await (0, avatarAccess_1.assertCanParticipate)(tx, avatar, member);
         else
             await (0, avatarAccess_1.assertAvatarViewer)(tx, avatar, null);
-        if (action === 'link' && member) {
+        if (action === 'link' || guestLink) {
+            // One opaque address per destination. Neither account nor sender token
+            // belongs in crawler requests, cached image URLs or link metadata.
+            const route = avatar.ref.collection('avatarShareRoutes').doc('current');
+            const saved = await tx.get(route);
+            const code = saved.exists ? saved.get('code') : (0, node_crypto_1.randomBytes)(24).toString('base64url');
+            const stamp = avatar.updateTime;
+            const version = (0, mediaPricing_1.mediaKey)([code, String(stamp.seconds), String(stamp.nanoseconds)]).slice(0, 16);
+            const preview = { path: '/s/' + code + '/' + version, public: avatar.get('isPublic') === true };
+            if (!member) {
+                if (!saved.exists)
+                    tx.create(route, { code });
+                return preview;
+            }
             const owner = source(member);
             const device = owner.collection('devices').doc(browserKey);
             const [prior, knownDevice] = await tx.getAll(owner, device);
             const share = prior.exists ? prior.get('token') : (0, node_crypto_1.randomBytes)(24).toString('base64url');
+            if (!saved.exists)
+                tx.create(route, { code });
             if (!prior.exists) {
                 tx.create(owner, { token: share });
                 tx.create(links.doc(share), { avatarId, sender: member });
             }
             if (!knownDevice.exists)
                 tx.create(device, { createdAt: firestore_1.FieldValue.serverTimestamp() });
-            return { token: share };
+            return { ...preview, token: share };
         }
         const link = await tx.get(links.doc(token));
         if (!link.exists || link.get('avatarId') !== avatarId) {

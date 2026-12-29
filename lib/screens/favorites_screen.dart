@@ -1660,7 +1660,7 @@ class _FavoriteSelection extends StatefulWidget {
 class _FavoriteSelectionState extends State<_FavoriteSelection> {
   int _page = 0;
   late var _changes = PublicAvatarService.favoriteRevisions;
-  ({bool exists, String? revision})? _revision;
+  PublicAvatarRevision? _revision;
   Future<Map<String, FavoriteLabel>>? _loading;
   List<String> _missing = const [];
   int _request = 0;
@@ -1763,16 +1763,15 @@ class _FavoriteSelectionState extends State<_FavoriteSelection> {
       return _results(known);
     }
     const loading = Center(child: CircularProgressIndicator());
-    return StreamBuilder<({bool exists, String? revision})>(
+    return StreamBuilder<PublicAvatarRevision>(
       stream: _changes,
       builder: (_, edition) {
         if (edition.hasError) return _retry();
         if (!edition.hasData) return loading;
-        if (_loading == null ||
-            _revision != edition.data ||
-            !listEquals(_missing, missing)) {
+        final changed = edition.requireData.affects(_revision, missing);
+        _revision = edition.requireData;
+        if (_loading == null || changed || !listEquals(_missing, missing)) {
           final request = ++_request;
-          _revision = edition.data;
           _missing = missing;
           _loading = PublicAvatarService.favoriteLabels(
             missing,
@@ -1993,7 +1992,9 @@ class _FavoriteAvatarProfilesState extends State<FavoriteAvatarProfiles> {
   PublicAvatarPages? _lookup;
   PublicAvatarPages? _reloadLookup;
   late var _revisions = PublicAvatarService.favoriteRevisions;
+  PublicAvatarRevision? _seen;
   ({bool exists, String? revision})? _edition;
+  OwnerLogin? _lookupOwner;
   OwnerLogin? _privateOwner;
   List<String> _ownerIds = const [];
   Stream<List<AvatarData>?>? _ownedRows;
@@ -2054,18 +2055,42 @@ class _FavoriteAvatarProfilesState extends State<FavoriteAvatarProfiles> {
 
       final waiting = awaitingDirectory || awaitingOwners;
       if (missing.isEmpty) return resolved(const [], pending: waiting);
-      Widget lookupRows(({bool exists, String? revision})? edition) {
+      Widget lookupRows(
+        ({bool exists, String? revision})? edition, {
+        PublicAvatarRevision? change,
+        PublicAvatarRevision? prior,
+      }) {
         if (!listEquals(missing, _missing) ||
             _edition != edition ||
+            _lookupOwner != widget.owner ||
             _lookup == null) {
+          final oldRevision = _edition?.revision;
+          final unchanged =
+              change != null &&
+                  oldRevision != null &&
+                  _lookupOwner?.login != null &&
+                  _lookupOwner == widget.owner &&
+                  _lookupOwner == currentOwnerLogin()
+              ? change.unchangedFavorites(
+                  prior,
+                  _lookup?.initialData ?? const [],
+                  missing,
+                )
+              : const <String, AvatarData>{};
           _missing = missing;
           _edition = edition;
+          _lookupOwner = widget.owner;
           _lookup =
               widget.lookup?.call(missing) ??
               PublicAvatarService.favorites(
                 missing,
                 directory: edition,
-                stillCurrent: () => mounted && _edition == edition,
+                unchanged: unchanged,
+                priorRevision: oldRevision,
+                stillCurrent: () =>
+                    mounted &&
+                    _edition == edition &&
+                    identical(_missing, missing),
               );
         }
         final lookup = _lookup!;
@@ -2097,7 +2122,7 @@ class _FavoriteAvatarProfilesState extends State<FavoriteAvatarProfiles> {
       if (widget.lookup != null) return lookupRows(null);
       // Changing pages keeps this revision listener. Known rows can be drawn
       // synchronously, while only genuinely missing records need a lookup.
-      return StreamBuilder<({bool exists, String? revision})>(
+      return StreamBuilder<PublicAvatarRevision>(
         stream: _revisions,
         builder: (_, snapshot) {
           if (snapshot.hasError) {
@@ -2116,7 +2141,22 @@ class _FavoriteAvatarProfilesState extends State<FavoriteAvatarProfiles> {
                 ? widget.builder(context, const AsyncSnapshot.waiting(), null)
                 : resolved(const [], pending: true);
           }
-          return lookupRows(snapshot.data);
+          final change = snapshot.requireData;
+          final prior = _seen;
+          final changed = change.affects(prior, missing);
+          _seen = change;
+          // A different page needs the actual current edition, even if its
+          // last update did not affect the previously visible favorites.
+          return lookupRows(
+            changed ||
+                    _lookup == null ||
+                    _lookupOwner != widget.owner ||
+                    !listEquals(_missing, missing)
+                ? change.edition
+                : _edition,
+            change: change,
+            prior: prior,
+          );
         },
       );
     }

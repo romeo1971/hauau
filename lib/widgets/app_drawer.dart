@@ -354,16 +354,21 @@ class _AppDrawerState extends State<AppDrawer> {
     NavigatorState navigator,
     OwnerLogin owner,
   ) {
+    final locale = context.watch<LocalizationService>();
     final tile = ListTile(
       leading: const Icon(Icons.admin_panel_settings),
-      title: Text(context.watch<LocalizationService>().t('ghost.adminView')),
+      title: Text(locale.t('ghost.adminView')),
       onTap: () async {
         final user = FirebaseAuth.instance.currentUser;
         if (ownerLoginFor(user) != owner || user?.emailVerified != true) return;
         final openPage = widget.openPage;
         if (openPage != null) {
           clearAdminUserView(owner);
-          openPage(Uri.base.resolve('/kampagnen-admin.html'));
+          openPage(
+            Uri.base
+                .resolve('/kampagnen-admin.html')
+                .replace(queryParameters: {'lang': locale.activeCode}),
+          );
           return;
         }
         navigator.pop();
@@ -375,7 +380,7 @@ class _AppDrawerState extends State<AppDrawer> {
           return;
         }
         clearAdminUserView(owner);
-        await openAdminPage(owner);
+        await openAdminPage(owner, language: locale.activeCode);
       },
     );
     if (HomeNavigationScreenState.showsAdminReturn(navigator)) return tile;

@@ -24,19 +24,19 @@ export async function resolveCommentNames(tx: Tx, feed: Ref, ids: string[], view
   const receipts = feed.collection('receipts');
   const read = async (keys: string[]) => {
     const docs = await tx.getAll(...keys.flatMap(id => [threads.doc(id), receipts.doc(id)]),
-      {fieldMask: ['uid', 'erasingUid', 'digest', 'replyTo', 'comment', 'parentCommentId', 'authorDeleted', 'displayName']});
+      {fieldMask: ['uid', 'erasingUid', 'digest', 'replyTo', 'comment', 'parentCommentId', 'authorDeleted']});
     return keys.map((id, i) => ({id, row: docs[i * 2], proof: docs[i * 2 + 1]}));
   };
   const avatar = feed.parent.parent!.id;
   const authors = new Map<string,string>();
-  const deleted = new Map<string,string>();
+  const deleted = new Set<string>();
   const targets = new Map<string,string>();
   const visible = await read(ids);
   const hints = [...new Set([...ids, ...candidates])];
   function identify({id, row, proof}: {id:string; row:Doc; proof:Doc}) {
     if (!row.exists) return;
     if (row.get('authorDeleted') === true) {
-      deleted.set(id, commentName(row.get('displayName')));
+      deleted.add(id);
       if (validMediaId(proof.get('replyTo'))) targets.set(id, proof.get('replyTo'));
       return;
     }
@@ -64,16 +64,20 @@ export async function resolveCommentNames(tx: Tx, feed: Ref, ids: string[], view
   const people = users.length ? await tx.getAll(...users.map(uid => feed.firestore.collection('users').doc(uid)),
     {fieldMask: ['displayName']}) : [];
   const labels = new Map(people.map(person => [person.id, commentName(person.get('displayName'))]));
-  const names: Record<string, {displayName:string; mine?:boolean; replyToName?:string; mentionsMe?:boolean}> = {};
+  const names: Record<string, {displayName:string; mine?:boolean; replyToName?:string; mentionsMe?:boolean;
+    authorDeleted?:boolean; replyToDeleted?:boolean; replyToId?:string}> = {};
   for (const {id, row} of visible) {
     if (!row.exists) continue;
     const uid = authors.get(id);
     const target = targets.get(id) ?? '';
     const mentioned = authors.get(target);
     names[id] = {
-      displayName: uid ? labels.get(uid) ?? '' : deleted.get(id) ?? '',
+      displayName: uid ? labels.get(uid) ?? '' : '',
+      ...(deleted.has(id) && {authorDeleted:true}),
       ...(uid === viewer && {mine: true}),
-      ...(row.get('parentCommentId') && {replyToName: mentioned ? labels.get(mentioned) ?? '' : deleted.get(target) ?? ''}),
+      ...(row.get('parentCommentId') && {replyToName: mentioned ? labels.get(mentioned) ?? '' : ''}),
+      ...(deleted.has(target) && {replyToDeleted:true}),
+      ...(target && {replyToId:target}),
       ...(mentioned === viewer && {mentionsMe: true}),
     };
   }

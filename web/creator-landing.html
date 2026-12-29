@@ -3,33 +3,49 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Meine Landingpages · hauau</title>
+  <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png?hauau=de54313421dc">
   <link rel="stylesheet" href="promotion.css"><link rel="stylesheet" href="campaign-editions.css?shop=scene-8">
-  <link rel="stylesheet" href="campaign-admin.css?scene=4"><link rel="stylesheet" href="creator-landing.css?v=4">
-  <link rel="stylesheet" href="creator-advertising.css"><link rel="stylesheet" href="campaign-scene.css?v=aurora-22">
-<link rel="stylesheet" href="owner-navigation.css?app=7"><script src="owner-navigation.js?app=11"></script>
+  <link rel="stylesheet" href="campaign-admin.css?scene=4"><link rel="stylesheet" href="creator-landing.css?v=19">
+  <link rel="stylesheet" href="creator-advertising.css"><link rel="stylesheet" href="campaign-scene.css?v=aurora-45">
+<link rel="stylesheet" href="owner-navigation.css?app=8"><script src="owner-navigation.js?app=14"></script>
 </head>
 <body>
+<script>if(window.frameElement?.creatorStart&&!window.frameElement.creatorStart.editor)document.body.classList.add('preview-start')</script>
 <main class="creator-main">
-<div class="owner-bar"><button class="owner-menu-toggle" type="button" aria-label="Menü" aria-haspopup="dialog"></button><h1 data-creator="heading">Meine Landingpages</h1><button type="button" id="saveDraft" data-creator="save" hidden disabled>Sichern</button></div><script>window.hauauOwnerShell?.mount(document.currentScript.previousElementSibling)</script>
+<div class="owner-bar">
+  <button class="owner-menu-toggle" type="button" aria-label="Menü" aria-haspopup="dialog"></button>
+  <h1 id="workspaceHeading" data-creator="heading">Meine Landingpages</h1>
+  <div class="creator-actions-top">
+    <button id="stylePreview" type="button" aria-haspopup="dialog" aria-controls="ownerPreviewDialog" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button>
+    <button type="button" id="saveDraft" data-creator="save" hidden disabled>Sichern</button>
+  </div>
+</div><script>window.hauauOwnerShell?.mount(document.currentScript.previousElementSibling)</script>
+<progress id="workspaceLoading" aria-labelledby="workspaceHeading"></progress>
 <p id="status" role="status"></p><button id="reloadWorkspace" hidden data-creator="retry">Erneut laden</button>
 <p id="localNotice" class="muted" hidden></p>
 <div id="workspace" class="workspace" hidden>
+  <div class="page-actions">
+    <span id="liveState" role="status"></span>
+    <button class="primary" id="publishPage" aria-haspopup="dialog"><span data-creator="publish">Veröffentlichen</span></button>
+    <button id="deletePage" type="button" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg></button>
+  </div>
   <div class="creator-toolbar"><label><span data-creator="choosePage">Landingpage</span><select id="creatorPages"></select></label><button id="newPage" data-creator="new">Neue Landingpage</button></div>
   <div id="editor">
     <nav id="editorNav" class="creator-steps"><button id="selectionTab" aria-controls="selection" data-creator="selection">Auswahl</button><button id="styleTab" aria-controls="style" data-creator="style">Stilvorschau</button></nav>
     <div id="selection">
       <div class="creator-toolbar"><label><span data-creator="avatar">Dein Avatar</span><select id="creatorAvatar"></select></label>
         <label><span data-creator="slotCount">Plätze</span><select id="slotCount"><option>1</option><option>2</option><option>3</option><option>4</option></select></label></div>
-      <ol id="ownerSlots" class="seat-grid"></ol>
-      <p class="seat-hint" data-creator="assignHint">Datei auf einen Platz ziehen oder erst den Platz und dann den Dateinamen antippen.</p>
       <div class="file-library"><div class="library-head"><h2 data-creator="library">Eigene Medien</h2></div>
-      <div id="ownerLibrary"></div><button id="moreMedia" hidden data-creator="more">Weitere Medien laden</button></div>
-      <label class="creator-consent"><input id="includeQuestions" type="checkbox"><span data-creator="questionConsent">Die File-FAQs der ausgewählten Dateien mit ihren vorhandenen Aufnahmen auf dieser Seite veröffentlichen.</span></label>
+      <p class="seat-hint" data-creator="assignHint"></p>
+      <template id="fileUploadIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-6 6 6-6 6 6M4 15v5h16v-5"/></svg></template>
+      <template id="fileFaqIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 4 4M4 16l13-13a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L8 20l-5 1z"/></svg></template>
+      <div id="ownerLibrary"><div id="ownerSlots"></div><div id="otherMedia"></div></div>
+      <button id="moreMedia" hidden data-creator="more">Weitere Medien laden</button></div>
     </div>
     <div id="style" class="editor-step" hidden>
-      <div class="block landing-setup"><div class="section-head"><h2 data-creator="choosePage">Landingpage</h2><button id="stylePreview" data-creator="preview">Landingpage ansehen</button></div>
+      <div class="block landing-setup"><h2 data-creator="titleAndLanguage">Seitentitel und Sprache</h2>
         <div class="creator-toolbar"><label><span data-creator="title">Seitentitel</span><input id="pageTitle" maxlength="180"></label>
-        <label><span data-creator="initialLanguage">Startsprache</span><select id="pageLanguage"></select></label></div>
+        <select id="pageLanguage"></select></div>
       </div>
       <div class="block shop-style">
         <div class="section-head"><h2 data-look="backgroundTitle"></h2></div><div id="sceneOptions" class="scene-options"></div>
@@ -46,16 +62,72 @@
       </div>
       </div>
     </div>
-    <div class="creator-actions"><button id="ownerPreview" data-creator="preview">Landingpage ansehen</button><button class="primary" id="publishPage" data-creator="publish">Veröffentlichen</button></div>
+    <div class="creator-actions"><button id="ownerPreview" data-creator="preview">Landingpage ansehen</button></div>
     <p id="saveState" role="status"></p>
   </div>
   <div id="publicActions" hidden><a id="publicPage" target="_blank" rel="noopener" data-creator="openPage">Öffentliche Landingpage öffnen</a><button id="sharePage" data-creator="copy">Link kopieren</button></div>
   <div id="ownerAds"></div>
 </div></main>
-<dialog id="ownerPreviewDialog" class="landing-preview"><div class="dialog-bar"><strong data-creator="previewTitle">Landingpage-Vorschau</strong><button data-close data-shop="close">Schließen</button></div><div id="ownerPreviewBody"></div></dialog>
+<dialog id="publishDialog" aria-labelledby="publicationTitle">
+  <form method="dialog">
+    <h2 id="publicationTitle"></h2>
+    <select id="publicationAction" aria-labelledby="publicationTitle" hidden>
+      <option value="publish" data-creator="publish"></option><option value="pause" data-creator="pause"></option>
+    </select>
+    <p id="publicationText"></p>
+    <div id="publishFaq">
+      <p id="publicationFaqHelp" aria-live="polite"></p>
+    </div>
+    <div class="creator-actions"><button id="cancelPublish" value="cancel" autofocus></button><button class="primary" value="confirm" id="confirmPublish"></button></div>
+  </form>
+</dialog>
+<dialog id="ownerPreviewDialog" class="landing-preview" aria-labelledby="previewTitle">
+  <div class="dialog-bar">
+    <strong id="previewTitle" data-creator="previewTitle">Landingpage-Vorschau</strong>
+    <button id="adjustTextColors" data-creator="adjustTextColors" aria-controls="textColorTools" aria-expanded="false">Textfarben anpassen</button>
+    <button data-close data-shop="close">Schließen</button>
+    <div id="textColorTools" hidden>
+      <div id="previewPalette" role="group" aria-labelledby="textColorFormat">
+        <strong id="textColorFormat"></strong>
+        <label><input id="previewLead" type="color"><span id="previewLeadLabel" data-look="leadLabel"></span></label>
+        <div class="preview-accent">
+          <div id="previewGradient">
+            <label><input id="previewAccent" type="color" aria-labelledby="previewStartLabel"><span id="previewStartLabel" hidden data-creator="gradientStart"></span></label>
+            <label><input id="previewAccentEnd" type="color" aria-labelledby="previewEndLabel"><span id="previewEndLabel" hidden data-creator="gradientEnd"></span></label>
+          </div>
+          <span id="previewGradientLabel" data-creator="gradient"></span>
+          <span id="previewAccentLabel" data-look="accentLabel" hidden></span>
+        </div>
+        <label><input id="previewSubline" type="color"><span id="previewSublineLabel" data-look="subline"></span></label>
+      </div>
+      <button id="suggestTextColors" data-creator="suggestTextColors"></button>
+      <button id="lighterTextColors" data-creator="lighterTextColors"></button>
+      <button id="darkerTextColors" data-creator="darkerTextColors"></button>
+      <button id="undoTextColors" data-creator="undoTextColors"></button>
+      <button id="resetTextColors" data-creator="resetTextColors"></button>
+      <button id="cancelTextColors"></button>
+      <button id="applyTextColors" class="primary" data-creator="applyTextColors"></button>
+    </div>
+    <small id="textColorStatus" role="status"></small>
+  </div>
+  <div id="ownerPreviewBody"></div>
+</dialog>
 <dialog id="landingMedia" aria-labelledby="landingMediaTitle"><div class="dialog-bar"><strong id="landingMediaTitle"></strong><button id="landingMediaClose" data-shop="close">Schließen</button></div><div id="landingMediaBody"></div></dialog>
 <script type="importmap">
-  {"imports":{"./campaign-look.js":"./campaign-look.js?aurora=8","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=4","./campaign-storefront.js":"./campaign-storefront.js?aurora=4","./campaign-templates.js":"./campaign-templates.js?aurora=22","./campaign-language.js":"./campaign-language.js?aurora=2","./campaign-media-view.js":"./campaign-media-view.js?aurora=3"}}
+  {"imports":{"./promotion-client.js":"./promotion-client.js?cart=14","./creator-timeline-ads.js":"./creator-timeline-ads.js?owner=2","./campaign-look.js":"./campaign-look.js?aurora=16","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=13","./campaign-cart.js":"./campaign-cart.js?scene=16","./campaign-storefront.js":"./campaign-storefront.js?aurora=12","./campaign-templates.js":"./campaign-templates.js?aurora=33","./campaign-language.js":"./campaign-language.js?aurora=17","./campaign-media-view.js":"./campaign-media-view.js?aurora=3"}}
 </script>
-<script type="module" src="creator-landing.js?aurora=15"></script>
+<script type="module">
+  if(window.frameElement?.creatorStart && !window.frameElement.creatorStart.editor){
+    import('./creator-preview-start.js?v=13').then(module=>module.paintStart(window.frameElement)).catch(()=>window.frameElement?.finish({loadFailed:true}));
+  }else{
+    if(window.frameElement && parent.document.getElementById('creator-preview-start'))document.getElementById('workspaceLoading').hidden=true;
+    import('./creator-landing.js?aurora=45').catch(error=>{
+      if(window.frameElement)parent.document.getElementById('creator-preview-start')?.finish({loadFailed:true});
+      document.getElementById('workspaceLoading').hidden=true;
+      const retry=document.getElementById('reloadWorkspace');
+      retry.hidden=false;retry.onclick=()=>location.reload();
+      throw error;
+    });
+  }
+</script>
 </body></html>

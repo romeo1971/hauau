@@ -4,12 +4,31 @@ library;
 
 import '../services/admin_navigation.dart';
 import '../services/auth_service.dart';
+import '../services/localization_service.dart';
 import '../services/owner_start_session.dart';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 // RTDB wird in hauau nicht genutzt; Test entfernt, um false positives zu vermeiden.
+
+Future<String> storageReadResult(Future<void> Function() read) async {
+  try {
+    await read();
+    return 'storage.readOk';
+  } on FirebaseException catch (error) {
+    return switch (error.code.split('/').last) {
+      'object-not-found' => 'storage.testMissing',
+      'unauthorized' ||
+      'unauthenticated' ||
+      'permission-denied' => 'storage.readDenied',
+      _ => 'storage.readFailed',
+    };
+  } catch (_) {
+    return 'storage.readFailed';
+  }
+}
 
 class FirebaseTestScreen extends StatefulWidget {
   const FirebaseTestScreen({super.key});
@@ -84,8 +103,8 @@ class _FirebaseTestScreenState extends State<FirebaseTestScreen> {
                 itemCount: _testResults.length,
                 itemBuilder: (context, index) {
                   final result = _testResults[index];
-                  final isError = result.startsWith('❌');
-                  final isSuccess = result.startsWith('✅');
+                  final isError = result.contains(': ❌');
+                  final isSuccess = result.contains(': ✅');
 
                   return Container(
                     margin: const EdgeInsets.only(bottom: 8),
@@ -146,6 +165,7 @@ class _FirebaseTestScreenState extends State<FirebaseTestScreen> {
 
     _addResult('🏁 Alle Tests abgeschlossen!');
 
+    if (!mounted) return;
     setState(() {
       _isRunning = false;
     });
@@ -196,25 +216,21 @@ class _FirebaseTestScreenState extends State<FirebaseTestScreen> {
   }
 
   Future<void> _testFirebaseStorage() async {
-    try {
-      _addResult('💾 Teste Firebase Storage...');
-
-      final storage = FirebaseStorage.instance;
-      _addResult('✅ Firebase Storage initialisiert');
-
-      // Teste eine einfache Operation (nur Referenzerzeugung)
-      await storage
+    if (!mounted || !_eligible) return;
+    final labels = context.read<LocalizationService>();
+    _addResult('💾 ${labels.t("storage.checkingRead")}');
+    final result = await storageReadResult(() async {
+      await FirebaseStorage.instance
           .ref()
           .child('test/connection.txt')
-          .getMetadata()
-          .then((_) {}, onError: (_) {});
-      _addResult('✅ Firebase Storage Referenz getestet');
-    } catch (e) {
-      _addResult('❌ Firebase Storage Fehler: $e');
-    }
+          .getMetadata();
+    });
+    if (!mounted || !_eligible) return;
+    _addResult('${result == "storage.readOk" ? "✅" : "❌"} ${labels.t(result)}');
   }
 
   void _addResult(String result) {
+    if (!mounted || !_eligible) return;
     setState(() {
       _testResults.add(
         '${DateTime.now().toIso8601String().substring(11, 19)}: $result',

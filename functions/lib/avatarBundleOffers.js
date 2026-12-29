@@ -46,6 +46,7 @@ const avatarBundleLimits_1 = require("./avatarBundleLimits");
 const mediaTimeline_1 = require("./mediaTimeline");
 const directChargeAccount_1 = require("./directChargeAccount");
 const sellerDisclosure_1 = require("./sellerDisclosure");
+const mediaBuyerAccess_1 = require("./mediaBuyerAccess");
 const unavailable = () => new v1_1.https.HttpsError('failed-precondition', 'Dieses Bundle ist nicht mehr verfügbar.');
 const bundleReceipt = (uid, avatar, id, revision) => admin.firestore().collection('users').doc(uid)
     .collection('purchased_bundles').doc((0, mediaPricing_1.mediaKey)([avatar, id, String(revision)]));
@@ -62,7 +63,7 @@ async function readAvatarBundle(tx, doc, knownAvatar) {
             throw unavailable();
         return avatar.ref.collection(mediaPricing_1.mediaFolders[item.mediaType]).doc(item.documentId);
     });
-    const docs = knownAvatar ? await tx.getAll(...refs, { fieldMask: ['id', 'url', 'originalFileName', 'durationMs', 'explicitContent',
+    const docs = knownAvatar ? await tx.getAll(...refs, { fieldMask: ['id', 'url', 'downloadRotation', 'originalFileName', 'durationMs', 'explicitContent',
             'bundleOnlyIds', 'rightsMode', 'rightsReceipt', 'rightsUid', 'rightsAt', 'saleSuspended', 'storagePath', 'musicRights'] }) : await tx.getAll(...refs);
     const files = docs.map((file, index) => {
         const item = row.items[index];
@@ -103,10 +104,9 @@ async function listAvatarBundles(data, uid) {
             selected.push(doc);
             fileCount += count;
         }
-        const receipts = uid ? await tx.getAll(...selected.map(doc => (0, exports.bundleReceipt)(uid, ref.id, doc.id, doc.get('revision'))), { fieldMask: ['revision'] }) : [];
+        const receipts = uid ? await tx.getAll(...selected.map(doc => (0, exports.bundleReceipt)(uid, ref.id, doc.id, doc.get('revision'))), { fieldMask: ['revision', 'avatarId', 'bundleId', 'order'] }) : [];
         const items = await Promise.all(selected.map(async (doc, index) => {
-            var _a;
-            if ((_a = receipts[index]) === null || _a === void 0 ? void 0 : _a.exists)
+            if (receipts[index] && await (0, mediaBuyerAccess_1.ownsBundle)(tx, receipts[index]))
                 return null;
             try {
                 const bundle = await readAvatarBundle(tx, doc, avatar);

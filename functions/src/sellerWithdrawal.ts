@@ -1,9 +1,11 @@
 import * as admin from 'firebase-admin';
+import {requirePrincipal} from './campaignCatalog';
 import {randomUUID} from 'crypto';
 import type Stripe from 'stripe';
 import {https} from 'firebase-functions/v1';
+import {onSchedule} from 'firebase-functions/v2/scheduler';
 import {getMediaStripe} from './mediaCheckout';
-import {accountDeletionPending,ownedStripeAccount} from './stripeAccountOwner';
+import {accountDeletionPending,ownedStripeAccount,sellerAccountBinding} from './stripeAccountOwner';
 import {earnedBalance, postSellerFunds} from './marketWallet';
 import {walletChanges} from './centWallet';
 import {mediaKey} from './mediaPricing';
@@ -23,10 +25,12 @@ export async function setPayoutTariff(uid:string, input:PayoutTariff) {
       (input.direct && (input.fixedCents !== 0 || input.basisPoints !== 0)))
     throw problem('Ungültiger Auszahlungstarif.','invalid_tariff');
   const record = {fixedCents:input.fixedCents, basisPoints:input.basisPoints, direct:input.direct, issuer:uid, at:stamp()};
-  const ref=policyRef(), batch=ref.firestore.batch();
-  batch.set(ref,record);
-  batch.create(ref.collection('changes').doc(),record);
-  await batch.commit();
+  const ref=policyRef(), change=ref.collection('changes').doc();
+  await ref.firestore.runTransaction(async tx=>{
+    await requirePrincipal(tx,uid);
+    tx.set(ref,record);
+    tx.create(change,record);
+  });
 }
 
 function terms(profile: FirebaseFirestore.DocumentData, tariff?: PayoutTariff) {
@@ -50,18 +54,36 @@ function identifiedRejection(error: unknown) {
 export const sellerWithdrawal = https.onCall(async (input,ctx) => {
   const uid = ctx.auth?.uid;
   if (!uid) throw new https.HttpsError('unauthenticated','Anmeldung erforderlich.');
+  if(input?.expectedUserId!==undefined && input.expectedUserId!==uid)
+    throw problem('Anmeldung hat sich geändert.','quote_changed');
+  return runWithdrawal(uid,input,false);
+});
+
+async function runWithdrawal(uid:string,input:Record<string,unknown>,reconcileOnly:boolean) {
   const db = admin.firestore(), user = db.collection('users').doc(uid), rows = user.collection('withdrawals');
+  const offer=user.collection('withdrawalQuotes').doc('current');
   if (input?.action === 'quote') {
-    const [snap,tariff] = await Promise.all([user.get(),payoutTariff()]);
-    if (!snap.exists) throw new https.HttpsError('not-found','Profil fehlt.');
-    if (snap.get('pendingWithdrawal')) return {pending:snap.get('pendingWithdrawal')};
-    return {id:rows.doc().id, ...terms(snap.data()!, tariff)};
+    return db.runTransaction(async tx=>{
+      const [snap,policy,prior]=await tx.getAll(user,policyRef(),offer);
+      if (!snap.exists) throw new https.HttpsError('not-found','Profil fehlt.');
+      if (snap.get('pendingWithdrawal')) return {pending:snap.get('pendingWithdrawal')};
+      const quote=terms(snap.data()!,policy.data() as PayoutTariff|undefined);
+      const destination=snap.get('stripeConnectAccountId');
+      if(!destination||!snap.get('payoutsEnabled')||await accountDeletionPending(tx,uid))
+        throw problem('Bitte das Auszahlungskonto bei Stripe einrichten.','account_unavailable');
+      const proposal={destination,...quote};
+      if(prior.exists&&Object.entries(proposal).every(([key,value])=>prior.get(key)===value))
+        return {id:prior.get('id'),...proposal};
+      const id=rows.doc().id;
+      tx.set(offer,{id,...proposal});
+      return {id,...proposal};
+    });
   }
   if (input?.action !== 'confirm' || typeof input.id !== 'string' || !/^[A-Za-z0-9]{20}$/.test(input.id))
     throw problem('Ungültige Auszahlungsreferenz.','quote_changed');
   const ref = rows.doc(input.id), stripe = getMediaStripe(), lease = randomUUID();
   const plan = await db.runTransaction<FirebaseFirestore.DocumentData>(async tx => {
-    const [prior, snap, policy] = await tx.getAll(ref, user, policyRef());
+    const [prior, snap, policy, selected] = await tx.getAll(ref, user, policyRef(), offer);
     if (prior.exists) {
       const saved=prior.data()!;
       if (saved.state === 'sent' || saved.state === 'cancelled') return saved;
@@ -69,15 +91,18 @@ export const sellerWithdrawal = https.onCall(async (input,ctx) => {
       tx.update(ref, {lease, leaseUntil:Date.now()+5*60000});
       return saved;
     }
-    if (!snap.exists || snap.get('pendingWithdrawal') || await accountDeletionPending(tx,uid)) throw pending();
+    if (reconcileOnly || !snap.exists || snap.get('pendingWithdrawal') || await accountDeletionPending(tx,uid)) throw pending();
     const profile=snap.data()!, quote=terms(profile, policy.data() as PayoutTariff | undefined);
-    if (quote.gross !== input.gross || quote.fee !== input.fee || quote.direct !== input.direct)
+    if (selected.get('id')!==ref.id || selected.get('destination')!==profile.stripeConnectAccountId ||
+        input.destination!==selected.get('destination') ||
+        Object.entries(quote).some(([k,v])=>selected.get(k)!==v||input[k]!==v))
       throw problem('Auszahlungsangebot hat sich geändert. Bitte erneut öffnen.','quote_changed');
     const destination=profile.stripeConnectAccountId;
     if (!profile.payoutsEnabled || !destination)
       throw problem('Bitte das Auszahlungskonto bei Stripe einrichten.','account_unavailable');
     const data={...quote,destination,state:'reserved',lease,leaseUntil:Date.now()+5*60000};
     tx.create(ref,{...data,createdAt:stamp()});
+    tx.delete(offer);
     tx.update(user,{...walletChanges(profile,{credits:-quote.gross}),redeemableCredits:0,pendingWithdrawal:ref.id});
     return data;
   });
@@ -95,6 +120,7 @@ export const sellerWithdrawal = https.onCall(async (input,ctx) => {
       return {state:'cancelled', net:plan.net};
     }
     if (transfer.amount !== plan.net || transfer.currency !== 'eur' || transfer.destination !== plan.destination ||
+        transfer.reversed || transfer.amount_reversed ||
         transfer.transfer_group !== group || transfer.metadata?.withdrawalId !== ref.id || transfer.metadata?.sellerId !== uid)
       throw pending();
     tx.update(user,unlock);
@@ -105,14 +131,21 @@ export const sellerWithdrawal = https.onCall(async (input,ctx) => {
   });
   try {
     if (plan.state === 'sending') {
-      const matches = (await stripe.transfers.list({transfer_group:group,limit:2})).data;
-      if (matches.length > 1) throw pending();
+      const listed = await stripe.transfers.list({transfer_group:group,limit:2});
+      const matches = listed.data;
+      if (matches.length > 1 || listed.has_more) throw pending();
       if (matches[0]) return await finish(matches[0]);
       // No worker submits a transfer after 23h. Allow ample time for the final
       // in-flight request before releasing a reservation with no Stripe transfer.
       const age=Date.now()-(plan.firstAttempt??plan.started);
       if (age >= 25*hour) return await finish();
-      if (!Number.isFinite(age) || age >= 23*hour) throw pending();
+      if (reconcileOnly || !Number.isFinite(age) || age >= 23*hour) throw pending();
+    }
+    // A worker never initiates a transfer. A reserved plan whose lease has
+    // expired never crossed the atomic dispatch barrier below.
+    if(reconcileOnly){
+      if(plan.state==='reserved')return await finish();
+      throw pending();
     }
     let account: Stripe.Account;
     try {
@@ -125,9 +158,10 @@ export const sellerWithdrawal = https.onCall(async (input,ctx) => {
     // Sending begins only after checking the current account, bank schedule and
     // administrative holds in the same transaction as the dispatch decision.
     const canSend=await db.runTransaction(async tx => {
-      const [saved,snap] = await tx.getAll(ref,user);
+      const [saved,snap,binding] = await tx.getAll(ref,user,sellerAccountBinding(plan.destination));
       if (saved.get('lease') !== lease || snap.get('pendingWithdrawal') !== ref.id || saved.get('leaseUntil') <= Date.now()) throw pending();
-      const ready=!await accountDeletionPending(tx,uid) && account.payouts_enabled && account.capabilities?.transfers === 'active' &&
+      const ready=(!binding.exists||binding.get('status')==='active'&&binding.get('uid')===uid)&&
+        !await accountDeletionPending(tx,uid) && account.payouts_enabled && account.capabilities?.transfers === 'active' &&
         account.settings?.payouts?.schedule?.interval !== 'manual' && snap.get('stripeConnectAccountId') === plan.destination &&
         !snap.get('payoutsFrozen') && !snap.get('creditsFrozen') && !snap.get('sellerDebtCents');
       if (!ready) return false;
@@ -154,5 +188,22 @@ export const sellerWithdrawal = https.onCall(async (input,ctx) => {
         tx.update(ref,{leaseUntil:0});
     });
   }
+}
+
+export const reconcileSellerWithdrawals=onSchedule({schedule:'every 15 minutes',region:'us-central1'},async()=>{
+  const db=admin.firestore(), cursor=db.doc('paymentMaintenance/withdrawals');
+  let query=db.collection('users').where('pendingWithdrawal','>','').orderBy('pendingWithdrawal')
+    .orderBy(admin.firestore.FieldPath.documentId()).select('pendingWithdrawal').limit(50);
+  const last=await cursor.get();
+  if(last.exists)query=query.startAfter(last.get('id'),last.get('uid'));
+  const page=await query.get();
+  for(let i=0;i<page.size;i+=5)await Promise.all(page.docs.slice(i,i+5).map(async row=>{
+    try {await runWithdrawal(row.id,{action:'confirm',id:row.get('pendingWithdrawal')},true);}
+    catch(error){if(!(error instanceof https.HttpsError && error.code==='unavailable'))
+      console.error('Seller withdrawal reconciliation pending');}
+  }));
+  const tail=page.docs[page.size-1];
+  if(page.size===50)await cursor.set({uid:tail.id,id:tail.get('pendingWithdrawal')});
+  else if(last.exists)await cursor.delete();
 });
 

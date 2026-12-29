@@ -3,7 +3,10 @@ service firebase.storage {
   match /b/{bucket}/o {
     // Helper Functions (Struppi-System)
     function signedIn() { return request.auth != null; }
-    function isOwner(userId) { return signedIn() && request.auth.uid == userId; }
+    function isOwner(userId) {
+      return signedIn() && request.auth.uid == userId
+        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId));
+    }
     function assetAdmin() {
       return signedIn() && request.auth.token.get('isAdmin', false) == true
         && !firestore.exists(/databases/(default)/documents/accountErasures/$(request.auth.uid));
@@ -101,6 +104,9 @@ service firebase.storage {
         && request.resource.metadata.get('mediaRevision', '') == '';
       allow create, update: if !galleryOriginal(request.resource.metadata)
         && (resource == null || !galleryOriginal(resource.metadata))
+        && !request.resource.name.matches('avatars/[^/]+/texts/(system/)?profile[.]txt')
+        && (resource == null || !request.resource.name.matches('avatars/[^/]+/texts/import_[A-Za-z0-9]{20}_.*')
+          || request.resource.md5Hash == resource.md5Hash)
         && isValidFileType() && isValidFileSize() && (request.resource.metadata.get('mediaRevision', '') == ''
           ? (request.resource.metadata.get('storageKey', '') != '' &&
              ownsReservation(avatarId, storageReservation()) && currentPermit(storageReservation()))
@@ -130,30 +136,25 @@ service firebase.storage {
       allow list: if isOwner(userId);
       allow get: if isOwner(userId) || resource.metadata.get('profileUpload', '') != 'pending-v1';
       allow create, update: if isOwner(userId) && isValidFileSize()
-        && request.resource.contentType.matches('image/.*')
-        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId));
-      allow delete: if isOwner(userId)
-        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId));
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if isOwner(userId);
     }
 
     // User Uploads (Legacy-Fallback ohne avatarId)
     match /users/{userId}/uploads/{allPaths=**} {
       allow read: if isOwner(userId);
-      allow delete: if isOwner(userId)
-        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId));
+      allow delete: if isOwner(userId);
       allow create, update: if isOwner(userId) && isValidFileType() && isValidFileSize()
-        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId))
         && request.resource.metadata.get('storageKey', '') != '' && currentPermit(storageReservation());
     }
 
     // User Moments (angenommene/gekaufte Media-Kopien)
     match /users/{userId}/moments/{allPaths=**} {
-      // Private Bibliothek: nur Owner darf lesen
-      allow read: if isOwner(userId);
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && resource.metadata.get('hauauAccessRevoked', '') != 'true';
       // Uploads can create new Moments. Existing delivery bytes and the
       // protected repair path are server-owned evidence of a purchase.
       allow create: if isOwner(userId) && resource == null
-        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId))
         && isValidFileType() && isValidFileSize()
         && !request.resource.name.matches('.*/moments/[^/]+/verified/.*');
     }
@@ -177,8 +178,7 @@ service firebase.storage {
 
     // Analytics Files (Struppi-System)
     match /analytics/{userId}/{allPaths=**} {
-      allow read, write: if isOwner(userId) && isValidFileType() && isValidFileSize()
-        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId));
+      allow read, write: if isOwner(userId) && isValidFileType() && isValidFileSize();
     }
 
     // Public Assets (Struppi-System)

@@ -27,6 +27,81 @@ void main() {
     ))!;
 
     test(
+      'fifth answer after HTTP loss is read once by receipt in either event order',
+      () async {
+        for (final countFirst in [false, true]) {
+          final turns = PendingChatTurns();
+          final turn = await send(turns, 'last');
+          final reply = Completer<String>();
+          final reads = <String>[];
+          var count = countFirst ? 5 : 4;
+          Future<String?> check() => turns.recoverFinal(
+            answers: count,
+            turn: turn,
+            current: () => true,
+            read: (id) {
+              reads.add(id);
+              return reply.future;
+            },
+          );
+          await expectLater(
+            submitAvatarChatTurn(
+              stillAuthorized: () => true,
+              hasPythonBackend: false,
+              post: (_) async => throw http.ClientException('offline'),
+            ),
+            throwsA(isA<http.ClientException>()),
+          );
+          if (!countFirst) {
+            expect(await check(), isNull);
+            expect(reads, isEmpty);
+            count = 5;
+          }
+          final pending = check();
+          expect(turns.readingFinal, isTrue);
+          expect(await check(), isNull);
+          reply.complete('saved answer');
+          expect(await pending, 'saved answer');
+          expect(turns.contains(turn.id), isFalse);
+          expect(await check(), isNull);
+          expect(reads, ['a-${turn.id}']);
+        }
+      },
+    );
+
+    test(
+      'an offline or stale answer never consumes the retry receipt',
+      () async {
+        final turns = PendingChatTurns();
+        final turn = await send(turns, 'last');
+        var authorized = true;
+        Future<String?> check(Future<String?> Function(String) read) =>
+            turns.recoverFinal(
+              answers: 5,
+              turn: turn,
+              current: () => authorized,
+              read: read,
+            );
+        await expectLater(
+          check((_) async => throw StateError('offline')),
+          throwsStateError,
+        );
+        expect(turns.readingFinal, isFalse);
+        expect(await check((_) async => null), isNull);
+        final late = Completer<String>();
+        final pending = check((_) => late.future);
+        authorized = false;
+        late.complete('private');
+        expect(await pending, isNull);
+        expect(turns.contains(turn.id), isTrue);
+        expect(await check((_) async => fail('revoked')), isNull);
+        authorized = true;
+        expect(await check((_) async => 'confirmed'), 'confirmed');
+        expect(turns.contains(turn.id), isFalse);
+      },
+    );
+
+    test(
       'A, B, A survives screen recreation and acknowledges only A',
       () async {
         final turns = PendingChatTurns();
@@ -127,10 +202,38 @@ void main() {
     );
   });
   test(
+    'a denied or empty speech reply is a playback failure, while both delivery formats decode',
+    () {
+      const headers = {'content-type': 'audio/mpeg'};
+      expect(
+        replyAudioBytes(http.Response.bytes([1, 2], 200, headers: headers)),
+        [1, 2],
+      );
+      expect(replyAudioBytes(http.Response('{"audio_b64":"AQI="}', 200)), [
+        1,
+        2,
+      ]);
+      for (final response in [
+        http.Response('denied', 403),
+        http.Response('error', 500, headers: headers),
+      ]) {
+        expect(() => replyAudioBytes(response), throwsStateError);
+      }
+      for (final response in [
+        http.Response('', 200, headers: headers),
+        http.Response('{"audio_b64":""}', 200),
+        http.Response('{"audio_b64":"%"}', 200),
+        http.Response('{"error":"missing"}', 200),
+      ]) {
+        expect(() => replyAudioBytes(response), throwsFormatException);
+      }
+    },
+  );
+  test(
     'Audio fallback runs once without server confirmation and respects mute and account changes',
     () async {
       var active = true, enabled = true;
-      var played = 0, offers = 0;
+      var played = 0, notices = 0;
       var uncertain = false;
       Future<void> run(bool confirmed, [Future<void> Function()? stream]) =>
           playAvatarReply(
@@ -138,7 +241,7 @@ void main() {
             current: () => active,
             serverConfirmed: confirmed,
             deliveryUnknown: uncertain,
-            offerManualPlayback: () => offers++,
+            reportUnconfirmed: () => notices++,
             stream: stream,
             audio: () async {
               played++;
@@ -153,20 +256,20 @@ void main() {
       await run(false, () async {
         throw StateError('stream acknowledgement lost');
       });
-      expect([played, offers], [1, 1]);
+      expect([played, notices], [1, 1]);
       uncertain = true;
       await run(false);
-      expect([played, offers], [1, 2]);
+      expect([played, notices], [1, 2]);
       enabled = false;
       await run(false);
-      expect([played, offers], [1, 2]);
+      expect([played, notices], [1, 2]);
       enabled = true;
       uncertain = false;
       await run(false, () async {
         active = false;
         throw StateError('account changed');
       });
-      expect([played, offers], [1, 2]);
+      expect([played, notices], [1, 2]);
     },
   );
   test(

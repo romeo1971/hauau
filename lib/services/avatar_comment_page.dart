@@ -7,6 +7,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../web/web_helpers.dart' as web;
 import 'comment_names.dart';
 import 'comment_writes.dart';
+import 'comment_authors.dart';
 import 'owner_start_session.dart';
 
 typedef _Snapshot = QuerySnapshot<Map<String, dynamic>>;
@@ -84,8 +85,10 @@ class AvatarCommentPage {
   bool _opened = false;
   Map? view;
   final labels = <String, Map>{};
+  final _retired = <String>{};
   // Pending sends belong to this discussion and grant until it is discarded.
   final submissions = CommentWrites();
+  final authors = CommentAuthors();
   final _pending = <String, Future<void>>{};
   final _stamps = <String, int>{};
   final _created = <String, int>{};
@@ -144,6 +147,7 @@ class AvatarCommentPage {
     _rows.close();
     _hearts.close();
     labels.clear();
+    _retired.clear();
     submissions.clear();
     view = null;
   }
@@ -287,20 +291,45 @@ class AvatarCommentPage {
 
   // Only called when the matching server row has superseded a local write.
   void confirmLocal(String id, int? createdAt, Map name) {
-    labels[id] = name;
+    labels[id] = _currentLabel(id, name);
     if (createdAt == null) return;
     _created[id] = createdAt;
     _stamps[id] = _now;
     _save();
   }
 
+  // An author can disappear while a lookup is in flight. Strip both ends
+  // of a cached mention before rendering or persisting that result again.
+  Map _currentLabel(String id, Map label) {
+    final deleted = _retired.contains(id);
+    final mentioned = _retired.contains(label['replyToId']);
+    if ((!deleted || label['authorDeleted'] == true) &&
+        (!mentioned || label['replyToDeleted'] == true)) {
+      return label;
+    }
+    final result = Map.of(label);
+    if (deleted) {
+      result.remove('mine');
+      result['authorDeleted'] = true;
+      result['displayName'] = '';
+    }
+    if (mentioned) {
+      result.remove('mentionsMe');
+      result['replyToDeleted'] = true;
+      result['replyToName'] = '';
+    }
+    return result;
+  }
+
   void acceptRows(Map<String, Map<String, Object?>> rows) {
     final stored = _created.isEmpty ? _saved()[_key] : null;
     final saved = stored is Map ? stored['labels'] : null;
+    _retired.addAll(
+      rows.keys.where((id) => rows[id]?['authorDeleted'] == true),
+    );
     var changed = false;
     for (final id in _created.keys.toList()) {
-      if (rows[id]?['createdAt'] != _created[id] ||
-          rows[id]?['displayName'] != null) {
+      if (rows[id]?['createdAt'] != _created[id]) {
         _created.remove(id);
         if (labels.remove(id) != null) changed = true;
         _stamps.remove(id);
@@ -320,9 +349,18 @@ class AvatarCommentPage {
           item[2]['displayName'] is String &&
           (item[2]['replyToName'] == null ||
               item[2]['replyToName'] is String) &&
-          entry.value['displayName'] == null) {
+          (entry.value['parentCommentId'] == null ||
+              item[2]['replyToId'] is String)) {
         labels[id] = item[2] as Map;
         _stamps[id] = item[1] as int;
+      }
+      final label = labels[id];
+      if (label != null) {
+        final clean = _currentLabel(id, label);
+        if (!identical(clean, label)) {
+          labels[id] = clean;
+          changed = true;
+        }
       }
     }
     if (changed) _save();
@@ -368,7 +406,7 @@ class AvatarCommentPage {
               .then((names) {
                 for (final id in missing) {
                   if (valid(id) && names[id] is Map) {
-                    labels[id] = names[id] as Map;
+                    labels[id] = _currentLabel(id, names[id] as Map);
                     _stamps[id] = _now;
                   }
                 }

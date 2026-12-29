@@ -445,6 +445,7 @@ class FirebaseStorageService {
   static Future<String?> uploadTextBytes(
     Uint8List bytes, {
     String? customPath,
+    void Function(double)? onProgress,
   }) async {
     try {
       final user = _auth.currentUser;
@@ -463,7 +464,11 @@ class FirebaseStorageService {
         ),
       );
 
-      final snapshot = await uploadTask;
+      final snapshot = await finishUpload(
+        uploadTask,
+        onProgress,
+        expectedBytes: bytes.length,
+      );
       final downloadUrl = await snapshot.ref.getDownloadURL();
 
       return downloadUrl;

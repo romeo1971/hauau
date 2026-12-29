@@ -7,44 +7,45 @@
   <title>hauau</title>
   <link rel="stylesheet" href="promotion.css">
   <link rel="stylesheet" href="campaign-editions.css?layout=scene-8">
-  <link rel="stylesheet" href="campaign-admin.css?scene=11">
-<link rel="stylesheet" href="campaign-scene.css?v=aurora-22">
+  <link rel="stylesheet" href="campaign-admin.css?scene=12">
+<link rel="stylesheet" href="campaign-scene.css?v=aurora-45">
 </head>
 <body class="campaign-admin">
 <header class="admin-header">
-  <div class="brand"><img src="assets/assets/logo/logo_hauau.png" width="1077" height="339" alt="hauau"><span id="adminLabel" hidden>Administration</span></div>
+  <div class="brand"><img src="assets/assets/logo/logo_hauau.png" width="1077" height="339" alt="hauau"><span id="adminLabel" hidden data-label="campaignAdmin.desk"></span></div>
   <div class="header-controls">
-    <button id="menuToggle" aria-controls="tabs" aria-expanded="false" hidden>Menü</button>
-    <details id="account" hidden><summary>Konto</summary><span id="accountEmail"></span><a id="userView" hidden href="/#/home"></a></details>
+    <button id="menuToggle" aria-controls="tabs" aria-expanded="false" hidden data-label="navigation.menu"></button>
+    <details id="account" hidden><summary data-label="campaignShop.account"></summary><span id="accountEmail"></span></details>
   </div>
 </header>
 <main>
   <section id="verifyAdmin" class="auth-card" hidden>
-    <h1>E-Mail-Adresse bestätigen</h1>
-    <p>Öffne den Bestätigungslink für <strong id="verifyEmail"></strong>. Danach kannst du hier die Verwaltung öffnen.</p>
+    <h1 data-label="campaignAdmin.verify"></h1>
+    <p data-insert="campaignAdmin.verifyHint"><strong id="verifyEmail"></strong></p>
     <div id="verificationActions" class="actions"></div>
   </section>
   <p id="status" role="status"></p>
   <div id="desk" hidden>
-    <nav id="tabs" aria-label="Adminbereiche"></nav>
+    <nav id="tabs" data-aria="campaignAdmin.areas"></nav>
     <div class="workspace">
-      <div class="page-title"><h1 id="pageTitle">Kampagnen</h1><a id="discoverNext" href="#catalog" hidden>Zur Kampagnenauswahl <span aria-hidden="true">→</span></a><a href="#catalog" class="primary" id="startCampaign">Kampagne erstellen</a></div>
-      <section id="applications" class="panel" hidden><div class="block"><div class="section-head"><h2>Vorgeschlagene Medien</h2><div id="refreshApplications"></div></div><div class="candidate-list" id="ownerApplications"></div></div></section>
+      <div class="page-title"><h1 id="pageTitle" data-label="campaignAdmin.find"></h1><a id="discoverNext" href="#catalog" hidden><span data-label="campaignAdmin.toCatalog"></span> <span aria-hidden="true">→</span></a><a href="#catalog" class="primary" id="startCampaign" hidden data-label="campaignAdmin.catalog"></a></div>
+      <p id="campaignLoading" role="status" hidden></p>
+      <section id="applications" class="panel" hidden><div class="block"><div class="section-head"><h2 data-label="campaignAdmin.proposals"></h2><div id="refreshApplications"></div></div><div class="candidate-list" id="ownerApplications"></div></div></section>
       <section id="overview" class="panel" hidden>
         <div class="block">
-          <div class="section-head"><h2>Kampagnen und Buchungen</h2><div id="refresh"></div></div>
+          <div class="section-head"><h2 data-label="campaignAdmin.bookings"></h2><div id="refresh"></div></div>
           <div id="bookings"></div>
         </div>
         <section class="block" aria-labelledby="chatAdsTitle">
-          <h2 id="chatAdsTitle">AgentAds im Avatar-Chat</h2>
-          <label>Monat (UTC)<input type="month" id="chatAdMonth"></label>
+          <h2 id="chatAdsTitle" data-label="campaignAdmin.chatAds"></h2>
+          <label><span data-label="campaignAdmin.month"></span><input type="month" id="chatAdMonth"></label>
           <div id="chatAdCounts" aria-live="polite"></div>
-          <a href="https://app.tryagentads.com/" target="_blank" rel="noopener">AgentAds-Dashboard öffnen</a>
-          <details><summary>Bestätigten Betrag aus dem Anbieterbericht übernehmen</summary>
+          <a href="https://app.tryagentads.com/" target="_blank" rel="noopener" data-label="campaignAdmin.adDashboard"></a>
+          <details><summary data-label="campaignAdmin.adImport"></summary>
             <form id="chatAdStatement">
-              <label>Bestätigter hauau-Erlös in USD<input name="amount" type="number" min="0" step="0.000001" required></label>
-              <label>Belegreferenz für diesen Monat und Publisher<input name="source" maxlength="180" required></label>
-              <button type="submit" disabled>Abgleich speichern</button>
+              <label><span data-label="campaignAdmin.adRevenue"></span><input name="amount" type="number" min="0" step="0.000001" required></label>
+              <label><span data-label="campaignAdmin.adSource"></span><input name="source" maxlength="180" required></label>
+              <button type="submit" disabled data-label="campaignAdmin.adSave"></button>
             </form>
           </details>
         </section>
@@ -53,77 +54,83 @@
         <form id="artistSearch" aria-labelledby="pageTitle">
           <div class="artist-query">
             <label id="artistInputLabel" for="search">
-              <span id="artistField" class="artist-sr">Tag</span>
+              <span id="artistField" class="artist-sr" data-label="campaignAdmin.artist.tag"></span>
               <svg class="artist-lens" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
-              <input id="search" type="search" maxlength="320" autocomplete="off" placeholder="Vollständiger Tag">
+              <input id="search" type="search" maxlength="320" autocomplete="off" data-placeholder="campaignAdmin.artist.tagHint">
             </label>
-            <button class="primary" id="artistSubmit" disabled>Suchen</button>
+            <button class="primary" id="artistSubmit" data-label="campaignAdmin.artist.find" disabled></button>
           </div>
           <div class="artist-toolbar">
-            <div id="artistChoices" role="group" aria-label="Suchfeld wählen"></div>
+            <div id="artistChoices" role="group" data-aria="campaignAdmin.artist.choose">
+              <button type="button" data-field="tag" data-label="campaignAdmin.artist.tag" aria-pressed="true"></button>
+              <button type="button" data-field="first" data-label="campaignAdmin.artist.first"></button>
+              <button type="button" data-field="last" data-label="campaignAdmin.artist.last"></button>
+              <button type="button" data-field="nick" data-label="campaignAdmin.artist.nick"></button>
+              <button type="button" data-field="email" data-label="campaignAdmin.artist.emailShort" data-aria="campaignAdmin.artist.email"></button>
+            </div>
             <div class="artist-tools">
-              <div class="artist-tool"><button id="artistDateToggle" type="button" class="artist-icon" aria-label="Letzter Login des Owners ab" title="Letzter Login des Owners ab" aria-expanded="false" aria-controls="artistDateField">
+              <div class="artist-tool"><button id="artistDateToggle" type="button" class="artist-icon" data-aria="campaignAdmin.artist.since" aria-expanded="false" aria-controls="artistDateField">
                 <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="15" rx="2.5"/><path d="M7.5 3.5v4m9-4v4m-13 3h17"/></svg>
               </button>
-                <label id="artistDateField" hidden><span class="artist-sr" data-artist-label="since">Letzter Login des Owners ab</span><input id="artistSince" type="date"></label>
+                <label id="artistDateField" hidden><span class="artist-sr" data-artist-label="since"></span><input id="artistSince" type="date"></label>
               </div>
-              <div class="artist-tool"><label class="artist-icon artist-heart-toggle" title="Nach Herzen filtern">
-                <input id="useArtistHearts" type="checkbox" aria-label="Nach Herzen filtern" aria-controls="artistHeartThreshold">
+              <div class="artist-tool"><label class="artist-icon artist-heart-toggle" data-title="campaignAdmin.artist.enableHearts">
+                <input id="useArtistHearts" type="checkbox" data-aria="campaignAdmin.artist.enableHearts" aria-controls="artistHeartThreshold">
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20.2 5.4a5 5 0 0 0-7.1 0L12 6.6l-1.1-1.2a5 5 0 1 0-7.1 7.1L12 20.6l8.2-8.1a5 5 0 0 0 0-7.1Z"/></svg>
               </label>
-                <label id="artistHeartThreshold" hidden><span class="artist-sr" data-artist-label="minimum">Mindestanzahl Herzen</span><input id="artistHearts" type="number" min="1" step="1" inputmode="numeric" value="1" required disabled></label>
+                <label id="artistHeartThreshold" hidden><span class="artist-sr" data-artist-label="minimum"></span><input id="artistHearts" type="number" min="1" step="1" inputmode="numeric" value="1" required disabled></label>
               </div>
-              <select id="artistSize" aria-label="Avatare pro Seite" title="Avatare pro Seite"><option>25</option><option>50</option><option>100</option></select>
+              <select id="artistSize" data-aria="campaignAdmin.artist.size"><option>25</option><option>50</option><option>100</option></select>
             </div>
           </div>
           <div id="artistApplied" class="artist-chips"></div>
         </form>
         <div id="artistResults" class="artist-list"></div><div id="artistPages" class="actions" aria-live="polite"></div>
-        <details id="savedDrawer" class="media-drawer"><summary><span data-curation="saved">Gemerkte Medien</span><span class="drawer-count" id="savedCount"></span></summary><div id="savedFiles"></div></details>
-        <details id="suggestDrawer" class="media-drawer"><summary data-curation="suggestions">Medienvorschläge</summary>
-          <div class="suggest-tools"><select id="suggestKind" aria-label="Medientyp"><option value="all" data-curation="allTypes">Alle Medientypen</option><option value="image">Bild</option><option value="video">Video</option><option value="audio">Audio</option><option value="document">Dokument</option></select><div id="aiControls"></div></div>
+        <details id="savedDrawer" class="media-drawer"><summary><span data-curation="saved"></span><span class="drawer-count" id="savedCount"></span></summary><div id="savedFiles"></div></details>
+        <details id="suggestDrawer" class="media-drawer"><summary data-curation="suggestions"></summary>
+          <div class="suggest-tools"><select id="suggestKind" data-aria="campaignAdmin.mediaType"><option value="all" data-curation="allTypes"></option><option value="image" data-label="campaignAdmin.image"></option><option value="video" data-label="campaignShop.video"></option><option value="audio" data-label="campaignShop.audio"></option><option value="document" data-label="campaignShop.document"></option></select><div id="aiControls"></div></div>
           <div id="suggestedFiles" aria-live="polite"></div>
         </details>
-        <details id="poolDrawer" class="media-drawer"><summary data-curation="previousRounds">Medien aus früheren Runden</summary><div id="poolList"></div><div id="poolPages"></div></details>
+        <details id="poolDrawer" class="media-drawer"><summary data-curation="previousRounds"></summary><div id="poolList"></div><div id="poolPages"></div></details>
       </section>
       <section id="catalog" class="panel" hidden>
-        <nav id="editorNav" aria-label="Kampagne bearbeiten">
-          <a href="#catalog" data-step="media">Auswahl</a>
-          <a href="#catalog/landingpage" data-step="landingpage">Stilvorschau</a>
-          <a href="#catalog/einladung" data-step="einladung">Einladung</a>
+        <nav id="editorNav" data-aria="campaignAdmin.edit">
+          <a href="#catalog" data-step="media" data-label="creatorLanding.selection"></a>
+          <a href="#catalog/landingpage" data-step="landingpage" data-label="creatorLanding.style"></a>
+          <a href="#catalog/einladung" data-step="einladung" data-label="campaignAdmin.invite"></a>
         </nav>
         <div id="media" class="editor-step">
           <div class="seat-plan">
             <div class="seat-toolbar">
-              <h2><label for="seatLimit" data-curation="campaignSeats">Kampagnenplätze</label></h2>
+              <h2><label for="seatLimit" data-curation="campaignSeats"></label></h2>
               <select id="seatLimit"><option>1</option><option>2</option><option>3</option><option selected>4</option></select>
-              <label for="roundGenre" data-curation="style">Stil</label><select id="roundGenre"></select>
+              <label for="roundGenre" data-curation="style"></label><select id="roundGenre"></select>
             </div>
             <ol id="seatGrid" class="seat-grid"></ol>
-            <p class="seat-hint" data-curation="seatHint">Entwurfsplanung bis zur Zusage. Datei auf einen Platz ziehen oder Platz und Dateinamen antippen.</p>
+            <p class="seat-hint" data-curation="seatHint"></p>
           </div>
-          <div class="file-library"><div class="library-head"><h2 data-curation="saved">Gemerkte Medien</h2><span id="libraryCount" class="drawer-count"></span><span id="pickHint" aria-live="polite"></span><button id="cancelPick" type="button" data-curation="cancelPick" hidden>Abbrechen</button></div><div id="markedList" aria-busy="true"></div></div>
+          <div class="file-library"><div class="library-head"><h2 data-curation="saved"></h2><span id="libraryCount" class="drawer-count"></span><span id="pickHint" aria-live="polite"></span><button id="cancelPick" type="button" data-curation="cancelPick" hidden></button></div><div id="markedList" aria-busy="true"></div></div>
           <div class="invite-tools">
             <span id="plannedSeats" class="count" aria-live="polite"></span>
-            <a class="next-step primary" href="#catalog/einladung" data-review>Einladung prüfen →</a>
+            <a class="next-step primary" href="#catalog/einladung" data-review data-label="campaignAdmin.files.prepare"></a>
           </div>
         </div>
         <div id="landingpage" class="editor-step" hidden>
           <div class="block landing-setup">
-            <div class="section-head"><h2>Landingpage</h2><button id="lookPreview" type="button" data-curation="landingPreview">Landingpage ansehen</button></div>
+            <div class="section-head"><h2 data-label="creatorLanding.choosePage"></h2><button id="lookPreview" type="button" data-curation="landingPreview"></button></div>
             <p class="look-copy-help" data-look="setupHint"></p>
-            <label for="title" data-look="pageTitle">Seitentitel</label><input id="title" maxlength="180">
+            <label for="title" data-look="pageTitle"></label><input id="title" maxlength="180">
             <input id="color" type="hidden" value="#c676bb">
-            <label id="legacyLayout" hidden>Layout<select id="layout"><option value="grid">Galerie</option><option value="editorial">Untereinander</option></select></label>
+            <label id="legacyLayout" hidden><span data-label="campaignAdmin.layout"></span><select id="layout"><option value="grid" data-label="avatars.details.galleryTitle"></option><option value="editorial" data-label="campaignAdmin.stack"></option></select></label>
           </div>
           <div class="block shop-style">
-            <div class="section-head"><h2 data-look="backgroundTitle">Hintergrund & Farben</h2></div>
+            <div class="section-head"><h2 data-look="backgroundTitle"></h2></div>
             <div id="sceneOptions" class="scene-options"></div>
             <div class="look-uploads">
-              <label class="look-upload"><span data-look="uploadBackground">Eigenes Hintergrundbild</span><input id="sceneUpload" type="file" accept="image/*"></label>
+              <label class="look-upload"><span data-look="uploadBackground"></span><input id="sceneUpload" type="file" accept="image/*"></label>
             </div>
             <div class="palette-edit">
-              <div id="paletteSample" class="palette-sample"><div><span class="sample-lead"></span><strong></strong><span class="sample-subline"></span><span class="sample-cta" data-look="sample">In den Warenkorb</span></div></div>
+              <div id="paletteSample" class="palette-sample"><div><span class="sample-lead"></span><strong></strong><span class="sample-subline"></span><span class="sample-cta" data-look="sample"></span></div></div>
               <div id="paletteFields"></div>
             </div>
             <div class="palette-actions">
@@ -135,9 +142,9 @@
             <h2 data-look="pageCopy"></h2>
             <p class="look-copy-help" data-look="inheritCopy"></p>
             <div class="look-copy-fields">
-              <div><label for="headerLead" data-look="leadLabel">Überschrift</label><span class="copy-color" id="leadColor"></span><input id="headerLead" maxlength="120"></div>
-              <div><label for="headerAccent" data-look="accentLabel">Farbiger Text</label><span class="copy-color" id="accentColor"></span><input id="headerAccent" maxlength="120"></div>
-              <div><label for="description" data-look="subline">Unterzeile</label><span class="copy-color" id="sublineColor"></span><textarea id="description" rows="2" maxlength="1600"></textarea></div>
+              <div><label for="headerLead" data-look="leadLabel"></label><span class="copy-color" id="leadColor"></span><input id="headerLead" maxlength="120"></div>
+              <div><label for="headerAccent" data-look="accentLabel"></label><span class="copy-color" id="accentColor"></span><input id="headerAccent" maxlength="120"></div>
+              <div><label for="description" data-look="subline"></label><span class="copy-color" id="sublineColor"></span><textarea id="description" rows="2" maxlength="1600"></textarea></div>
             </div>
             <details class="look-master"><summary data-look="masterCopy"></summary><div class="look-headlines">
               <label><span data-look="leadLabel"></span><input id="masterLead" maxlength="120" required></label>
@@ -149,178 +156,223 @@
             <h2 id="savedTemplateLabel" data-look="savedTemplates"></h2>
             <div class="template-form"><select id="templates" aria-labelledby="savedTemplateLabel"></select><span id="templateActions"></span></div>
           </div>
-          <a class="next-step" href="#catalog/einladung" data-review>Einladung prüfen →</a>
+          <a class="next-step" href="#catalog/einladung" data-review data-label="campaignAdmin.files.prepare"></a>
         </div>
         <div id="einladung" class="editor-step" hidden>
           <div class="block">
-            <div class="section-head"><h2 data-curation="reviewTitle">Versand prüfen</h2><a class="edit-places" href="#catalog" data-curation="editPlaces">Plätze bearbeiten</a></div>
-            <p id="inviteSummary" data-curation="groupConsent"></p><div id="selection"></div><button type="button" id="landingReview" data-curation="landingPreview">Landingpage ansehen</button>
+            <div class="section-head"><h2 data-curation="reviewTitle"></h2><a class="edit-places" href="#catalog" data-curation="editPlaces"></a></div>
+            <p id="inviteSummary" data-curation="groupConsent"></p><div id="selection"></div><button type="button" id="landingReview" data-curation="landingPreview"></button>
             <div class="editor-fields invite-dates">
-              <label>Zustimmen bis<input id="deadline" type="datetime-local"></label>
+              <label><span data-label="campaignAdmin.deadline"></span><input id="deadline" type="datetime-local"></label>
               <div class="campaign-period">
-                <label>Start<input id="start" type="datetime-local"></label>
-                <label>Ende<input id="end" type="datetime-local"></label>
+                <label><span data-label="campaignAdmin.start"></span><input id="start" type="datetime-local"></label>
+                <label><span data-label="campaignAdmin.end"></span><input id="end" type="datetime-local"></label>
               </div>
             </div>
           </div>
-          <fieldset class="block"><legend>Konditionen</legend>
-            <label class="toggle-label"><input type="checkbox" id="paid" checked> <span data-curation="paidPlatforms">Werbung auf Facebook, Instagram und TikTok</span></label>
+          <fieldset class="block"><legend data-label="campaignAdmin.terms"></legend>
+            <label class="toggle-label"><input type="checkbox" id="paid" checked> <span data-curation="paidPlatforms"></span></label>
             <div id="ads" hidden>
               <p id="budget"></p>
               <div class="channel-budgets">
-                <div class="channel-budget-total"><strong data-curation="adBudgetTotal">Werbebudget gesamt</strong><strong id="adBudgetTotal"></strong></div>
+                <div class="channel-budget-total"><strong data-curation="adBudgetTotal"></strong><strong id="adBudgetTotal"></strong></div>
                 <label for="facebookBudget"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#1877f2" d="M22 12a10 10 0 1 0-11.6 9.9V15H8v-3h2.4V9.7c0-2.4 1.5-3.8 3.7-3.8 1.1 0 2.2.2 2.2.2v2.4h-1.2c-1.2 0-1.5.7-1.5 1.5v2h2.6l-.4 3h-2.2v6.9A10 10 0 0 0 22 12Z"/></svg>Facebook<span class="artist-sr"> (€)</span></label>
                 <input id="facebookBudget" type="number" min="0" step=".01" required><span aria-hidden="true">€</span>
                 <label for="instagramBudget"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="#f273aa" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4.2"/><circle cx="17.5" cy="6.8" r="1" fill="#f273aa" stroke="none"/></svg>Instagram<span class="artist-sr"> (€)</span></label>
                 <input id="instagramBudget" type="number" min="0" step=".01" required><span aria-hidden="true">€</span>
-                <label for="tiktokBudget"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M14 2h3c.4 2.5 2 4 4.5 4.5v3.2a9 9 0 0 1-4.5-1.5v7.4a6.5 6.5 0 1 1-6.6-6.5v3.3a3.2 3.2 0 1 0 3.6 3.2Z"/></svg>TikTok <small data-curation="budgetRemainder">Rest</small></label>
+                <label for="tiktokBudget"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M14 2h3c.4 2.5 2 4 4.5 4.5v3.2a9 9 0 0 1-4.5-1.5v7.4a6.5 6.5 0 1 1-6.6-6.5v3.3a3.2 3.2 0 1 0 3.6 3.2Z"/></svg>TikTok <small data-curation="budgetRemainder"></small></label>
                 <output id="tiktokBudget" for="facebookBudget instagramBudget"></output>
-                <button type="button" id="equalBudgets" data-curation="equalBudgets">Gleich verteilen</button>
+                <button type="button" id="equalBudgets" data-curation="equalBudgets"></button>
               </div>
               <p id="splitError" role="status" hidden></p>
               <div class="editor-fields">
-                <label><span data-curation="feeReduction">Gebührenrabatt (%)</span><input type="number" id="discount" min="0" max="100"></label>
+                <label><span data-curation="feeReduction"></span><input type="number" id="discount" min="0" max="100"></label>
               </div>
-              <p>hauau bucht die Anzeigen nach vollständiger Finanzierung über die <a href="#connections">verbundenen Werbekonten</a>.</p>
+              <p><a href="#connections" data-label="campaignAdmin.bookingHint"></a></p>
             </div>
           </fieldset>
           <div id="target" class="block"></div><div class="actions" id="invite"></div>
         </div>
       </section>
       <section id="pricing" class="panel" hidden>
-        <div class="block"><h2>Tarife und Rabatte</h2><div id="tariffs"></div></div>
-        <div class="block"><h2>Creditpakete</h2><div id="packs"></div><div class="actions" id="priceActions"></div></div>
+        <div class="block"><h2 data-label="campaignAdmin.rates"></h2><div id="tariffs"></div></div>
+        <div class="block"><h2 data-label="campaignAdmin.packs"></h2><div id="packs"></div><div class="actions" id="priceActions"></div></div>
         <section id="timelinePackage" class="block" hidden>
-          <h2 data-label="timelineAd.title">Werbung in Hauau-Timelines</h2>
-          <form id="timelinePriceForm"><label><span data-label="timelineAd.view">Einblendungen</span> × 1.000 (€)
+          <h2 data-label="timelineAd.title"></h2>
+          <form id="timelinePriceForm"><label><span data-label="timelineAd.view"></span> × <span id="timelineImpressions"></span> (€)
             <input id="timelinePrice" type="number" min="0.01" step="0.01" required></label>
-            <button type="submit" data-label="creatorLanding.save" disabled>Speichern</button></form>
-          <form id="fanLimits"><label><span data-label="feed.fanclub">Fanclub</span> · <span data-label="fan.seconds">Videolänge (Sekunden)</span><input name="seconds" type="number" min="1" max="600" required></label>
-            <label><span data-label="fan.days">Aufbewahrung offener Beiträge (Tage)</span><input name="days" type="number" min="1" max="365" required></label>
-            <button type="submit" data-label="creatorLanding.save" disabled>Speichern</button></form>
+            <button type="submit" data-label="creatorLanding.save" disabled></button></form>
+          <form id="fanLimits"><label><span data-label="feed.fanclub"></span> · <span data-label="fan.seconds"></span><input name="seconds" type="number" min="1" max="600" required></label>
+            <label><span data-label="fan.days"></span><input name="days" type="number" min="1" max="365" required></label>
+            <button type="submit" data-label="creatorLanding.save" disabled></button></form>
         </section>
       </section>
-      <section id="sponsoring" class="panel" hidden><div class="block"><h2>Sponsorplatz für 100 Einblendungen</h2><label>Avatar-ID des Fan-Chats<input id="avatar"></label><label>Name des Werbepartners<input id="partner"></label><div id="sponsorActions" class="actions"></div></div></section>
-      <section id="declarations" class="panel" hidden><div class="block"><div class="section-head"><h2>Kündigungen und Widerrufe</h2><div id="declarationActions"></div></div><div id="requests"></div></div></section>
+      <section id="sponsoring" class="panel" hidden><div class="block"><h2 data-label="campaignAdmin.sponsorSlot"></h2><label><span data-label="campaignAdmin.avatarId"></span><input id="avatar"></label><label><span data-label="campaignAdmin.partner"></span><input id="partner"></label><div id="sponsorActions" class="actions"></div></div></section>
+      <section id="declarations" class="panel" hidden><div class="block"><div class="section-head"><h2 data-label="campaignAdmin.cancellations"></h2><div id="declarationActions"></div></div><div id="requests"></div></div></section>
       <section id="ghost" class="panel" hidden><div class="block"><h2>GHOST</h2><div id="ghostAvatar" class="actions"></div><div id="ghostLabels"></div></div></section>
       <section id="gifts" class="panel" hidden>
-        <div class="block"><h2 data-label="adminGifts.title">Credits und Premium</h2><form id="giftForm">
-          <div class="row"><label>Aktion<select name="operation"><option value="gift">Credits schenken</option><option value="premium" data-label="adminGifts.grantPremium">Premium verschenken</option><option value="debit">Credits abziehen</option><option value="freeze">Guthaben sperren</option><option value="unfreeze">Guthaben freigeben</option><option value="holdPayout">Auszahlungen sperren</option><option value="releasePayout">Auszahlungen freigeben</option></select></label><label>E-Mail des registrierten Empfängers<input name="recipient" type="email" required></label></div>
+        <div class="block"><h2 data-label="adminGifts.title"></h2><form id="giftForm">
+          <div class="row"><label><span data-label="adminGifts.action"></span><select name="operation"><option value="gift" data-label="campaignAdmin.gift"></option><option value="premium" data-label="adminGifts.grantPremium"></option><option value="debit" data-label="campaignAdmin.debit"></option><option value="freeze" data-label="campaignAdmin.freeze"></option><option value="unfreeze" data-label="campaignAdmin.unfreeze"></option><option value="holdPayout" data-label="campaignAdmin.hold"></option><option value="releasePayout" data-label="campaignAdmin.release"></option></select></label><label><span data-label="campaignAdmin.recipient"></span><input name="recipient" type="email" required></label></div>
           <div class="row">
-            <label>Anzahl Credits<input name="credits" type="number" min="1" step="1" required></label>
+            <label><span data-label="campaignAdmin.credits"></span><input name="credits" type="number" min="1" step="1" required></label>
             <div class="gift-duration" hidden>
-              <label><span data-label="adminGifts.unit">Einheit</span><select name="giftUnit" disabled>
-                <option value="days" data-max="31" data-label="adminGifts.days">Tage</option>
-                <option value="weeks" data-max="24" data-label="adminGifts.weeks">Wochen</option>
-                <option value="months" data-max="12" data-label="adminGifts.monthsUnit" selected>Monate</option>
+              <label><span data-label="adminGifts.unit"></span><select name="giftUnit" disabled>
+                <option value="days" data-max="31" data-label="adminGifts.days"></option>
+                <option value="weeks" data-max="24" data-label="adminGifts.weeks"></option>
+                <option value="months" data-max="12" data-label="adminGifts.monthsUnit" selected></option>
               </select></label>
-              <label><span data-label="adminGifts.count">Anzahl</span><select name="giftCount" required disabled></select></label>
+              <label><span data-label="adminGifts.count"></span><select name="giftCount" required disabled></select></label>
             </div>
-            <label>Begründung<input name="reason" maxlength="500"></label>
+            <label><span data-label="contract.grounds"></span><input name="reason" maxlength="500"></label>
           </div>
-          <button class="primary" type="submit">Buchung bestätigen</button>
+          <button class="primary" type="submit" data-label="campaignAdmin.confirm"></button>
         </form><div id="walletLookup"></div></div>
         <div class="block wallet-history">
-          <h2 id="walletHeading" data-label="adminGifts.history">Buchungsverlauf</h2>
+          <h2 id="walletHeading" data-label="adminGifts.history"></h2>
           <form id="historyFilters">
-            <label><span data-label="adminGifts.action">Aktion</span><select name="operation" id="historyOperation"></select></label>
-            <label><span data-label="adminGifts.from">Von</span><input name="from" type="date"></label>
-            <label><span data-label="adminGifts.through">Bis</span><input name="through" type="date"></label>
-            <label><span data-label="adminGifts.perPage">Pro Seite</span><select name="pageSize"><option>25</option><option>50</option><option>100</option></select></label>
+            <label><span data-label="adminGifts.action"></span><select name="operation" id="historyOperation"></select></label>
+            <label><span data-label="adminGifts.from"></span><input name="from" type="date"></label>
+            <label><span data-label="adminGifts.through"></span><input name="through" type="date"></label>
+            <label><span data-label="adminGifts.perPage"></span><select name="pageSize"><option>25</option><option>50</option><option>100</option></select></label>
           </form>
           <div class="wallet-scroll"><table aria-labelledby="walletHeading">
             <thead><tr>
-              <th scope="col" data-label="adminGifts.count" id="historyAmount">Anzahl</th>
-              <th scope="col" data-label="adminGifts.booked">Gebucht am</th>
-              <th scope="col" data-label="adminGifts.period" id="historyPeriod">Von – bis</th>
-              <th scope="col" data-label="campaignShop.email">E-Mail</th>
+              <th scope="col" data-label="adminGifts.count" id="historyAmount"></th>
+              <th scope="col" data-label="adminGifts.booked"></th>
+              <th scope="col" data-label="adminGifts.period" id="historyPeriod"></th>
+              <th scope="col" data-label="campaignShop.email"></th>
             </tr></thead>
             <tbody id="walletLog"></tbody>
           </table></div>
           <div id="walletPages">
-            <button type="button" id="walletPrev" data-label="avatars.setup.back" disabled>Zurück</button>
-            <span aria-live="polite"><span data-label="campaignAdmin.artist.page">Seite</span> <span id="walletPage">1</span></span>
-            <button type="button" id="walletNext" data-label="avatars.setup.next" disabled>Weiter</button>
+            <button type="button" id="walletPrev" data-label="avatars.setup.back" disabled></button>
+            <span aria-live="polite"><span data-label="campaignAdmin.artist.page"></span> <span id="walletPage">1</span></span>
+            <button type="button" id="walletNext" data-label="avatars.setup.next" disabled></button>
           </div>
         </div>
-        <details class="block"><summary>Stripe-Auszahlungsgebühr</summary><p id="feePolicy"></p>
-          <label>Wer zahlt laut Stripe-Vertrag?<select id="feePayer"><option value="">Auswählen</option><option value="platform">hauau gibt die Gebühr weiter</option><option value="direct">Stripe belastet das Verkäuferkonto</option></select></label>
-          <div class="row"><label>Festbetrag je Auszahlung (Cent)<input type="number" id="payoutFixed" min="0" step="1"></label><label>Prozent je Auszahlung<input type="number" id="payoutPercent" min="0" max="99.99" step="0.01"></label></div><div class="actions" id="savePayoutFee"></div></details>
-        <details class="block" id="musicLicense"><summary>Musiklizenzen für Downloads</summary>
+        <details class="block"><summary data-label="campaignAdmin.payoutFee"></summary><p id="feePolicy"></p>
+          <label><span data-label="campaignAdmin.payer"></span><select id="feePayer"><option value="" data-label="campaignAdmin.files.select"></option><option value="platform" data-label="campaignAdmin.passFee"></option><option value="direct" data-label="campaignAdmin.sellerFee"></option></select></label>
+          <div class="row"><label><span data-label="campaignAdmin.payoutFixed"></span><input type="number" id="payoutFixed" min="0" step="1"></label><label><span data-label="campaignAdmin.payoutPercent"></span><input type="number" id="payoutPercent" min="0" max="99.99" step="0.01"></label></div><div class="actions" id="savePayoutFee"></div></details>
+        <details class="block" id="musicLicense"><summary data-label="campaignAdmin.music"></summary>
           <p id="musicPolicyState" role="status"></p>
           <form id="musicPolicyForm">
-            <label><input name="active" type="checkbox"> VR-OD 7 für Downloads in Deutschland aktivieren</label>
-            <fieldset id="musicPolicyFields" disabled><legend>Vereinbarte Konditionen</legend>
-              <label>GEMA-Vertragsreferenz<input name="contractReference" required maxlength="200"></label>
-              <div class="row"><label>Gültig ab<input name="validFrom" type="date" required></label><label>Gültig bis einschließlich<input name="validUntil" type="date" required></label></div>
-              <label><input name="sellerTaxConfirmed" type="checkbox" required> Für diese Downloads ist der Verkäufer Rechnungsaussteller und schuldet eine gegebenenfalls anfallende Umsatzsteuer.</label>
-              <div class="row"><label>Stripe-Tax-Produktcode für Audiodownloads<input name="audioTaxCode" required pattern="txcd_[0-9]{8}" placeholder="txcd_…"></label><label>Stripe-Tax-Produktcode für Musikvideos<input name="musicVideoTaxCode" required pattern="txcd_[0-9]{8}" placeholder="txcd_…"></label></div>
-              <label><input name="priceOnlyBasisConfirmed" type="checkbox" required> Laut Vertrag bildet bei diesen Downloads allein der Verkaufspreis ohne Umsatzsteuer die Erlösbasis.</label>
-              <label><input name="territoryControlConfirmed" type="checkbox" required> Die für diese Verkäufe eingerichtete Stripe-Gebietskontrolle beschränkt den Verkauf auf Deutschland.</label>
-              <label><input name="standardSingleRatesConfirmed" type="checkbox" required> Der Vertrag deckt die verwendeten VR-OD-7-Sätze für einzelne Downloads ab.</label>
+            <label><input name="active" type="checkbox"> <span data-label="campaignAdmin.vr"></span></label>
+            <fieldset id="musicPolicyFields" disabled><legend data-label="campaignAdmin.agreed"></legend>
+              <label>GEMA · <span data-label="mediaTariff.reference"></span><input name="contractReference" required maxlength="200"></label>
+              <div class="row"><label><span data-label="mediaTariff.from"></span><input name="validFrom" type="date" required></label><label><span data-label="mediaTariff.until"></span><input name="validUntil" type="date" required></label></div>
+              <label><input name="sellerTaxConfirmed" type="checkbox" required> <span data-label="campaignAdmin.sellerTax"></span></label>
+              <div class="row"><label><span data-label="campaignAdmin.audioTax"></span><input name="audioTaxCode" required pattern="txcd_[0-9]{8}" placeholder="txcd_…"></label><label><span data-label="campaignAdmin.videoTax"></span><input name="musicVideoTaxCode" required pattern="txcd_[0-9]{8}" placeholder="txcd_…"></label></div>
+              <label><input name="priceOnlyBasisConfirmed" type="checkbox" required> <span data-label="campaignAdmin.netBasis"></span></label>
+              <label><input name="territoryControlConfirmed" type="checkbox" required> <span data-label="campaignAdmin.territory"></span></label>
+              <label><input name="standardSingleRatesConfirmed" type="checkbox" required> <span data-label="campaignAdmin.singleRates"></span></label>
             </fieldset>
-            <button type="submit" disabled>Lizenzkonditionen speichern</button>
+            <button type="submit" disabled data-label="campaignAdmin.saveLicence"></button>
           </form>
-          <h3 data-label="mediaTariff.title">Vereinbarte Tarife je Verwertungsgesellschaft</h3>
-          <div class="actions"><button type="button" id="newMusicTariff" data-label="mediaTariff.add">Tarif anlegen</button><button type="button" id="refreshMusicTariffs" data-label="mediaTariff.reload">Tarifliste neu laden</button></div>
+          <h3 data-label="mediaTariff.title"></h3>
+          <div class="actions"><button type="button" id="newMusicTariff" data-label="mediaTariff.add"></button><button type="button" id="refreshMusicTariffs" data-label="mediaTariff.reload"></button></div>
           <p id="musicTariffListState" role="status"></p>
-          <div class="wallet-scroll"><table id="musicTariffTable" hidden><caption data-label="mediaTariff.table">Hinterlegte Tarife</caption>
-            <thead><tr><th scope="col" data-label="mediaTariff.scope">Gesellschaft und Nutzung</th><th scope="col" data-label="mediaTariff.country">Rechnungsland (ISO-Code)</th><th scope="col" data-label="mediaTariff.period">Gültigkeit</th><th scope="col" data-label="mediaTariff.status">Status</th><th scope="col"></th></tr></thead>
+          <div class="wallet-scroll"><table id="musicTariffTable" hidden><caption data-label="mediaTariff.table"></caption>
+            <thead><tr><th scope="col" data-label="mediaTariff.scope"></th><th scope="col" data-label="mediaTariff.country"></th><th scope="col" data-label="mediaTariff.period"></th><th scope="col" data-label="mediaTariff.status"></th><th scope="col"></th></tr></thead>
             <tbody id="musicTariffRows"></tbody></table></div>
-          <button type="button" id="moreMusicTariffs" data-label="mediaTariff.newer" hidden>Weitere Tarife</button>
+          <button type="button" id="moreMusicTariffs" data-label="mediaTariff.newer" hidden></button>
           <form id="musicTariffForm" hidden>
-            <fieldset><legend data-label="mediaTariff.title">Vereinbarte Tarife je Verwertungsgesellschaft</legend>
-              <div class="row"><label><span data-label="mediaTariff.society">Verwertungsgesellschaft</span><input name="society" list="musicSocieties" maxlength="120" required></label>
+            <fieldset><legend data-label="mediaTariff.title"></legend>
+              <div class="row"><label><span data-label="mediaTariff.society"></span><input name="society" list="musicSocieties" maxlength="120" required></label>
                 <datalist id="musicSocieties"><option value="GEMA"></option><option value="ASCAP"></option><option value="BIEM"></option></datalist>
-                <label><span data-label="mediaTariff.usage">Nutzungsart</span><select name="usage" required><option value="audioDownload" data-label="mediaTariff.audioDownload">Audiodownload</option><option value="videoDownload" data-label="mediaTariff.videoDownload">Videodownload</option><option value="imageDownload" data-label="mediaTariff.imageDownload">Bilddownload</option><option value="documentDownload" data-label="mediaTariff.documentDownload">Dokumentdownload</option></select></label>
-                <label><span data-label="mediaTariff.country">Rechnungsland (ISO-Code)</span><input name="country" maxlength="2" pattern="[A-Za-z]{2}" autocapitalize="characters" placeholder="DE" required></label></div>
-              <label><span data-label="mediaTariff.reference">Vertragsreferenz</span><input name="contractReference" maxlength="300" required></label>
-              <div class="row"><label><span data-label="mediaTariff.from">Gültig ab</span><input name="validFrom" type="date" required></label>
-                <label><span data-label="mediaTariff.until">Gültig bis einschließlich</span><input name="validUntil" type="date" required></label>
-                <label><span data-label="mediaTariff.taxCode">Stripe-Tax-Produktcode</span><input name="taxCode" pattern="txcd_[0-9]{8}" placeholder="txcd_…" required></label></div>
-              <div class="row"><label><span data-label="mediaTariff.rate">Preisanteil (%)</span><input name="percent" inputmode="decimal" value="0" required></label>
-                <label><span data-label="mediaTariff.basis">Bemessungsgrundlage</span><select name="basis"><option value="net" data-label="mediaTariff.net">Preis ohne Umsatzsteuer</option><option value="gross" data-label="mediaTariff.gross">Bruttopreis</option></select></label></div>
-              <div class="row"><label><span data-label="mediaTariff.minimum">Mindestbetrag für den Preisanteil (€)</span><input name="minimum" inputmode="decimal" value="0" required></label>
-                <label><span data-label="mediaTariff.fixed">Zusätzlicher Festbetrag (€)</span><input name="fixed" inputmode="decimal" value="0" required></label></div>
-              <p data-label="mediaTariff.formula">Je Download gilt der höhere Betrag aus Preisanteil und Mindestbetrag. Der Festbetrag kommt hinzu.</p>
-              <label class="tariff-active"><input name="active" type="checkbox" checked><span data-label="mediaTariff.active">Aktiv</span></label>
-              <div class="actions"><button type="submit" class="primary" data-label="mediaTariff.save">Tarif speichern</button><button type="button" id="closeMusicTariff" data-label="mediaTariff.cancel">Schließen</button></div>
+                <label><span data-label="mediaTariff.usage"></span><select name="usage" required><option value="audioDownload" data-label="mediaTariff.audioDownload"></option><option value="videoDownload" data-label="mediaTariff.videoDownload"></option><option value="imageDownload" data-label="mediaTariff.imageDownload"></option><option value="documentDownload" data-label="mediaTariff.documentDownload"></option></select></label>
+                <label><span data-label="mediaTariff.country"></span><input name="country" maxlength="2" pattern="[A-Za-z]{2}" autocapitalize="characters" placeholder="DE" required></label></div>
+              <label><span data-label="mediaTariff.reference"></span><input name="contractReference" maxlength="300" required></label>
+              <div class="row"><label><span data-label="mediaTariff.from"></span><input name="validFrom" type="date" required></label>
+                <label><span data-label="mediaTariff.until"></span><input name="validUntil" type="date" required></label>
+                <label><span data-label="mediaTariff.taxCode"></span><input name="taxCode" pattern="txcd_[0-9]{8}" placeholder="txcd_…" required></label></div>
+              <div class="row"><label><span data-label="mediaTariff.rate"></span><input name="percent" inputmode="decimal" value="0" required></label>
+                <label><span data-label="mediaTariff.basis"></span><select name="basis"><option value="net" data-label="mediaTariff.net"></option><option value="gross" data-label="mediaTariff.gross"></option></select></label></div>
+              <div class="row"><label><span data-label="mediaTariff.minimum"></span><input name="minimum" inputmode="decimal" value="0" required></label>
+                <label><span data-label="mediaTariff.fixed"></span><input name="fixed" inputmode="decimal" value="0" required></label></div>
+              <p data-label="mediaTariff.formula"></p>
+              <label class="tariff-active"><input name="active" type="checkbox" checked><span data-label="mediaTariff.active"></span></label>
+              <div class="actions"><button type="submit" class="primary" data-label="mediaTariff.save"></button><button type="button" id="closeMusicTariff" data-label="mediaTariff.cancel"></button></div>
             </fieldset>
           </form>
           <p id="musicTariffState" role="status"></p>
-          <h3>Abrechnung je Monat</h3>
-          <p><span data-label="mediaTariff.reportHelp">Der Abrufbericht zeigt die vollständige Bereitstellung und den bestätigten Empfang der Datei. Für GEMA-Verträge nach VR-OD 7 sieht der Tarif mindestens 240 € netto pro Jahr vor.</span> <a href="https://www.gema.de/de/musiknutzer/tarifuebersicht/tarif-vr-od-7">Tarif VR-OD 7</a></p>
-          <form id="musicReportForm"><label>Bericht<select name="operation"><option value="report">Verkäufe und Lizenzbeträge</option><option value="usage">Dateiabrufe und Empfangsbestätigungen</option><option value="societies" data-label="mediaTariff.declared">Gemeldete Rechtezuordnungen je Medium</option></select></label><label>Abrechnungsmonat<input name="month" type="month" required></label><button type="submit">Anzeigen</button></form>
+          <h3 data-label="campaignAdmin.monthly"></h3>
+          <p><span data-label="mediaTariff.reportHelp"></span> <a href="https://www.gema.de/de/musiknutzer/tarifuebersicht/tarif-vr-od-7">VR-OD 7</a></p>
+          <form id="musicReportForm"><label><span data-label="campaignAdmin.report"></span><select name="operation"><option value="report" data-label="campaignAdmin.sales"></option><option value="usage" data-label="campaignAdmin.usage"></option><option value="societies" data-label="mediaTariff.declared"></option></select></label><label><span data-label="campaignAdmin.period"></span><input name="month" type="month" required></label><button type="submit" data-label="avatars.details.showTooltip"></button></form>
           <p id="musicReportState" role="status"></p>
-          <div id="musicReportSocieties" hidden><strong data-label="mediaTariff.totalBySociety">Lizenzsummen der angezeigten Verkäufe je Gesellschaft</strong><ul></ul></div>
-          <div class="wallet-scroll"><table hidden id="musicReportTable"><caption data-label="mediaTariff.licenseReport">Lizenzbuchungen</caption><thead><tr><th>Verkauf</th><th>Titel und Werkreferenz</th><th>Gebiet</th><th>Brutto</th><th>Umsatzsteuer</th><th>Verkaufspreis ohne USt.</th><th>Lizenzbetrag netto</th><th>Lizenzrückstellung netto</th></tr></thead><tbody id="musicReportRows"></tbody></table></div>
+          <div id="musicReportSocieties" hidden><strong data-label="mediaTariff.totalBySociety"></strong><ul></ul></div>
+          <div class="wallet-scroll"><table hidden id="musicReportTable"><caption data-label="mediaTariff.licenseReport"></caption><thead><tr><th data-label="campaignAdmin.sale"></th><th data-label="campaignAdmin.work"></th><th data-label="campaignAdmin.area"></th><th data-label="mediaTariff.gross"></th><th data-label="wallet.merchantVat"></th><th data-label="mediaTariff.basePrice"></th><th data-label="campaignAdmin.licenceFee"></th><th data-label="campaignAdmin.provision"></th></tr></thead><tbody id="musicReportRows"></tbody></table></div>
           <div class="actions" id="musicReportMore"></div>
         </details>
       </section>
       <section id="connections" class="panel" hidden>
-        <div class="block"><h2>Verbundene Werbekonten</h2><p>Über diese Konten bucht hauau die Anzeigen für bezahlte Kampagnen in <strong id="connectionProject"></strong>. Die Verbindung wird einmal je Plattform eingerichtet.</p><div class="actions" id="refreshConnections"></div></div>
+        <div class="block"><h2 data-label="campaignAdmin.linked"></h2><p data-insert="campaignAdmin.accountsHint"><strong id="connectionProject"></strong></p><div class="actions" id="refreshConnections"></div></div>
         <div id="connectionForms"></div>
       </section>
-      <section id="roles" class="panel" hidden><div class="block"><h2>Admin ernennen</h2><label>Bestätigte E-Mail-Adresse des hauau-Kontos<input id="adminEmail" type="email"></label><div id="appoint" class="actions"></div></div>
-        <div class="block"><h2>Konto dauerhaft löschen</h2><label>E-Mail-Adresse des Mitglieds<input type="email" id="eraseEmail" autocomplete="off"></label><div class="actions" id="accountErasure"></div></div>
+      <section id="roles" class="panel" hidden><div class="block"><h2 data-label="campaignAdmin.appoint"></h2><label><span data-label="campaignAdmin.adminEmail"></span><input id="adminEmail" type="email"></label><div id="appoint" class="actions"></div></div>
+        <div class="block"><h2 data-label="campaignAdmin.erase"></h2><label><span data-label="campaignAdmin.memberEmail"></span><input type="email" id="eraseEmail" autocomplete="off"></label><div class="actions" id="accountErasure"></div></div>
+        <div class="block" id="deletedAuthors" hidden>
+          <h2 data-label="adminComments.title"></h2>
+          <div class="actions" id="deletedFilters"></div>
+          <div id="deletedList"></div>
+          <div class="actions" id="deletedPages"></div>
+        </div>
       </section>
     </div>
+    <nav id="adminFooter" hidden>
+      <a id="userHome" href="/#/home">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11 12 3l9 8v10h-6v-7H9v7H3z"/></svg>
+        <span data-label="navigation.home"></span>
+      </a>
+      <a id="adminHome" href="#discover" hidden>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2 3 6v6q0 6 9 10 9-4 9-10V6z"/><circle cx="12" cy="10" r="2"/><path d="M8 16q4-5 8 0"/></svg>
+        <span data-label="ghost.adminView"></span>
+      </a>
+    </nav>
   </div>
 </main>
+<script>
+  // The history entry remembers layout only. No account data, results or permissions.
+  if (typeof history.state?.hauauSearchHome === 'boolean' && [...new URLSearchParams(location.search).keys()].every(key=>key==='lang') && (!location.hash || location.hash === '#discover')) {
+    document.getElementById('desk').setAttribute('aria-busy', 'true');
+    for (const control of document.querySelectorAll('.header-controls, #discoverNext, .artist-toolbar, #discover details, #adminFooter')) control.inert = true;
+    for (const part of document.querySelectorAll('#adminLabel, #menuToggle, #account, #desk, #discover, #discoverNext')) part.hidden = false;
+    document.getElementById('adminFooter').hidden = !history.state.hauauSearchHome;
+  }
+</script>
 <dialog id="mediaDialog" aria-labelledby="mediaTitle">
-  <div class="dialog-bar"><div><small id="mediaContext"></small><strong id="mediaTitle"></strong></div><button id="closeMedia" type="button">Schließen</button></div>
-  <div id="mediaView" aria-live="polite"></div><button id="retryMedia" type="button" hidden>Erneut laden</button>
+  <div class="dialog-bar"><div><small id="mediaContext"></small><strong id="mediaTitle"></strong></div><button id="closeMedia" type="button" data-label="campaignShop.close"></button></div>
+  <div id="mediaView" aria-live="polite"></div><button id="retryMedia" type="button" hidden data-label="creatorLanding.retry"></button>
 </dialog>
-<dialog id="previewDialog" class="landing-preview" aria-label="Landingpage"><div class="dialog-bar"><strong>Landingpage</strong><button id="closePreview" type="button">Schließen</button></div><div id="preview"></div></dialog>
+<dialog id="previewDialog" class="landing-preview" data-aria="creatorLanding.choosePage"><div class="dialog-bar"><strong data-label="creatorLanding.choosePage"></strong><button id="closePreview" type="button" data-label="campaignShop.close"></button></div><div id="preview"></div></dialog>
 <dialog id="adClipDialog" aria-labelledby="adClipTitle">
-  <div class="dialog-bar"><strong id="adClipTitle">Videoanzeigen</strong><button type="button" data-close>Schließen</button></div>
-  <label>Kampagnenmedium<select></select></label>
-  <p role="status"></p><button type="button" data-retry hidden>Erneut prüfen</button>
-  <video controls playsinline hidden aria-label="Fertige Videoanzeige"></video>
+  <div class="dialog-bar"><strong id="adClipTitle" data-label="campaignAdmin.videoAds"></strong><button type="button" data-close data-label="campaignShop.close"></button></div>
+  <label><span data-label="campaignAdmin.media"></span><select></select></label>
+  <p role="status"></p><button type="button" data-retry hidden data-label="campaignAdmin.recheck"></button>
+  <video controls playsinline hidden data-aria="campaignAdmin.readyAd"></video>
 </dialog>
 <script type="importmap">
-    {"imports":{"./promotion-client.js":"./promotion-client.js?admin=2","./campaign-look.js":"./campaign-look.js?aurora=8","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=4","./campaign-storefront.js":"./campaign-storefront.js?aurora=3","./campaign-language.js":"./campaign-language.js?aurora=2","./campaign-cart.js":"./campaign-cart.js?scene=7","./campaign-downloads.js":"./campaign-downloads.js?scene=3","./campaign-templates.js":"./campaign-templates.js?aurora=22","./campaign-themes.js":"./campaign-themes.js?art=4","./campaign-curation.js":"./campaign-curation.js?aurora=1","./campaign-draft-selection.js":"./campaign-draft-selection.js?media=9","./campaign-media-view.js":"./campaign-media-view.js?aurora=3"}}
+    {"imports":{"./campaign-applications.js":"./campaign-applications.js?offers=5","./promotion-client.js":"./promotion-client.js?cart=16","./campaign-artist-search.js":"./campaign-artist-search.js?v=4","./campaign-look.js":"./campaign-look.js?aurora=16","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=13","./campaign-storefront.js":"./campaign-storefront.js?aurora=12","./campaign-language.js":"./campaign-language.js?aurora=20","./campaign-cart.js":"./campaign-cart.js?scene=16","./campaign-downloads.js":"./campaign-downloads.js?scene=6","./campaign-templates.js":"./campaign-templates.js?aurora=33","./campaign-themes.js":"./campaign-themes.js?art=4","./campaign-curation.js":"./campaign-curation.js?aurora=4","./campaign-draft-selection.js":"./campaign-draft-selection.js?media=9","./campaign-media-view.js":"./campaign-media-view.js?aurora=5",
+      "./campaign-ad-connections.js":"./campaign-ad-connections.js?v=2",
+      "./campaign-ad-preview.js":"./campaign-ad-preview.js?v=2",
+      "./campaign-chat-ads.js":"./campaign-chat-ads.js?v=2",
+      "./campaign-music-licensing.js":"./campaign-music-licensing.js?v=3",
+      "./campaign-ghost.js":"./campaign-ghost.js?v=2",
+      "./campaign-music-tariffs.js":"./campaign-music-tariffs.js?v=2"}}
 </script>
-    <script type="module" src="campaign-admin.js?v=15"></script>
+<script type="module">
+  import('./campaign-admin.js?v=28').catch(async()=>{
+    const retry=document.getElementById('retryMedia').cloneNode(true);
+    retry.removeAttribute('id');
+    retry.hidden=false;
+    retry.textContent||='↻';
+    retry.onclick=()=>location.reload();
+    document.getElementById('status').replaceChildren(retry);
+    try{
+      const {documentLanguage,landingCatalog}=await import('./campaign-language.js');
+      const labels=await landingCatalog(documentLanguage());
+      retry.textContent=labels['campaignShop.retryTranslation'];
+    }catch{}
+  });
+</script>
 </body>
 </html>

@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { campaignSampleVersion, MediaOffer, mediaFolders, mediaKey, offerPreviewVersion, offerPreviewPath, readMediaOffer, validMediaId } from './mediaPricing';
 import { hasTimelineAudioSource, publishedItems, separatePreviewUrl } from './mediaTimeline';
-import {campaignAccess} from './campaignOffers';
+import {accessibleCampaign} from './campaignOffers';
 import {campaignRole} from './campaignCatalog';
 import {sourceVersion} from './campaignSeats';
 import { sourcePath } from './mediaMoment';
@@ -176,18 +176,18 @@ async function publishedOffer(uid: string | undefined, data: any) {
     if (data.adminMediaView===true && (offer.avatar.get('deleting') || (data.version && data.version!==sourceVersion(offer)))) throw previewError();
     if(creator){
       if(offer.sellerId!==uid||offer.avatar.get('deleting')||data.version!==sourceVersion(offer))throw previewError();
-      return offer;
+      return {...offer,landingPhoto:false};
     }
-    const available = curator || (data.campaignId
-      ? await campaignAccess(tx, data.campaignId, offer, uid)
-      : (await publishedItems(tx, uid ?? null, offer.avatar, data, offer)).length > 0);
+    const campaign = !curator && data.campaignId ? await accessibleCampaign(tx, data.campaignId, offer, uid) : null;
+    const available = curator || campaign || (!data.campaignId && (await publishedItems(tx, uid ?? null, offer.avatar, data, offer)).length > 0);
     if (!available) {
       throw new functions.https.HttpsError('permission-denied', 'Angebot nicht veröffentlicht');
     }
     const timelineSong = !data.campaignId && !data.adminPreview && !data.timelineVersion && hasTimelineAudioSource(offer);
     if(!curator&&offer.sellerId!==uid&&!timelineSong&&!await permitsMusicSample(offer))
       throw new functions.https.HttpsError('failed-precondition','Für diesen Inhalt steht keine öffentliche Vorschau zur Verfügung.');
-    return offer;
+    const landingPhoto=campaign?.get('pageKind')==='creator'&&!data.timelineVersion&&offer.mediaType==='image';
+    return {...offer,landingPhoto};
   }, {readOnly:true});
 }
 
@@ -225,9 +225,26 @@ async function sharedVideoRender(cache:File, version:string, create:()=>Promise<
 type PreviewFile = {cache:File; metadata:FileMetadata; version:string; bytes?:Buffer};
 type Unchanged = {unchanged:true; version:string};
 
+const maxInlineBytes = 6 * 1024 * 1024;
+
+// Only send the checked generation of a bounded preview, never the source.
+async function inlinePreview(cache: File, metadata: FileMetadata, landingPhoto=false, rendered?:Buffer) {
+  const size = Number(metadata.size);
+  if (!metadata.generation || !Number.isSafeInteger(size) || size <= 0 || size > maxInlineBytes) throw previewError();
+  const file = cache.bucket.file(cache.name, {generation:metadata.generation});
+  let bytes = rendered ?? (await file.download())[0];
+  // Keep the public derivative within the existing 250,000-character handoff,
+  // including base64 overhead, without touching the stored owner image.
+  if(landingPhoto&&bytes.length>187480){
+    bytes=await sharp(bytes).resize({width:640,height:640,fit:'inside',withoutEnlargement:true}).jpeg({quality:76}).toBuffer();
+    if(bytes.length>187480)bytes=await sharp(bytes).resize({width:448,height:448,fit:'inside'}).jpeg({quality:72}).toBuffer();
+  }
+  return 'data:' + metadata.contentType + ';base64,' + bytes.toString('base64');
+}
+
 function preparePreview(offer:MediaOffer,recheck:OfferCheck):Promise<PreviewFile>;
-function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean | 'display',knownVersion:unknown,campaignAudio?:boolean,measured?:boolean):Promise<PreviewFile | Unchanged>;
-async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean | 'display'=false,knownVersion?:unknown,campaignAudio=false,measured=false):Promise<PreviewFile | Unchanged> {
+function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean | 'display' | 'landing',knownVersion:unknown,campaignAudio?:boolean,measured?:boolean):Promise<PreviewFile | Unchanged>;
+async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean | 'display' | 'landing'=false,knownVersion?:unknown,campaignAudio=false,measured=false):Promise<PreviewFile | Unchanged> {
   if (offer.mediaType === 'document') throw previewError(); // Document tiles use a separate thumbnail or file details.
   const path = sourcePath(offer, offer.mediaUrl);
   if (!path) throw previewError();
@@ -237,6 +254,7 @@ async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boo
   // A browser holding this version needs only the current source generation.
   const [[original], stored] = await Promise.all([bucket.file(path).getMetadata(), knownVersion ? undefined : cachedMetadata(cache)]);
   if (!original.generation) throw previewError();
+  if(adminImage==='landing'&&!await permitsMusicSample(offer,String(original.generation)))throw previewError();
   if (Number(original.size) > 1024 * 1024 * 100) throw new UnsupportedPreviewSource();
   const version = adminImage ? mediaKey([adminImage === 'display' ? 'admin-display-image-v1' : 'admin-image-v1', path, String(original.generation), sourceVersion(offer)]) :
     campaignAudio ? campaignSampleVersion(path,String(original.generation),sourceVersion(offer)) :
@@ -255,7 +273,7 @@ async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boo
     let pending = renders.get(job);
     if (!pending) {
       const type = offer.mediaType;
-      const create = () => render(bucket.file(path, {generation:original.generation}), cache, type, version, offer.sourceCreatedAt, metadata, adminImage,campaignAudio,
+      const create = () => render(bucket.file(path, {generation:original.generation}), cache, type, version, offer.sourceCreatedAt, metadata, adminImage==='landing'||adminImage,campaignAudio,
         type === 'video' ? confirmSource : undefined);
       pending = (type === 'video' ? sharedVideoRender(cache,version,create) : create())
         .finally(() => renders.delete(job));
@@ -279,6 +297,18 @@ async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boo
 
 export function preparedOfferPreview(offer:MediaOffer,recheck:OfferCheck) {
   return preparePreview(offer,recheck);
+}
+
+// Only for live creator slots already verified by currentItems. Check sample
+// rights separately from sale rights and keep the same generation check as
+// the single-file endpoint, including its access recheck after rendering.
+export async function landingPhotoPreview(offer:MediaOffer,campaignId:string,knownVersion:unknown){
+  if(offer.mediaType!=='image')throw previewError();
+  const {avatarId,documentId,mediaId,mediaType}=offer;
+  const recheck=()=>publishedOffer(undefined,{campaignId,avatarId,documentId,mediaId,mediaType});
+  const sample=await preparePreview(offer,recheck,'landing',knownVersion);
+  if('unchanged' in sample)return sample;
+  return {version:sample.version,url:await inlinePreview(sample.cache,sample.metadata,true,sample.bytes)};
 }
 
 export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeconds:240}).https.onCall(async (data, context) => {
@@ -319,7 +349,7 @@ export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeco
         return {version,tail:tail.toString('base64')};
       }
     }
-    if (Number(metadata.size)>6*1024*1024) {
+    if (Number(metadata.size)>maxInlineBytes) {
       const [url]=await cache.getSignedUrl({version:'v4',action:'read',expires:Date.now()+10*60000,queryParams:{generation:String(metadata.generation)}});
       return {version,url};
     }
@@ -333,21 +363,24 @@ export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeco
     if(!path?.startsWith('avatars/'+offer.avatarId+'/documents/thumbs/'))return {details:true};
     const file=admin.storage().bucket().file(path), meta=await cachedMetadata(file);
     if(!meta?.generation || !/^image\/(jpeg|png|webp)$/i.test(String(meta.contentType)))return {details:true};
+    if (!data.timelineVersion && Number(meta.size) <= maxInlineBytes) return {url:await inlinePreview(file,meta)};
     const [url]=await file.getSignedUrl({version:'v4',action:'read',expires:Date.now()+600000,queryParams:{generation:String(meta.generation)}});
     return {url};
   }
   const timeline = !data.campaignId && !data.creatorPreview && !data.adminPreview;
-  const sample=await preparePreview(offer,recheck,false,timeline ? data.knownVersion : undefined,(!!data.campaignId||data.creatorPreview===true) && offer.mediaType==='audio',!!data.timelineVersion&&!!data.campaignId&&offer.mediaType==='audio');
+  // The guest has already passed the live campaign check. Validate the stored
+  // image against the current object generation before reusing its bytes.
+  const guestImage=data.campaignId&&!data.timelineVersion&&offer.mediaType==='image';
+  // All published creator photos use the existing bounded 960px JPEG.
+  // The full-size 'display' variant remains exclusive to the checked owner path.
+  const sample=await preparePreview(offer,recheck,offer.landingPhoto,timeline||guestImage ? data.knownVersion : undefined,(!!data.campaignId||data.creatorPreview===true) && offer.mediaType==='audio',!!data.timelineVersion&&!!data.campaignId&&offer.mediaType==='audio');
   if ('unchanged' in sample) return sample;
   const {cache,metadata}=sample;
-  if (timeline) {
-    // Return only our bounded derivative. The callable already checked the
-    // published occurrence; its runtime needs no service-account signing role.
-    const size = Number(metadata.size);
-    if (!metadata.generation || !Number.isSafeInteger(size) || size <= 0 || size > 6 * 1024 * 1024) throw previewError();
-    const file = cache.bucket.file(cache.name, {generation:metadata.generation});
-    const [bytes] = await file.download();
-    return {version:sample.version, url:'data:' + metadata.contentType + ';base64,' + bytes.toString('base64')};
+  // Storefront previews can use the same response as the timeline. The
+  // separate timeline ad player still needs a streamable HTTP URL.
+  const storefront = !data.timelineVersion && (data.campaignId || data.creatorPreview === true);
+  if (timeline || (storefront && Number(metadata.size) <= maxInlineBytes)) {
+    return {version:sample.version, url:await inlinePreview(cache,metadata,offer.landingPhoto,sample.bytes)};
   }
   const emulator = process.env.FIREBASE_STORAGE_EMULATOR_HOST;
   if (emulator && /^(localhost|127\.0\.0\.1):\d+$/.test(emulator)) {

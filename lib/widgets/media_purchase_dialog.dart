@@ -14,7 +14,6 @@ import '../models/media_models.dart';
 import '../models/user_profile.dart';
 import '../services/media_purchase_service.dart';
 import '../services/owner_start_session.dart';
-import '../services/moments_service.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../web/web_helpers.dart' as web;
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -604,7 +603,6 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
       }
       final receipt = result.receipt;
       widget.onPurchaseSuccess?.call();
-      MomentsService.refreshTicker.value++;
       final host = Navigator.of(context).overlay!.context;
       Navigator.pop(context);
       if (!host.mounted) return;
@@ -670,10 +668,14 @@ completeMediaCardPayment({
     return null;
   }
   final url = checkout.url;
+  bool current() => context.mounted && currentOwnerLogin() == login;
   Map<String, dynamic>? receipt;
   if (url == null) {
-    if (currentOwnerLogin() != login) return null;
-    receipt = await service.stripeReceipt(userId, checkout.sessionId);
+    receipt = await service.claimStripeReceipt(
+      userId,
+      checkout.sessionId,
+      current: current,
+    );
   } else if (context.mounted) {
     receipt = await showDialog<Map<String, dynamic>>(
       context: context,
@@ -689,22 +691,18 @@ completeMediaCardPayment({
   if (currentOwnerLogin() != login) return null;
   final issue = MediaCardPaymentIssue.fromReceipt(receipt);
   if (issue != null) throw issue;
-  // The iframe consumes its return in _verifyPayment. An already paid
-  // session skips that dialog and can also be pending in the home listener.
-  if (url == null &&
-      receipt != null &&
-      (!context.mounted ||
-          !await MediaCheckoutReturn.confirm(checkout.sessionId))) {
-    return null;
-  }
-  if (receipt == null &&
+  if (url != null &&
+      receipt == null &&
       checkout.orderKey != null &&
-      await service.cancelCheckout(checkout.orderKey!, checkout.sessionId)) {
-    receipt = await service.stripeReceipt(userId, checkout.sessionId);
-    if (currentOwnerLogin() != login) return null;
-    final recoveredIssue = MediaCardPaymentIssue.fromReceipt(receipt);
-    if (recoveredIssue != null) throw recoveredIssue;
-    if (!await MediaCheckoutReturn.confirm(checkout.sessionId)) return null;
+      await service.closeCheckoutAndCheckForReceipt(
+        checkout.orderKey!,
+        checkout.sessionId,
+      )) {
+    receipt = await service.claimStripeReceipt(
+      userId,
+      checkout.sessionId,
+      current: current,
+    );
   }
   if (currentOwnerLogin() != login) return null;
   return receipt == null
@@ -735,6 +733,8 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
   StreamSubscription<Map<String, dynamic>>? _receipt;
   Timer? _retry;
   bool _verifying = false;
+  bool _finishing = false;
+  Map<String, dynamic>? _pendingRefund;
 
   @override
   void initState() {
@@ -742,15 +742,24 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
     _session = FirebaseAuth.instance.authStateChanges().listen((user) {
       if (!mounted || ownerLoginFor(user) == widget.login) return;
       final route = ModalRoute.of(context);
-      if (route != null && route.isActive)
+      if (route != null && route.isActive) {
         Navigator.of(context).removeRoute(route);
+      }
     });
+    // An earlier Stripe session can return to a different hosting origin.
+    // The verified buyer receipt is sufficient even if no message arrives.
+    _watchReceipt();
     if (web.isWeb && currentOwnerLogin() == widget.login) {
       _createIframe();
       _messages = web.windowMessages().listen((event) {
-        if (!mounted || event.origin != Uri.base.origin) return;
+        if (!mounted ||
+            event.origin != Uri.base.origin ||
+            _finishing ||
+            _pendingRefund != null) {
+          return;
+        }
         if (event.data.toString() == 'stripe-cancel') {
-          Navigator.pop(context);
+          _cancelCheckout();
         } else if (event.data.toString() ==
             'stripe-success:${widget.sessionId}') {
           _verifyPayment();
@@ -804,14 +813,23 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
                   const Spacer(),
                   IconButton(
                     icon: const Icon(Icons.close, color: Colors.white),
-                    onPressed: () => Navigator.pop(context),
+                    onPressed: _cancelCheckout,
                   ),
                 ],
               ),
             ),
             // Web (Browser): iframe, Mobile (iOS/Android): InAppWebView
             Expanded(
-              child: web.isWeb
+              child: _pendingRefund != null
+                  ? Center(
+                      child: Text(
+                        context.watch<LocalizationService>().t(
+                          'creatorAd.refundPending',
+                        ),
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                    )
+                  : web.isWeb
                   ? web.buildIframeView(
                       'stripe-checkout-${widget.checkoutUrl.hashCode}',
                     )
@@ -858,34 +876,83 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
     );
   }
 
+  void _cancelCheckout() {
+    if (!mounted || _finishing) return;
+    _finishing = true;
+    _closeCheckout(_pendingRefund);
+  }
+
+  void _closeCheckout(Map<String, dynamic>? result) {
+    // A delayed callback must never dismiss the page behind this dialog.
+    final route = ModalRoute.of<Map<String, dynamic>>(context);
+    if (route == null || !route.isActive) return;
+    final navigator = Navigator.of(context);
+    if (route.isCurrent) {
+      navigator.pop(result);
+    } else {
+      navigator.removeRoute(route, result);
+    }
+  }
+
   Future<void> _verifyPayment() async {
-    if (_verifying) return;
+    if (_verifying || _finishing) return;
     _verifying = true;
-    await MediaCheckoutReturn.remember(widget.sessionId);
-    if (!mounted || FirebaseAuth.instance.currentUser?.uid != widget.userId) {
+    final pending = await MediaCheckoutReturn.remember(
+      widget.sessionId,
+      buyer: widget.userId,
+    );
+    if (!mounted || _finishing || currentOwnerLogin() != widget.login) {
       return;
     }
+    if (!pending) {
+      _cancelCheckout();
+      return;
+    }
+    _watchReceipt();
+  }
+
+  void _watchReceipt() {
+    if (!mounted ||
+        _receipt != null ||
+        _finishing ||
+        currentOwnerLogin() != widget.login) {
+      return;
+    }
+    _retry?.cancel();
     _receipt = MediaPurchaseService()
-        .stripeReceipts(widget.userId, widget.sessionId)
+        .stripeReceipts(
+          widget.userId,
+          widget.sessionId,
+          onPendingRefund: (receipt) {
+            if (mounted &&
+                !_finishing &&
+                currentOwnerLogin() == widget.login &&
+                _pendingRefund == null) {
+              setState(() => _pendingRefund = receipt);
+              unawaited(_verifyPayment());
+            }
+          },
+        )
         .listen(
           (receipt) async {
             if (!mounted ||
-                FirebaseAuth.instance.currentUser?.uid != widget.userId) {
+                _finishing ||
+                currentOwnerLogin() != widget.login ||
+                ModalRoute.of(context)?.isActive != true) {
               return;
             }
+            _finishing = true;
             final first = await MediaCheckoutReturn.confirm(widget.sessionId);
-            if (mounted &&
-                FirebaseAuth.instance.currentUser?.uid == widget.userId) {
-              Navigator.pop(context, first ? receipt : null);
+            if (mounted && currentOwnerLogin() == widget.login) {
+              _closeCheckout(first ? receipt : null);
             }
           },
           onError: (Object error) {
-            if (!mounted ||
-                FirebaseAuth.instance.currentUser?.uid != widget.userId) {
+            if (!mounted || currentOwnerLogin() != widget.login) {
               return;
             }
-            _verifying = false;
-            _retry = Timer(const Duration(seconds: 30), _verifyPayment);
+            _receipt = null;
+            _retry = Timer(const Duration(seconds: 30), _watchReceipt);
           },
           cancelOnError: true,
         );
@@ -895,7 +962,7 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
     final uri = Uri.tryParse(value);
     if (uri == null) return false;
     if (value.contains('cancelled=true')) {
-      if (mounted && !_verifying) Navigator.pop(context);
+      if (!_verifying) _cancelCheckout();
       return true;
     }
     if (uri.path.endsWith('/stripe_success.html') &&

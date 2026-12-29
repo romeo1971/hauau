@@ -8,4 +8,5 @@ Bei ALLE WÄCHTER LOS prüfe alle relevanten bestehenden Prüfpfade repo-weit. N
 Arbeite als read-only Reviewer. Führe keine Git-Aktion, Änderung, Migration, externe Anfrage oder Deployment aus. Andere Projekte und deren Links sind tabu.
 
 Berichte je Anforderung: PASS, FAIL, BLOCKED oder UNVERIFIED; genaue Prüfung und Ergebnis; betroffene Version/Dateien soweit bekannt; nicht abgedeckte Fälle. Kein globales „alles grün“ aus Teilchecks.
+Bei betroffenen Landingpage- und Editorabläufen die Abnahmekriterien aus „Landingpage und Editor bei zweimaligem ⌘R“ in AGENTS.md anwenden. Prüfe, ob der Nachweis den Abbruch während der ersten Anfrage und das sichtbare Ergebnis nach dem zweiten Start umfasst. Ohne diesen Nachweis bleibt die Doppelreload-Prüfung UNVERIFIED. Ein übersprungener Browsertest zählt nicht als bestanden.
 """

@@ -6,7 +6,6 @@ import 'package:provider/provider.dart';
 import 'package:video_player/video_player.dart';
 import '../services/circle_service.dart';
 import '../services/localization_service.dart';
-import '../services/moments_service.dart';
 import 'deferred_avatar_chat.dart';
 import '../widgets/media/parental_advisory.dart';
 import '../web/web_helpers.dart' as web;
@@ -385,19 +384,19 @@ class _CirclePostScreenState extends State<CirclePostScreen>
   }
 
   Future<void> redeem() async {
-    if (busy || post == null) return;
+    final offer = post;
+    if (busy || offer == null || !current) return;
     setState(() {
       busy = true;
       error = null;
     });
     try {
-      await widget.service.redeem(id, post!);
-      if (current) {
-        MomentsService.refreshTicker.value++;
+      await widget.service.redeem(id, offer);
+      if (current && post == offer) {
         setState(() => redeemed = true);
       }
     } catch (e) {
-      if (current) setState(() => error = e);
+      if (current && post == offer) setState(() => error = e);
     } finally {
       if (mounted) setState(() => busy = false);
     }

@@ -16,11 +16,39 @@ export function supportedLandingLocale(tag){
     return Object.hasOwn(countries,code)?code:null;
   }catch{return null;}
 }
+// Standalone tools follow the app language in the current tab. A link may
+// explicitly carry the language into a new tab or an external browser.
+export function documentLanguage(){
+  const requested=supportedLandingLocale(new URLSearchParams(location.search).get('lang'));
+  if(requested)return requested;
+  try{
+    return supportedLandingLocale(sessionStorage.getItem('hauau.avatarListLocale'))||
+      supportedLandingLocale(localStorage.getItem('hauau.landingLanguage'))||'de';
+  }catch{return 'de';}
+}
 export const landingDirection=code=>['ar','fa','he'].includes(code)?'rtl':'ltr';
-export function fillLandingLanguages(select){
+export function campaignError(error,labels,editor=false){
+  const code=error.code?.replace(/^functions\//,'');
+  if(['unavailable','deadline-exceeded','auth/network-request-failed'].includes(code))return labels['auth.errorNetworkFailed'];
+  if(document.body?.classList.contains('campaign-admin')){
+    if(['permission-denied','unauthenticated'].includes(code))return labels['campaignAdmin.denied'];
+    if(code==='aborted')return labels['campaignLook.designConflict'];
+    if(code==='invalid-argument')return labels['creatorLanding.actionFailed'];
+    if(error.requiredStyle)return labels['campaignAdmin.files.styleRequired'].replace('{style}',()=>error.requiredStyle);
+    // Only relay validation text that came from the active catalogue.
+    if(!code&&Object.values(labels).includes(error.message))return error.message;
+    return labels['offer.error'];
+  }
+  if(!code||document.documentElement.lang==='de')return error.message;
+  if(['permission-denied','unauthenticated','not-found'].includes(code))return labels[editor?'creatorLanding.accessDenied':'offer.denied'];
+  if(code==='aborted')return labels[editor?'creatorLanding.concurrentEdit':'offer.changed'];
+  return labels[editor?'creatorLanding.actionFailed':'offer.error'];
+}
+export function fillLandingLanguages(select,{flagsOnly=false}={}){
   select.replaceChildren();
   for(const code of Object.keys(countries)){
-    const {flag,name}=localeInfo(code),option=new Option(flag+' '+name,code);option.lang=code;
+    const {flag,name}=localeInfo(code),option=new Option(flagsOnly?flag:flag+' '+name,code);option.lang=code;
+    if(flagsOnly){option.title=name;option.setAttribute('aria-label',name);}
     option.dir=landingDirection(code);select.add(option);
   }
 }
@@ -30,7 +58,7 @@ export function preferredLandingLanguage(defaultLanguage){
 }
 const catalogs=new Map();
 export function landingCatalog(language){
-  if(!catalogs.has(language))catalogs.set(language,fetch((language==='ta'?'campaign-i18n/':'assets/assets/lang/')+language+'.json?landing=2')
+  if(!catalogs.has(language))catalogs.set(language,fetch((language==='ta'?'campaign-i18n/':'assets/assets/lang/')+language+'.json?landing=17')
     .then(async response=>{if(!response.ok)throw Error();return response.json();})
     .catch(error=>{catalogs.delete(language);throw error;}));
   return catalogs.get(language);
@@ -38,29 +66,21 @@ export function landingCatalog(language){
 
 // One controller per landing page. Language changes update text in the existing
 // elements, keeping media players, opened interviews and the basket in place.
-export function landingLanguage(base,translate,{preview=false,defaultLanguage,translationPending}={}){
-  const labels={...base},storageKey=preview?'hauau.previewLanguage':'hauau.landingLanguage';
+export function landingLanguage(base,{preview=false,defaultLanguage,initialLabels,previousCopy}={}){
+  const labels={...base,...initialLabels},storageKey=preview?'hauau.previewLanguage':'hauau.landingLanguage';
   const storage=preview?sessionStorage:localStorage;
   const wrapper=document.createElement('div'),field=document.createElement('span'),flag=document.createElement('span'),select=document.createElement('select'),message=document.createElement('span'),retry=document.createElement('button');
   wrapper.className='shop-language';message.setAttribute('role','status');retry.type='button';retry.hidden=true;
   field.className='shop-language-field';flag.setAttribute('aria-hidden','true');field.append(flag,select);
   wrapper.append(field,message,retry);
   const stock=new Map(['defaultLead','defaultAccent','creatorLine'].map(k=>[base['campaignShop.'+k],'campaignShop.'+k]));
-  let locale='de',run=0,update,edition,pending=new Set(),scheduled=false;
-  const translated=new Map(),requests=new Map();
+  let locale=initialLabels?.locale||'de',run=0,update,edition,scheduled=false;
   const t=k=>labels['campaignShop.'+k];
+  // Only built-in copy has language keys. Keep an existing browser rendering
+  // for this publication in the same language, without calling a translator.
   function text(source){
-    if(!source||locale==='de'&&(!defaultLanguage||defaultLanguage==='de'))return source;
     if(stock.has(source))return labels[stock.get(source)]||source;
-    const value=translated.get(locale)?.get(source);
-    if(value!==undefined)return value;
-    pending.add(source);return source;
-  }
-  function redraw(){
-    pending.clear();edition.lang=locale;edition.dir=landingDirection(locale);
-    const info=localeInfo(locale);flag.textContent=info.flag;
-    select.setAttribute('aria-label',t('language')+' · '+info.name);select.title=select.getAttribute('aria-label');retry.textContent=t('retryTranslation');
-    update();
+    return previousCopy?.locale===locale?previousCopy.values.get(source)||source:source;
   }
   function refresh(){
     if(!edition||scheduled)return;
@@ -69,34 +89,19 @@ export function landingLanguage(base,translate,{preview=false,defaultLanguage,tr
       const version=++run,code=locale;
       message.textContent='';retry.hidden=true;
       try{
-        const strings=code==='de'?base:await landingCatalog(code);
+        const strings=code===(base.locale||'de')?base:await landingCatalog(code);
         if(version!==run||!edition.isConnected)return;
-        Object.assign(labels,base,strings);labels.locale=code;
-        redraw();
-        const sources=[...pending];
-        if(!sources.length||translationPending?.())return;
-        message.textContent=t('translating');
-        const key=JSON.stringify([code,sources]);
-        if(!requests.has(key)){
-          const request=(async()=>{
-            const values=[];
-            for(let offset=0;offset<sources.length;offset+=43){
-              const batch=sources.slice(offset,offset+43),result=await translate(code,batch);
-              if(!Array.isArray(result.translations)||result.translations.length!==batch.length||
-                result.translations.some(s=>typeof s!=='string'||!s))throw Error('Incomplete translation');
-              values.push(...result.translations);
-            }
-            if(!translated.has(code))translated.set(code,new Map());
-            sources.forEach((s,i)=>translated.get(code).set(s,values[i]));
-          })().finally(()=>requests.delete(key));
-          requests.set(key,request);
-        }
-        await requests.get(key);
-        if(version!==run||!edition.isConnected)return;
-        redraw();message.textContent='';
+        Object.assign(labels,base,strings);
+        labels.locale=code;
+        edition.lang=locale;edition.dir=landingDirection(locale);
+        const info=localeInfo(locale);flag.textContent=info.flag;
+        select.setAttribute('aria-label',t('language')+' · '+info.name);
+        select.title=select.getAttribute('aria-label');
+        update();
       }catch{
         if(version!==run||!edition.isConnected)return;
-        message.textContent=t('translationFallback');retry.hidden=false;
+        message.textContent=labels['auth.errorNetworkFailed']||t('translationFallback');
+        retry.textContent=t('retryTranslation');retry.hidden=false;
       }
     });
   }
@@ -109,7 +114,7 @@ export function landingLanguage(base,translate,{preview=false,defaultLanguage,tr
     // The editor previews the configured initial language. Visitors keep their own choice.
     if(preview&&pageLanguage)locale=pageLanguage;
     else if(saved)locale=saved;
-    else locale=preview?'de':preferredLandingLanguage(pageLanguage);
+    else locale=preview?(base.locale||'de'):preferredLandingLanguage(pageLanguage);
     flag.textContent=localeInfo(locale).flag;
     select.value=locale;
     edition.querySelector('.shop-hero-actions').prepend(wrapper);refresh();

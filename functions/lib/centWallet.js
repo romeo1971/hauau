@@ -20,9 +20,10 @@ function walletAmount(profile, field = 'credits') {
         throw Error('Invalid historical credit balance');
     return total;
 }
-async function normalizeWallet(ref) {
+async function normalizeWallet(ref, authorize) {
     return ref.firestore.runTransaction(async (tx) => {
         var _a;
+        await (authorize === null || authorize === void 0 ? void 0 : authorize(tx));
         const profile = await tx.get(ref);
         if (!profile.exists)
             return null;

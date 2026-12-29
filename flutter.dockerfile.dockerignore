@@ -19,6 +19,7 @@
 !web/**
 !scripts/build_web_release.sh
 !scripts/finalize_web_release.py
+!scripts/standalone_labels.py
 !backend/requirements.txt
 !backend/avatar_backend.py
 **/.*

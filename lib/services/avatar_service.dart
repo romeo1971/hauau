@@ -143,6 +143,14 @@ class AvatarService {
     List<File>? textFiles,
     List<String>? writtenTexts,
     bool isPublic = false,
+    ({
+      OwnerLogin owner,
+      List<String> images,
+      List<String> videos,
+      List<String> texts,
+      String hero,
+    })?
+    uploaded,
   }) async {
     try {
       final user = _auth.currentUser;
@@ -157,6 +165,24 @@ class AvatarService {
       if (owner == null || owner != currentOwnerLogin()) {
         throw StateError('Owner session changed');
       }
+      if (uploaded != null) {
+        bool owned(List<String> urls, String folder) => urls.every(
+          (url) => FirebaseStorageService.pathFromUrl(
+            url,
+          ).startsWith('users/${owner.uid}/uploads/$folder/'),
+        );
+        if (uploaded.owner != owner ||
+            !uploaded.images.contains(uploaded.hero) ||
+            !owned(uploaded.images, 'images') ||
+            !owned(uploaded.videos, 'videos') ||
+            !owned(uploaded.texts, 'texts') ||
+            avatarImage != null ||
+            images != null ||
+            videos != null ||
+            textFiles != null) {
+          throw StateError('Upload changed');
+        }
+      }
       final pager = ownerListPages(owner);
       try {
         if (await pager.findPendingGuide(previous) != null) {
@@ -170,7 +196,7 @@ class AvatarService {
       final avatarId = _avatarsCollection.doc().id;
 
       // Avatar-Bild hochladen
-      String? avatarImageUrl;
+      String? avatarImageUrl = uploaded?.hero;
       if (avatarImage != null) {
         avatarImageUrl = await FirebaseStorageService.uploadImage(
           avatarImage,
@@ -180,7 +206,7 @@ class AvatarService {
       }
 
       // Bilder hochladen
-      List<String> imageUrls = [];
+      List<String> imageUrls = [...?uploaded?.images];
       if (images != null && images.isNotEmpty) {
         for (int i = 0; i < images.length; i++) {
           final url = await FirebaseStorageService.uploadImage(
@@ -193,7 +219,7 @@ class AvatarService {
       }
 
       // Videos hochladen
-      List<String> videoUrls = [];
+      List<String> videoUrls = [...?uploaded?.videos];
       if (videos != null && videos.isNotEmpty) {
         for (int i = 0; i < videos.length; i++) {
           final url = await FirebaseStorageService.uploadVideo(
@@ -206,7 +232,7 @@ class AvatarService {
       }
 
       // Textdateien hochladen
-      List<String> textFileUrls = [];
+      List<String> textFileUrls = [...?uploaded?.texts];
       if (textFiles != null && textFiles.isNotEmpty) {
         for (int i = 0; i < textFiles.length; i++) {
           final url = await FirebaseStorageService.uploadTextFile(
@@ -275,6 +301,9 @@ class AvatarService {
 
       final created = await _fs.runTransaction((tx) async {
         final active = (await tx.get(profile)).data()?[_guideField];
+        if (currentOwnerLogin() != owner) {
+          throw StateError('Owner session changed');
+        }
         if (active != null && active != previous) return false;
         tx.set(_avatarsCollection.doc(avatarId), payload);
         tx.set(profile, {
@@ -452,11 +481,25 @@ class AvatarService {
   }
 
   // The owner list listener persists the new status with the existing portraits.
-  Future<void> updateVisibility(String id, bool visible) async {
+  Future<({bool linksPending})> updateVisibility(
+    String id,
+    bool visible,
+  ) async {
     final result = await FirebaseFunctions.instance
         .httpsCallable('avatarAccess')
         .call({'action': 'visibility', 'avatarId': id, 'visible': visible});
     if (result.data['state'] != 'saved') throw StateError('Avatar unavailable');
+    return (linksPending: result.data['linksPending'] == true);
+  }
+
+  Future<bool> retryMediaLinks(String id) async {
+    final result = await FirebaseFunctions.instance
+        .httpsCallable('avatarAccess')
+        .call({'action': 'retryLinks', 'avatarId': id});
+    if (result.data['linksPending'] is! bool) {
+      throw StateError('Avatar unavailable');
+    }
+    return result.data['linksPending'] == false;
   }
 
   Future<void> updateGreeting(String id, String greeting) =>
@@ -525,6 +568,8 @@ class AvatarService {
     AvatarData avatar, {
     required Set<String> fields,
     AvatarData? previous,
+    Set<String>? importedTextUrls,
+    void Function(List<String>)? onTextsSaved,
   }) async {
     try {
       final user = _auth.currentUser;
@@ -552,7 +597,41 @@ class AvatarService {
       if (payload.isEmpty) return true;
       payload['updatedAt'] = DateTime.now().millisecondsSinceEpoch;
       session?.invalidateList(keepPortraits: true);
-      await _avatarsCollection.doc(avatar.id).update(payload);
+      final ref = _avatarsCollection.doc(avatar.id);
+      if (importedTextUrls != null && payload.containsKey('textFileUrls')) {
+        // An import only adds files. Concurrent imports and removals must
+        // survive even when another editor still displays the old list.
+        final saved = await _fs.runTransaction((tx) async {
+          final current = (await tx.get(ref)).data();
+          if (current == null ||
+              current['deleting'] == true ||
+              current['userId'] != user.uid ||
+              _auth.currentUser?.uid != user.uid) {
+            throw StateError('Avatar changed');
+          }
+          final files = List<String>.from(current['textFileUrls'] ?? const []);
+          files.addAll(importedTextUrls.where((url) => !files.contains(url)));
+          int count(String field) =>
+              ((payload[field] ?? current[field]) as List?)?.length ?? 0;
+          final images = count('imageUrls'), videos = count('videoUrls');
+          tx.update(ref, {
+            ...payload,
+            'textFileUrls': files,
+            'training.totalDocuments':
+                images + videos + files.length + count('writtenTexts'),
+            'training.totalFiles': {
+              'images': images,
+              'videos': videos,
+              'texts': files.length,
+              'others': 0,
+            },
+          });
+          return files;
+        });
+        onTextsSaved?.call(saved);
+      } else {
+        await ref.update(payload);
+      }
 
       return true;
     } catch (e) {

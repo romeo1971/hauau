@@ -2,6 +2,7 @@ import * as admin from 'firebase-admin';
 import { https } from 'firebase-functions/v1';
 import { createHash } from 'crypto';
 import {currentMusicRights} from './musicRightsDeclaration';
+import {revokedPurchase} from './mediaBuyerAccess';
 
 export const mediaFolders = {image: 'images', video: 'videos', audio: 'audios', document: 'documents'} as const;
 export type MediaType = keyof typeof mediaFolders;
@@ -72,8 +73,16 @@ export function mediaKey(parts: string[]) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-export function sourceVersion(o:{key:string;sellerId:string;mediaUrl:string;sourceCreatedAt:FirebaseFirestore.Timestamp}){
-  return mediaKey([o.key,o.sellerId,o.mediaUrl,o.sourceCreatedAt.seconds.toString(),o.sourceCreatedAt.nanoseconds.toString()]);
+// Existing rights, bundles and campaign versions include the first URL. A
+// server-only token replacement is not an edit of the underlying material.
+export function identityUrl(row:FirebaseFirestore.DocumentData) {
+  const link=row.downloadRotation;
+  return typeof row.url==='string' && link?.current===row.url && typeof link.original==='string' && link.original &&
+    link.original.split('?')[0]===row.url.split('?')[0] ? link.original : row.url;
+}
+
+export function sourceVersion(o:{key:string;sellerId:string;mediaUrl:string;sourceIdentityUrl?:string;sourceCreatedAt:FirebaseFirestore.Timestamp}){
+  return mediaKey([o.key,o.sellerId,o.sourceIdentityUrl ?? o.mediaUrl,o.sourceCreatedAt.seconds.toString(),o.sourceCreatedAt.nanoseconds.toString()]);
 }
 
 export function campaignSampleVersion(path:string,generation:string,version:string){
@@ -138,8 +147,9 @@ export function storedMediaOffer(avatar:FirebaseFirestore.DocumentSnapshot,snap:
     throw new https.HttpsError('failed-precondition', 'Incomplete stored media');
   }
   const key=mediaKey([avatarId,mediaType,snap.id]);
-  const version=sourceVersion({key,sellerId,mediaUrl:media.url,sourceCreatedAt:snap.createTime!});
-  const musicRights=currentMusicRights(media.musicRights,sellerId,version,mediaType,media.storagePath || media.url);
+  const original=identityUrl(media);
+  const version=sourceVersion({key,sellerId,mediaUrl:original,sourceCreatedAt:snap.createTime!});
+  const musicRights=currentMusicRights(media.musicRights,sellerId,version,mediaType,media.storagePath || original);
   return {
     ...(quoted??mediaPrice(media, avatar.data()?.globalPricing?.[mediaType])),
     ...releaseDetails(media),
@@ -153,7 +163,8 @@ export function storedMediaOffer(avatar:FirebaseFirestore.DocumentSnapshot,snap:
     mediaName: String(media.originalFileName || 'Media'),
     tags: Array.isArray(media.tags) ? media.tags : [],
     thumbUrl: typeof media.thumbUrl === 'string' ? media.thumbUrl : null,
-    historicalUrls: [media.trimOriginalUrl, media.trimSourceUrl, media.cropOriginalUrl, media.cropSourceUrl].filter((url): url is string => typeof url === 'string' && !!url),
+    ...(original!==media.url && {sourceIdentityUrl:original as string}),
+    historicalUrls: [original!==media.url && original,media.trimOriginalUrl, media.trimSourceUrl, media.cropOriginalUrl, media.cropSourceUrl].filter((url): url is string => typeof url === 'string' && !!url),
     key, sourceCreated: snap.createTime!.toMillis(), sourceCreatedAt:snap.createTime!,
   };
 }
@@ -183,17 +194,29 @@ export function historicalMatch(row: FirebaseFirestore.DocumentData, documentId:
 
 export async function scopedReceipt(tx: FirebaseFirestore.Transaction, purchases: FirebaseFirestore.CollectionReference,
     key: string, documentId: string, created: number | undefined, urls: string[], createdAt?: FirebaseFirestore.Timestamp) {
-  const primary = await tx.get(purchases.doc('media_' + key));
-  if (!primary.exists || created == null || historicalMatch({...primary.data(), recordedAt:primary.createTime}, documentId, created, urls, createdAt) !== false) return primary;
+  let primary = await tx.get(purchases.doc('media_' + key));
   // Keep the earlier receipt and its durable Moment. A recreated document can be purchased independently.
-  const incarnation = createdAt ? [String(createdAt.seconds), String(createdAt.nanoseconds)] : [String(created)];
-  return tx.get(purchases.doc('media_' + mediaKey([key, ...incarnation])));
+  if(primary.exists&&created!=null&&historicalMatch({...primary.data(),recordedAt:primary.createTime},documentId,created,urls,createdAt)===false){
+    const incarnation = createdAt ? [String(createdAt.seconds), String(createdAt.nanoseconds)] : [String(created)];
+    primary=await tx.get(purchases.doc('media_' + mediaKey([key, ...incarnation])));
+  }
+  if(!primary.exists||!await revokedPurchase(tx,primary.data()!,primary.id,undefined,purchases.parent?.id))return primary;
+  // A refunded canonical receipt must not hide a second, still-owned copy.
+  const copies=await tx.get(purchases.where('avatarId','==',primary.get('avatarId'))
+    .where('documentId','==',documentId).where('type','==',primary.get('type')));
+  for(const copy of copies.docs){
+    if(copy.id===primary.id||historicalMatch({...copy.data(),recordedAt:copy.createTime},documentId,created,urls,createdAt)===false)continue;
+    if(!await revokedPurchase(tx,copy.data(),copy.id,undefined,purchases.parent?.id))return copy;
+  }
+  // Deterministic new slot, preserving each historical receipt and copy.
+  return tx.get(purchases.doc('media_'+mediaKey(['repurchase',primary.id,...copies.docs.map(doc=>doc.id).sort()])));
 }
 
 export async function legacyOwnership(tx: FirebaseFirestore.Transaction,
     receipt: FirebaseFirestore.DocumentSnapshot, offer: MediaOffer, allowEditedOffer = false) {
   const row = receipt.data();
-  if (!row || row.avatarId !== offer.avatarId || row.type !== offer.mediaType) return false;
+  if (!row || row.avatarId !== offer.avatarId || row.type !== offer.mediaType ||
+      await revokedPurchase(tx,row,receipt.id,undefined,receipt.ref.parent.parent?.id)) return false;
   const identity = historicalMatch({...row, recordedAt:receipt.createTime}, offer.documentId, offer.sourceCreated,
     [offer.mediaUrl, ...(offer.historicalUrls || [])], offer.sourceCreatedAt);
   if (identity !== undefined) return identity;

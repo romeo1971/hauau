@@ -113,6 +113,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
 
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userDocSub;
   bool _pendingStripeRefresh = false;
+  bool _handledExpiredLink = false;
   bool _openingConnect = false;
 
   @override
@@ -211,9 +212,26 @@ class _UserProfileScreenState extends State<UserProfileScreen>
         _showProfilePhoto(updated.profileImageUrl);
         _loadFailed = false;
       });
+      final expiredKey = Uri.base.queryParameters['seller_link'];
       if (initial &&
+          !_handledExpiredLink &&
+          Uri.base.queryParameters['seller_return'] == 'refresh' &&
+          expiredKey != null &&
+          expiredKey.isNotEmpty &&
+          updated.stripeConnectAccountId != null &&
+          _connectionLabels['sellerAction'] == 'seller.continue') {
+        _handledExpiredLink = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (current() &&
+              _profile?.stripeConnectAccountId ==
+                  updated.stripeConnectAccountId) {
+            unawaited(_manageStripeConnect(refreshKey: expiredKey));
+          }
+        });
+      } else if (initial &&
           updated.stripeConnectAccountId != null &&
           (Uri.base.queryParameters.containsKey('seller_return') ||
+              data['sellerDisconnecting'] == true ||
               (data['stripeDirectChargeAccountId'] !=
                       updated.stripeConnectAccountId &&
                   updated.stripeConnectStatus != 'reconnect_required'))) {
@@ -253,11 +271,30 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   }
 
   Future<void> _refreshStripeStatus() async {
+    final owner = ownerLoginFor(_auth.currentUser, _auth);
+    final account = _profile?.stripeConnectAccountId;
+    if (owner == null || account == null || _profile?.uid != owner.uid) return;
     try {
       final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
-      await fns.httpsCallable('refreshSellerStatus').call();
+      await fns.httpsCallable('refreshSellerStatus').call({
+        'expectedUserId': owner.uid,
+        'expectedAccountId': account,
+      });
     } catch (e) {
-      debugPrint('refreshStripeStatus error: ${e.runtimeType}');
+      if (!mounted ||
+          ownerLoginFor(_auth.currentUser, _auth) != owner ||
+          _profile?.stripeConnectAccountId != account) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(_label('seller.statusFailed')),
+          action: SnackBarAction(
+            label: _label('avatars.refreshTooltip'),
+            onPressed: _refreshStripeStatus,
+          ),
+        ),
+      );
     }
   }
 
@@ -1304,6 +1341,19 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                           'confirmation': action,
                         });
                       }
+                    } on FirebaseFunctionsException catch (error) {
+                      if (!mounted || !current()) return;
+                      final details = error.details;
+                      final message =
+                          details is Map && details['reason'] == 'open_sales'
+                          ? loc.t('seller.openSales')
+                          : error.code == 'failed-precondition' &&
+                                error.message != null
+                          ? error.message!
+                          : loc.t('seller.statusFailed');
+                      ScaffoldMessenger.of(
+                        context,
+                      ).showSnackBar(SnackBar(content: Text(message)));
                     } catch (_) {
                       if (!mounted || !current()) return;
                       ScaffoldMessenger.of(context).showSnackBar(
@@ -1322,7 +1372,12 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           ),
           const SizedBox(height: 8),
           TextButton.icon(
-            onPressed: _profile == null ? null : _openStripeDashboard,
+            onPressed:
+                _profile == null ||
+                    _openingConnect ||
+                    _sellerProfile?['sellerDisconnecting'] == true
+                ? null
+                : _openStripeDashboard,
             icon: const Icon(Icons.open_in_new, color: Colors.white70),
             label: const Text(
               'Stripe Dashboard öffnen',
@@ -1351,7 +1406,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     }
   }
 
-  Future<void> _manageStripeConnect() async {
+  Future<void> _manageStripeConnect({String? refreshKey}) async {
     if (_openingConnect) return;
     final owner = ownerLoginFor(_auth.currentUser, _auth);
     if (owner == null || _profile?.uid != owner.uid) return;
@@ -1385,10 +1440,14 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           ? _profile?.stripeConnectAccountId
           : null;
       final needsAccount = !linked || previous != null;
+      if (refreshKey != null && needsAccount) return;
       final account = _auth.currentUser;
       if (account == null || account.uid != user.uid) return;
       final accountEmail = account.email ?? '';
       if (needsAccount && (!account.emailVerified || accountEmail.isEmpty)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(_label('seller.verifyAccountEmail'))),
+        );
         return;
       }
       if (needsAccount &&
@@ -1408,6 +1467,10 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
       final fn = fns.httpsCallable('createConnectedAccount');
       final res = await fn.call({
+        'expectedUserId': user.uid,
+        if (linked && previous == null)
+          'resumeAccount': _profile?.stripeConnectAccountId,
+        'refreshKey': ?refreshKey,
         if (needsAccount) ...{
           'email': accountEmail,
           'consent': 'stripe-email-v1',
@@ -1439,20 +1502,30 @@ class _UserProfileScreenState extends State<UserProfileScreen>
 
       // 3) Onboarding im externen Browser öffnen
       final uri = Uri.parse(url);
-      final canOpen = await canLaunchUrl(uri);
+      final canOpen =
+          uri.scheme == 'https' &&
+          uri.host.isNotEmpty &&
+          await canLaunchUrl(uri);
       if (!mounted || !current()) return;
       if (canOpen) {
         _pendingStripeRefresh = true;
-        await launchUrl(
+        final opened = await launchUrl(
           uri,
           mode: LaunchMode.externalApplication,
-          webOnlyWindowName: '_blank',
+          webOnlyWindowName: refreshKey == null ? '_blank' : '_self',
         );
+        if (!opened && current()) {
+          _pendingStripeRefresh = false;
+          if (!mounted) return;
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(_label('seller.linkFailed'))));
+        }
       } else {
         if (mounted) {
           ScaffoldMessenger.of(
             context,
-          ).showSnackBar(SnackBar(content: Text(_label('auth.errorDefault'))));
+          ).showSnackBar(SnackBar(content: Text(_label('seller.linkFailed'))));
         }
       }
     } on FirebaseFunctionsException catch (e) {

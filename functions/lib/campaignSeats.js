@@ -33,7 +33,8 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.seatError = exports.poolCollection = exports.poolKey = exports.candidatesOf = exports.seatsOf = exports.isRound = exports.initialSeat = exports.campaignGenres = exports.reservationDay = exports.sourceVersion = void 0;
+exports.seatError = exports.poolCollection = exports.poolKey = exports.candidatesOf = exports.isRound = exports.initialSeat = exports.campaignGenres = exports.campaignGenreTerms = exports.reservationDay = exports.sourceVersion = void 0;
+exports.seatsOf = seatsOf;
 exports.capacity = capacity;
 exports.randomPreset = randomPreset;
 exports.mySeat = mySeat;
@@ -43,6 +44,7 @@ exports.ownerQuote = ownerQuote;
 exports.invitationMedia = invitationMedia;
 exports.occupyPositions = occupyPositions;
 exports.confirmedLineup = confirmedLineup;
+exports.invitationRecipients = invitationRecipients;
 exports.writeSeats = writeSeats;
 exports.updatePoolChoice = updatePoolChoice;
 const admin = __importStar(require("firebase-admin"));
@@ -51,13 +53,55 @@ const https_1 = require("firebase-functions/v2/https");
 const mediaPricing_1 = require("./mediaPricing");
 Object.defineProperty(exports, "sourceVersion", { enumerable: true, get: function () { return mediaPricing_1.sourceVersion; } });
 exports.reservationDay = 24 * 60 * 60 * 1000;
-exports.campaignGenres = ['pop', 'hiphop', 'electronic', 'rock', 'jazz', 'classical'];
+// Stable IDs are persisted on requests, seats and future-round candidates.
+// Keep this set within one Firestore "in" query for the complete pool.
+exports.campaignGenreTerms = {
+    pop: ['pop', 'synthpop', 'kpop', 'k pop'],
+    hiphop: ['hip hop', 'hiphop', 'rap', 'trap'],
+    electronic: ['elektro', 'electro', 'elektronik', 'electronic', 'electronica', 'edm', 'techno'],
+    rock: ['rock', 'indie', 'alternative', 'hardrock'],
+    jazz: ['jazz', 'soul', 'swing'],
+    classical: ['klassik', 'classical', 'orchestra', 'orchester', 'kammermusik', 'symphony', 'sinfonie'],
+    schlager: ['schlager', 'partyschlager'], disco: ['disco', 'nu disco', 'italodisco'],
+    dance: ['dance', 'eurodance', 'dancepop'], house: ['house', 'deep house', 'tech house'],
+    techno: ['techno', 'hardtechno'], trance: ['trance', 'psytrance'],
+    drumandbass: ['drum and bass', 'drum bass', 'drum n bass', 'dnb', 'drumandbass'],
+    metal: ['metal', 'heavy metal', 'metalcore'], punk: ['punk', 'punkrock'],
+    blues: ['blues'], country: ['country', 'americana'], reggae: ['reggae', 'dub'],
+    reggaeton: ['reggaeton'], latin: ['latin', 'latino', 'salsa', 'bachata', 'merengue'],
+    afrobeat: ['afrobeat', 'afrobeats', 'afro beat'], rnb: ['rnb', 'r b', 'rhythm and blues'],
+    funk: ['funk'], gospel: ['gospel'], folk: ['folk', 'folklore'],
+    ambient: ['ambient', 'soundscape'], soundtrack: ['filmmusik', 'film score', 'soundtrack', 'ost'],
+    other: [],
+};
+exports.campaignGenres = Object.keys(exports.campaignGenreTerms);
 const initialSeat = (uid) => ({ uid, state: 'invited', until: 0, sequence: 0, nextRound: false });
 exports.initialSeat = initialSeat;
 const isRound = (c) => Number.isInteger(c.get('seatLimit'));
 exports.isRound = isRound;
-const seatsOf = (c) => c.get('seats').map(s => ({ ...s }));
-exports.seatsOf = seatsOf;
+function seatsOf(c, now = Date.now()) {
+    var _a;
+    const seats = c.get('seats').map(s => ({ ...s }));
+    // The FIFO successor was fixed before the deadline. Invitations and
+    // checkout can therefore use the entire day even before the next cron run.
+    const deadline = c.get('deadline');
+    if (c.get('status') === 'recruiting' && c.get('paid') && c.get('positioned') &&
+        deadline + exports.reservationDay === c.get('start') && now >= deadline) {
+        for (const seat of seats) {
+            const plan = seat.onDeadline;
+            if (seat.state !== 'waiting' || !plan || plan.at !== deadline)
+                continue;
+            const owner = (_a = (0, exports.candidatesOf)(c).find(item => { var _a; return (_a = item.positions) === null || _a === void 0 ? void 0 : _a.includes(plan.position); })) === null || _a === void 0 ? void 0 : _a.ownerId;
+            if (!seats.some(s => s.uid === owner && s.state === 'invited') ||
+                seats.some(s => { var _a; return ['reserved', 'paid'].includes(s.state) && ((_a = s.positions) === null || _a === void 0 ? void 0 : _a.includes(plan.position)); }))
+                continue;
+            seat.state = 'reserved';
+            seat.positions = [plan.position];
+            seat.until = deadline + exports.reservationDay;
+        }
+    }
+    return seats;
+}
 const candidatesOf = (c) => c.get('candidates');
 exports.candidatesOf = candidatesOf;
 const poolKey = (campaign, uid) => (0, mediaPricing_1.mediaKey)([campaign, uid]);
@@ -76,7 +120,7 @@ function randomPreset(genre) {
         throw (0, exports.seatError)('Musikstil auswählen.');
     return genre + '-' + ['sleeve', 'poster', 'notes'][(0, crypto_1.randomInt)(3)];
 }
-function mySeat(c, uid) { return (0, exports.seatsOf)(c).find(s => s.uid === uid); }
+function mySeat(c, uid) { return seatsOf(c).find(s => s.uid === uid); }
 function occupy(seats, limit, now, paid, start) {
     let free = limit - seats.filter(s => s.state === 'paid' || s.state === 'reserved').length;
     for (const s of seats.filter(s => s.state === 'waiting').sort((a, b) => a.sequence - b.sequence)) {
@@ -123,6 +167,7 @@ function occupyPositions(seats, items, limit, now, paid, start, deadline) {
     if (now >= start || (paid && now + exports.reservationDay > start))
         return;
     const free = new Set(Array.from({ length: limit }, (_, n) => n + 1));
+    const unanswered = [];
     const proposals = (uid) => items.filter(i => i.ownerId === uid).flatMap(i => i.positions || []);
     for (const seat of seats) {
         if (seat.state === 'paid' || seat.state === 'reserved') {
@@ -130,16 +175,24 @@ function occupyPositions(seats, items, limit, now, paid, start, deadline) {
                 free.delete(n);
         }
         else if (seat.state === 'waiting' || (seat.state === 'invited' && now < deadline)) {
-            for (const n of proposals(seat.uid))
+            for (const n of proposals(seat.uid)) {
                 free.delete(n);
+                if (seat.state === 'invited' && paid && deadline + exports.reservationDay === start)
+                    unanswered.push(n);
+            }
         }
     }
+    unanswered.sort((a, b) => a - b);
     for (const seat of seats.filter(s => s.state === 'waiting').sort((a, b) => a.sequence - b.sequence)) {
         const assigned = proposals(seat.uid);
         if (!assigned.length) {
             const next = free.values().next();
-            if (next.done)
+            if (next.done) {
+                const position = unanswered.shift();
+                if (position !== undefined)
+                    seat.onDeadline = { at: deadline, position };
                 continue;
+            }
             assigned.push(next.value);
             free.delete(next.value);
         }
@@ -172,10 +225,31 @@ function writePool(tx, c, seat) {
             interested: seat.nextRound, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
     }
 }
+// Only a confirmed erasure removes someone from an existing waitlist. A
+// short-lived deletion reservation may still be cancelled by the applicant.
+async function invitationRecipients(tx, db, owners) {
+    const ids = [...new Set(owners)];
+    const jobs = ids.length ? await tx.getAll(...ids.map(uid => db.collection('accountErasures').doc(uid)), { fieldMask: ['phase'] }) : [];
+    return new Set(ids.filter((_, i) => !jobs[i].exists));
+}
 // One transaction owns availability, inbox updates, pool membership and the public lineup.
-function writeSeats(tx, c, seats, now, close = false) {
-    const limit = capacity(c.get('seatLimit')), items = (0, exports.candidatesOf)(c), was = (0, exports.seatsOf)(c);
+function writeSeats(tx, c, seats, now, recipients, close = false) {
+    const limit = capacity(c.get('seatLimit')), items = (0, exports.candidatesOf)(c), was = c.get('seats');
     const positioned = c.get('positioned') === true;
+    // An erased applicant cannot move off the waitlist into a new reservation.
+    // Keep paid seats and outstanding reservations for payment reconciliation.
+    for (const seat of seats) {
+        // Recompute on every pre-deadline answer. A deleted standby owner
+        // cannot acquire a new seat from a provisional assignment.
+        if (seat.onDeadline && seat.state === 'reserved' && !recipients.has(seat.uid)) {
+            seat.state = 'expired';
+            seat.until = 0;
+            delete seat.positions;
+        }
+        delete seat.onDeadline;
+        if (!recipients.has(seat.uid) && ['invited', 'waiting'].includes(seat.state))
+            seat.state = 'expired';
+    }
     if (positioned)
         occupyPositions(seats, items, limit, now, c.get('paid'), c.get('start'), c.get('deadline'));
     else
@@ -185,6 +259,8 @@ function writeSeats(tx, c, seats, now, close = false) {
     const creatorOrder = !!c.get('creatorLandingId');
     const filled = lineup.length === limit, closed = !filled && close && (creatorOrder || now >= c.get('start')) && !seats.some(s => s.state === 'reserved');
     for (const s of creatorOrder ? [] : seats) {
+        if (!recipients.has(s.uid))
+            continue;
         if ((filled || closed) && s.state !== 'declined' && s.state !== 'paid') {
             s.state = 'pool';
             s.until = 0;
@@ -224,7 +300,7 @@ async function updatePoolChoice(uid, c, tx, interested) {
     const available = rows.filter(row => row.exists && row.get('availableGenre'));
     if (!available.length)
         throw (0, exports.seatError)('Diese Vormerkung wurde bereits für eine weitere Einladung verwendet.');
-    const seats = (0, exports.seatsOf)(c), s = seats.find(v => v.uid === uid);
+    const seats = seatsOf(c), s = seats.find(v => v.uid === uid);
     if (!s || s.state !== 'pool')
         throw (0, exports.seatError)('Kein verfügbarer Poolplatz.');
     s.nextRound = interested;

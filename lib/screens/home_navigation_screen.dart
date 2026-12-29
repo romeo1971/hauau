@@ -26,6 +26,7 @@ import '../theme/app_theme.dart';
 import '../widgets/purchase_success_dialog.dart';
 import '../widgets/first_avatar_intro.dart';
 import '../widgets/prepared_answers.dart' deferred as file_faq;
+import 'media_gallery_screen.dart' deferred as gallery_upload;
 import '../widgets/app_drawer.dart';
 import '../widgets/home_tab_bar.dart';
 import '../widgets/vertical_media_feed.dart' show HomePreviewInput;
@@ -388,6 +389,12 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       _toolPages[_creator] = localized;
       _toolLocations[_creator] = localized;
     }
+    final offers = _toolPages[_offers];
+    if (!admin && offers != null) {
+      final localized = _localizedOwnerPage(offers);
+      _toolPages[_offers] = localized;
+      _toolLocations[_offers] = localized;
+    }
     setState(() {
       _checkingRole = false;
       _adminEntry = admin;
@@ -638,8 +645,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       page.path == '/creator-landing.html' ? _creator : _offers;
 
   Uri _localizedOwnerPage(Uri page) {
-    if (page.path != '/creator-landing.html' ||
-        page.queryParameters.containsKey('lang')) {
+    if (page.queryParameters.containsKey('lang')) {
       return page;
     }
     return page.replace(
@@ -961,6 +967,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       }
       await openAdminPage(
         owner,
+        language: context.read<LocalizationService>().activeCode,
         verifyEmail: _auth.currentUser?.emailVerified == false,
       );
     } finally {
@@ -1245,6 +1252,14 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         !showOwner &&
         !onboarding.hasError &&
         onboarding.data == false;
+    final adminReturn = canReturnToAdmin ? returnToAdmin : null;
+    final adminIntro = showFirstAvatarIntro && adminReturn != null;
+    final navigation = HomeTabBar(
+      selected: _currentIndex,
+      onSelect: _selectTab,
+      onAdmin: adminReturn,
+      adminIntro: adminIntro,
+    );
     return Scaffold(
       backgroundColor: Colors.black,
       drawer: showFirstAvatarIntro ? const AppDrawer() : null,
@@ -1255,6 +1270,8 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
               previewMemberTab ||
               showOwner ||
               preparingTab ||
+              // Keep visited tabs mounted but paused behind the admin intro.
+              (adminIntro && _visitedTabs.isNotEmpty) ||
               (authenticated &&
                   (_visitedTabs.contains(_profile) || _toolPages.isNotEmpty)))
             Visibility(
@@ -1297,7 +1314,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                       _OwnerTool(
                         key: ValueKey((owner, page)),
                         page: page,
-                        active: currentRoute && _currentIndex == index,
+                        selected: _currentIndex == index,
                         onOpen: openOwnerTool,
                         onHeaderReady: (open) =>
                             _finishStartupSection(index, open),
@@ -1390,12 +1407,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
           ? (_currentIndex == 0 && _activeChatAvatarId == null && showTabs
                 ? CircleNavigation(
                     avatar: _circleAvatar,
-                    navigation: HomeTabBar(
-                      selected: _currentIndex,
-                      onSelect: _selectTab,
-                    ),
+                    navigation: navigation,
                   )
-                : HomeTabBar(selected: _currentIndex, onSelect: _selectTab))
+                : navigation)
           : null,
     );
   }
@@ -1461,13 +1475,13 @@ class _OwnerTool extends StatefulWidget {
   const _OwnerTool({
     super.key,
     required this.page,
-    required this.active,
+    required this.selected,
     required this.onOpen,
     required this.onLocation,
     required this.onHeaderReady,
   });
   final Uri page;
-  final bool active;
+  final bool selected;
   final ValueChanged<VoidCallback> onHeaderReady;
   final ValueChanged<Uri> onOpen, onLocation;
   @override
@@ -1477,6 +1491,74 @@ class _OwnerTool extends StatefulWidget {
 class _OwnerToolState extends State<_OwnerTool> {
   final _scaffold = GlobalKey<ScaffoldState>();
   bool _drawerOpen = false;
+  bool _mediaDialogOpen = false;
+  bool get _inFront =>
+      widget.selected && ModalRoute.isCurrentOf(context) == true;
+
+  Future<List<Map<String, String>>> _openMediaDialog(
+    Map<String, String> item, {
+    required bool upload,
+  }) async {
+    final owner = currentOwnerLogin();
+    if (owner == null ||
+        owner.uid != item['uid'] ||
+        _mediaDialogOpen ||
+        !_inFront ||
+        _drawerOpen) {
+      return const [];
+    }
+    setState(() => _mediaDialogOpen = true);
+    try {
+      if (upload) {
+        await gallery_upload.loadLibrary();
+      } else {
+        await file_faq.loadLibrary();
+      }
+      if (!mounted ||
+          !_inFront ||
+          _drawerOpen ||
+          currentOwnerLogin() != owner) {
+        return const [];
+      }
+      if (upload) {
+        final saved = await gallery_upload.showGalleryUpload(
+          context,
+          avatarId: item['avatarId']!,
+          uid: owner.uid,
+        );
+        return mounted && currentOwnerLogin() == owner ? saved : const [];
+      }
+      await file_faq.showFileFaqEditor(
+        context,
+        avatarId: item['avatarId']!,
+        fileName: item['name']!,
+        fileVersion: item['version']!,
+        preview: item['preview'] == null
+            ? null
+            : NetworkImage(item['preview']!),
+        scope: {
+          for (final key in ['mediaId', 'documentId', 'mediaType'])
+            key: item[key]!,
+        },
+      );
+      return const [];
+    } catch (_) {
+      if (!upload) rethrow;
+      if (mounted && _inFront && currentOwnerLogin() == owner) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.read<LocalizationService>().t('errorUploadFailed'),
+            ),
+          ),
+        );
+      }
+      return const [];
+    } finally {
+      if (mounted) setState(() => _mediaDialogOpen = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
     key: _scaffold,
@@ -1484,35 +1566,18 @@ class _OwnerToolState extends State<_OwnerTool> {
     onDrawerChanged: (open) => setState(() => _drawerOpen = open),
     body: web.OwnerToolFrame(
       page: widget.page,
-      active: widget.active,
-      interactive: !_drawerOpen,
+      // Media dialogs cover the current route. Keep its HTML backdrop and
+      // WebKit layer positioning in place, but route input to the sheet only.
+      active: _inFront || (widget.selected && _mediaDialogOpen),
+      interactive: !_drawerOpen && !_mediaDialogOpen,
       onHeaderReady: () =>
           widget.onHeaderReady(() => _scaffold.currentState?.openDrawer()),
       onMenu: () => _scaffold.currentState?.openDrawer(),
       onOpen: widget.onOpen,
       onLocation: widget.onLocation,
+      onMediaUpload: (item) => _openMediaDialog(item, upload: true),
       onFileFaq: (item) async {
-        final uid = FirebaseAuth.instance.currentUser?.uid;
-        if (uid == null || uid != item['uid']) return;
-        await file_faq.loadLibrary();
-        if (!context.mounted ||
-            !widget.active ||
-            FirebaseAuth.instance.currentUser?.uid != uid) {
-          return;
-        }
-        await file_faq.showFileFaqEditor(
-          context,
-          avatarId: item['avatarId']!,
-          fileName: item['name']!,
-          fileVersion: item['version']!,
-          preview: item['preview'] == null
-              ? null
-              : NetworkImage(item['preview']!),
-          scope: {
-            for (final key in ['mediaId', 'documentId', 'mediaType'])
-              key: item[key]!,
-          },
-        );
+        await _openMediaDialog(item, upload: false);
       },
     ),
   );

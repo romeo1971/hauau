@@ -64,7 +64,18 @@ test('paid invoice, independent file recovery and scoped library counters', {
     assert.equal(resolved.invoiceNumber,'historical-number');
     assert.deepEqual((await legacyPdf.download())[0],pdfBody);
     assert.equal((await legacyPdf.getMetadata())[0].generation,legacyGeneration);
-    assert.ok((await bucket.file('invoices/' + user.id + '/historical-number.xml').exists())[0]);
+    assert.equal(resolved.status,'historical_pdf_only');
+    assert.equal(resolved.invoiceXmlPath,undefined);
+    assert.equal((await legacy.get()).get('invoiceBasis'),undefined);
+    const legacyXml = bucket.file('invoices/' + user.id + '/historical-number.xml');
+    assert.equal((await legacyXml.exists())[0],false);
+    await legacyXml.save(xmlBody);
+    assert.equal((await ensurePurchaseInvoice(user.id,legacy.id)).invoiceXmlPath,undefined);
+    assert.deepEqual((await legacyXml.download())[0],xmlBody);
+    const missing = user.collection('transactions').doc('missing-original');
+    await missing.set({type:'credit_purchase',status:'completed',credits:50,amount:525,invoiceNumber:'missing'});
+    await assert.rejects(ensurePurchaseInvoice(user.id,missing.id),error=>error.code==='failed-precondition');
+    assert.equal((await missing.get()).get('invoiceBasis'),undefined);
 
     // A media PDF embeds only the copy addressed by this particular purchase.
     const {invoicePreviewPath} = require('../lib/mediaMoment');

@@ -14,12 +14,15 @@ export '../models/user_profile.dart' show sellerFeeVersion;
 class MediaRights {
   final String uid, locale, text;
   final bool paid, explicitContent;
+  // Applies only to this confirmed upload, never to later tag updates.
+  final bool allowImageAnalysis;
   const MediaRights.confirmed(
     this.uid,
     this.locale,
     this.text,
     this.paid, {
     this.explicitContent = false,
+    this.allowImageAnalysis = false,
   });
   static const version = 'media-rights-v1';
   static const statement =
@@ -115,6 +118,7 @@ class MediaRights {
     required bool paid,
     String? confirmedSellerUid,
     bool forUpload = false,
+    bool offerImageAnalysis = false,
     AnimationStyle? animationStyle,
   }) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
@@ -128,7 +132,7 @@ class MediaRights {
     final loc = context.read<LocalizationService>();
     final message = loc.t('seller.mediaRights');
     final language = loc.activeCode;
-    bool checked = false, explicitContent = false;
+    bool checked = false, explicitContent = false, allowAnalysis = false;
     final accepted = await showDialog<bool>(
       context: context,
       animationStyle: animationStyle,
@@ -155,6 +159,13 @@ class MediaRights {
                   title: Text(message),
                   onChanged: (v) => refresh(() => checked = v == true),
                 ),
+                if (offerImageAnalysis)
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: allowAnalysis,
+                    title: Text(loc.t('gallery.analyzeImage')),
+                    onChanged: (v) => refresh(() => allowAnalysis = v == true),
+                  ),
               ],
             ),
           ),
@@ -178,6 +189,7 @@ class MediaRights {
             message,
             paid,
             explicitContent: explicitContent,
+            allowImageAnalysis: offerImageAnalysis && allowAnalysis,
           )
         : null;
   }

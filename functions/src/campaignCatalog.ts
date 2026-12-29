@@ -1,8 +1,9 @@
 import * as admin from 'firebase-admin';
 import {HttpsError} from 'firebase-functions/v2/https';
+import {accountDeletionPending} from './stripeAccountOwner';
 import {isLiveAvatar} from './avatarPublication';
 import {sourceVersion} from './campaignSeats';
-import {mediaKey,mediaFolders, MediaType, validMediaId} from './mediaPricing';
+import {identityUrl,mediaKey,mediaFolders, MediaType, validMediaId} from './mediaPricing';
 
 const rootEmail = 'struppilog@gmail.com';
 const roles = () => admin.firestore().collection('campaignAdmins');
@@ -11,12 +12,19 @@ export function isPrincipalAddress(email: string | undefined) {
   return email?.toLowerCase() === rootEmail;
 }
 
-export async function campaignRole(uid: string) {
+export async function requirePrincipal(tx:FirebaseFirestore.Transaction,uid:string) {
+  if(!uid || await accountDeletionPending(tx,uid) || await campaignRole(uid,tx)!=='principal')
+    throw new HttpsError('permission-denied','principal-required');
+}
+
+export async function campaignRole(uid: string, tx?: FirebaseFirestore.Transaction) {
   const user = await admin.auth().getUser(uid);
   if (user.disabled || !user.emailVerified) return 'none';
   if (isPrincipalAddress(user.email)) {
     const binding = admin.firestore().doc('campaignSettings/principal');
-    const isRoot = await binding.firestore.runTransaction(async tx => {
+    // A recheck inside a write must read the existing binding in that
+    // transaction. Only the normal entry point can establish a new one.
+    const isRoot = tx ? (await tx.get(binding)).get('uid')===uid : await binding.firestore.runTransaction(async tx => {
       const saved = await tx.get(binding);
       if (saved.exists) return saved.get('uid') === uid;
       tx.create(binding, {uid});
@@ -24,7 +32,8 @@ export async function campaignRole(uid: string) {
     });
     if (isRoot) return 'principal';
   }
-  return (await roles().doc(uid).get()).exists ? 'admin' : 'none';
+  const role=roles().doc(uid);
+  return (tx ? await tx.get(role) : await role.get()).exists ? 'admin' : 'none';
 }
 
 export async function appointAdmin(uid: string, email: unknown) {
@@ -32,7 +41,12 @@ export async function appointAdmin(uid: string, email: unknown) {
   if (typeof email !== 'string' || !email.trim()) throw new HttpsError('invalid-argument','Email required.');
   const user = await admin.auth().getUserByEmail(email.trim());
   if (!user.emailVerified || user.disabled) throw new HttpsError('failed-precondition','Verified account required.');
-  await roles().doc(user.uid).set({appointedBy:uid, email:user.email, appointedAt:admin.firestore.FieldValue.serverTimestamp()});
+  const role=roles().doc(user.uid);
+  await role.firestore.runTransaction(async tx=>{
+    await requirePrincipal(tx,uid);
+    if(await accountDeletionPending(tx,user.uid))throw new HttpsError('failed-precondition','Account unavailable.');
+    tx.set(role,{appointedBy:uid,email:user.email,appointedAt:admin.firestore.FieldValue.serverTimestamp()});
+  });
   return {ok:true};
 }
 
@@ -69,7 +83,7 @@ export async function catalogPage(input: any) {
     const words = [title,owner,category,kind,...tags].join(' ').toLocaleLowerCase();
     if (!search.every(word=>words.includes(word)) || (tag && ![category,...tags].some(t=>t.toLocaleLowerCase()===tag))) return [];
     return [{avatarId:a.id, mediaId:d.get('id') || d.id, documentId:d.id, mediaType:kind, name:title, owner, ownerId:a.get('userId'), tags,category,
-      version:sourceVersion({key:mediaKey([a.id,kind,d.id]),sellerId:a.get('userId'),mediaUrl:d.get('url'),sourceCreatedAt:d.createTime})}];
+      version:sourceVersion({key:mediaKey([a.id,kind,d.id]),sellerId:a.get('userId'),mediaUrl:identityUrl(d.data()),sourceCreatedAt:d.createTime})}];
   });
   const next = page.size===80 ? {group:index,after:page.docs[79].ref.path} : index+1<selected.length ? {group:index+1} : null;
   return {items,next};

@@ -66,7 +66,7 @@ async function registerVideo(video) {
                 tx.delete(work);
             return;
         }
-        const version = (0, campaignSeats_1.sourceVersion)({ key, sellerId, mediaUrl: url, sourceCreatedAt: media.createTime });
+        const version = (0, campaignSeats_1.sourceVersion)({ key, sellerId, mediaUrl: (0, mediaPricing_1.identityUrl)(media.data()), sourceCreatedAt: media.createTime });
         if (previous.get('format') === 2 && previous.get('version') === version && previous.get('mediaId') === mediaId)
             return;
         const sourceKey = (0, mediaPricing_1.mediaKey)([path]);

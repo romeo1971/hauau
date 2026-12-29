@@ -1,11 +1,16 @@
 // Firebase discovery needs the complete export tree. In the dedicated
 // callable containers, skip unrelated AI, payment and media registrations.
 const target = process.env.FUNCTION_TARGET;
-if (target === 'moderateAvatar' || target === 'avatarAccess' || target === 'ghostAvatarShare' ||
+if (target === 'avatarSharePage' || target === 'prepareAvatarShareImage' ||
+    target === 'moderateAvatar' || target === 'avatarAccess' || target === 'ghostAvatarShare' ||
     target === 'extractVideoFrameAtPosition') {
   const admin: typeof import('firebase-admin') = require('firebase-admin');
   if (!admin.apps.length) admin.initializeApp();
-  if (target === 'moderateAvatar') {
+  if (target === 'avatarSharePage') {
+    exports.avatarSharePage = require('./avatarSharePage').avatarSharePage;
+  } else if (target === 'prepareAvatarShareImage') {
+    exports.prepareAvatarShareImage = require('./avatarShareImage').prepareAvatarShareImage;
+  } else if (target === 'moderateAvatar') {
     exports.moderateAvatar = require('./avatarModeration').moderateAvatar;
   } else if (target === 'ghostAvatarShare') {
     exports.ghostAvatarShare = require('./ghostAvatarShare').ghostAvatarShare;

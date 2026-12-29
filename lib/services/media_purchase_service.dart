@@ -8,6 +8,8 @@ import 'package:flutter/foundation.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import '../models/media_models.dart';
 import 'localization_service.dart';
+import 'media_checkout_return.dart';
+import 'moments_service.dart';
 import '../models/media_money.dart';
 import '../web/web_helpers.dart' as web;
 
@@ -25,6 +27,7 @@ sealed class TimelineOffer {
 typedef MediaBasketStatus = ({
   String state,
   String? reason,
+  String? refundStatus,
   List<int> paidItems,
 });
 
@@ -130,11 +133,17 @@ class MediaCardPaymentIssue implements Exception {
   const MediaCardPaymentIssue.licenseUnavailable()
     : label = 'mediaTariff.saleUnavailable';
   final String label;
+  bool get refundPending => label == 'creatorAd.refundPending';
 
   factory MediaCardPaymentIssue.refund(String? status) =>
       MediaCardPaymentIssue._(switch (status) {
-        'refunded' => 'creatorAd.refunded',
-        'pending' || 'refund_pending' => 'creatorAd.refundPending',
+        'succeeded' ||
+        'refunded' ||
+        'duplicate_refunded' => 'creatorAd.refunded',
+        'requires_action' ||
+        'pending' ||
+        'refund_pending' ||
+        'duplicate_refund_pending' => 'creatorAd.refundPending',
         _ => 'creatorAd.refundReview',
       });
 
@@ -147,7 +156,15 @@ class MediaCardPaymentIssue implements Exception {
         receipt?['status'] == 'seller_tax_review') {
       return const MediaCardPaymentIssue.licenseUnavailable();
     }
-    if (receipt?['type'] == 'media_purchase_refund') {
+    if (receipt?['type'] == 'media_purchase_refund' ||
+        receipt?['type'] == 'media_purchase_duplicate') {
+      if (receipt?['refundStatus'] == 'requires_action' &&
+          const {
+            'refund_review',
+            'duplicate_review',
+          }.contains(receipt?['status'])) {
+        return MediaCardPaymentIssue.refund('requires_action');
+      }
       return MediaCardPaymentIssue.refund(receipt?['status'] as String?);
     }
     return null;
@@ -236,6 +253,9 @@ String mediaPurchaseError(Object error, LocalizationService localization) {
     }
     if (details is Map && details['reason'] == 'seller_changed') {
       return localization.t('seller.offerChanged');
+    }
+    if (details is Map && details['reason'] == 'credit_sale_unavailable') {
+      return localization.t('campaignShop.creditsUnavailable');
     }
   }
   return error.toString();
@@ -445,7 +465,10 @@ class MediaPurchaseService {
     if (FirebaseAuth.instance.currentUser?.uid != buyer) {
       throw StateError('Checkout session changed');
     }
-    final result = await _startOrder(key, requestId, payload);
+    final result = await _startOrder(key, requestId, {
+      ...payload,
+      'expectedBuyer': buyer,
+    });
     final data = result.data as Map;
     if (FirebaseAuth.instance.currentUser?.uid != buyer ||
         card && data['quotedTotal'] != total ||
@@ -580,6 +603,7 @@ class MediaPurchaseService {
     }
     final result = await _startOrder(key, request, {
       'action': 'startAvatarCart',
+      'expectedBuyer': buyer,
       'method': 'credits',
       'items': lines,
       'expectedTotal': credits,
@@ -635,6 +659,9 @@ class MediaPurchaseService {
     final response = await _startOrder(key, request, {
       'action': 'basketStart',
       'source': 'avatars',
+      'expectedBuyer': FirebaseAuth.instance.currentUser?.isAnonymous == true
+          ? null
+          : uid,
       'items': lines,
       'expectedTotals': _basketTotals(lines),
       'quoteId': quote.id,
@@ -657,8 +684,15 @@ class MediaPurchaseService {
                 const {'127.0.0.1', 'localhost', '::1'}.contains(page.host))) {
       throw const FormatException('Invalid basket page');
     }
-    if (data['state'] == 'paid' || data['state'] == 'expired') {
+    Future<void> finishAttempt() async {
       await _forgetAttempt(key, request);
+      await _forgetAttempt('$key.resume', token);
+    }
+
+    if (data['state'] == 'paid' ||
+        data['state'] == 'expired' ||
+        (data['state'] == 'review' && data['refundStatus'] == 'succeeded')) {
+      await finishAttempt();
     }
     return (
       id: basket,
@@ -666,9 +700,10 @@ class MediaPurchaseService {
       status: (
         state: data['state'] as String,
         reason: data['reason'] as String?,
+        refundStatus: data['refundStatus'] as String?,
         paidItems: List<int>.from(data['paidItemIndexes'] as List),
       ),
-      finishAttempt: () => _forgetAttempt(key, request),
+      finishAttempt: finishAttempt,
       page: page,
     );
   }
@@ -686,6 +721,7 @@ class MediaPurchaseService {
     return (
       state: response.data['state'] as String,
       reason: response.data['reason'] as String?,
+      refundStatus: response.data['refundStatus'] as String?,
       paidItems: List<int>.from(response.data['paidItemIndexes'] as List),
     );
   }
@@ -704,7 +740,10 @@ class MediaPurchaseService {
           .call({...payload, 'requestId': requestId});
     } on FirebaseFunctionsException catch (error) {
       if (error.details is Map &&
-          error.details['reason'] == 'checkout_expired') {
+          const {
+            'checkout_expired',
+            'credit_sale_unavailable',
+          }.contains(error.details['reason'])) {
         await _forgetAttempt(key, requestId);
       }
       rethrow;
@@ -788,6 +827,7 @@ class MediaPurchaseService {
           FirebaseAuth.instance.currentUser?.uid != userId) {
         return null;
       }
+      MomentsService.notifyDelivery(row, avatarId: media.avatarId);
       return (
         downloadUrl: (row['downloadPage'] ?? row['downloadUrl']) as String,
         transactionId: row['transactionId'] as String?,
@@ -795,7 +835,10 @@ class MediaPurchaseService {
     } catch (error) {
       if (error is FirebaseFunctionsException &&
           error.details is Map &&
-          error.details['reason'] == 'seller_changed') {
+          const {
+            'seller_changed',
+            'credit_sale_unavailable',
+          }.contains(error.details['reason'])) {
         rethrow;
       }
       debugPrint('Media purchase failed: ${error.runtimeType}');
@@ -829,7 +872,13 @@ class MediaPurchaseService {
           ..._offer(media, occurrence),
           ..._consent(occurrence, immediateDelivery),
           'amount': cents,
+          if (kIsWeb) 'origin': Uri.base.origin,
         });
+    if (FirebaseAuth.instance.currentUser?.uid != userId) return null;
+    await MediaCheckoutReturn.bindBuyer(
+      result.data['sessionId'] as String,
+      userId,
+    );
     if (FirebaseAuth.instance.currentUser?.uid != userId) return null;
     return (
       url: result.data['url'] as String?,
@@ -838,7 +887,10 @@ class MediaPurchaseService {
     );
   }
 
-  Future<bool> cancelCheckout(String orderKey, String sessionId) async {
+  Future<bool> closeCheckoutAndCheckForReceipt(
+    String orderKey,
+    String sessionId,
+  ) async {
     final result = await _functions.httpsCallable('cancelMediaCheckout').call({
       'orderKey': orderKey,
       'sessionId': sessionId,
@@ -849,7 +901,7 @@ class MediaPurchaseService {
     if (result.data['reason'] == 'seller_tax_review') {
       throw const MediaCardPaymentIssue.licenseUnavailable();
     }
-    return result.data['paid'] == true;
+    return result.data['paid'] == true || result.data['duplicate'] == true;
   }
 
   Future<Map<String, dynamic>> stripeReceipt(
@@ -859,15 +911,34 @@ class MediaPurchaseService {
     final receipt = await stripeReceipts(
       userId,
       sessionId,
+      includePendingRefund: true,
     ).timeout(const Duration(seconds: 45)).first;
     final issue = MediaCardPaymentIssue.fromReceipt(receipt);
     if (issue != null) throw issue;
     return receipt;
   }
 
-  Stream<Map<String, dynamic>> stripeReceipts(String userId, String sessionId) {
+  // Interactive checkouts can report a pending refund immediately. Background
+  // listeners must wait for the outcome before consuming the saved return.
+  Stream<Map<String, dynamic>> stripeReceipts(
+    String userId,
+    String sessionId, {
+    bool includePendingRefund = false,
+    void Function(Map<String, dynamic>)? onPendingRefund,
+  }) async* {
+    final allowed = await MediaCheckoutReturn.canObserve(
+      sessionId,
+      userId,
+      () async {
+        final result = await _functions
+            .httpsCallable('verifyMediaCheckoutReturn')
+            .call({'sessionId': sessionId, 'expectedBuyerId': userId});
+        return result.data['owned'] == true;
+      },
+    );
+    if (!allowed || FirebaseAuth.instance.currentUser?.uid != userId) return;
     final buyer = _firestore.collection('users').doc(userId);
-    return buyer
+    yield* buyer
         .collection('transactions')
         .doc(sessionId)
         .snapshots()
@@ -879,6 +950,14 @@ class MediaPurchaseService {
                   s.data()?['type'] == 'media_purchase' &&
                       s.data()?['status'] == 'completed'),
         )
+        .where((s) {
+          if (MediaCardPaymentIssue.fromReceipt(s.data())?.refundPending !=
+              true) {
+            return true;
+          }
+          onPendingRefund?.call(s.data()!);
+          return includePendingRefund;
+        })
         .take(1)
         .asyncExpand((txn) {
           if (MediaCardPaymentIssue.fromReceipt(txn.data()) != null) {
@@ -888,17 +967,67 @@ class MediaPurchaseService {
               .collection('moments')
               .doc(sessionId)
               .snapshots()
-              .where((s) => s.exists && s.data()?['copyPending'] != true)
-              .map(
-                (s) => {
+              .where((s) {
+                final moment = s.data();
+                return FirebaseAuth.instance.currentUser?.uid == userId &&
+                    moment != null &&
+                    moment['copyPending'] != true &&
+                    (moment['userId'] == null || moment['userId'] == userId) &&
+                    (moment['receiptId'] == null ||
+                        txn.data()?['receiptId'] == null ||
+                        moment['receiptId'] == txn.data()?['receiptId']);
+              })
+              .map((s) {
+                MomentsService.notifyPurchase(
+                  s.id,
+                  avatarId: s.data()?['avatarId'] as String?,
+                );
+                return {
                   ...txn.data()!,
                   'downloadUrl':
                       s.data()?['downloadPage'] ??
                       s.data()?['storedUrl'] ??
                       txn.data()?['mediaUrl'],
-                },
-              )
+                };
+              })
               .take(1);
         });
+  }
+}
+
+// Direct checkout, chat and cancellation can race HOME for the same return.
+// Consume only a matching receipt. A timeout leaves the return recoverable.
+extension MediaReceiptReturn on MediaPurchaseService {
+  Future<Map<String, dynamic>?> claimStripeReceipt(
+    String userId,
+    String sessionId, {
+    required bool Function() current,
+  }) async {
+    if (!current() ||
+        !await MediaCheckoutReturn.remember(sessionId, buyer: userId) ||
+        !current()) {
+      return null;
+    }
+    late final Map<String, dynamic> receipt;
+    try {
+      receipt = await stripeReceipt(userId, sessionId);
+    } on MediaCardPaymentIssue catch (issue) {
+      if (issue.refundPending) {
+        if (!current()) return null;
+        rethrow;
+      }
+      if (!current() ||
+          !await MediaCheckoutReturn.confirm(sessionId) ||
+          !current()) {
+        return null;
+      }
+      rethrow;
+    }
+    if (!current() ||
+        !await MediaCheckoutReturn.confirm(sessionId) ||
+        !current()) {
+      return null;
+    }
+    return receipt;
   }
 }

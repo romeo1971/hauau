@@ -180,10 +180,23 @@ export async function checkoutBasket(uid:string|undefined,data:any,client:()=>St
   const paidOrders:string[]=[],paidItemIndexes:number[]=[],purchasePages:string[]=[];
   const base=basket.origin+'/promotion.html?',result={basket:id,paidOrders,paidItemIndexes,purchasePages,totalGroups:basket.groups.length,
     resumePage:base+'basket='+id+(key(token)&&basket.tokenHash===digest(token)?'#resume='+token:'')};
+  const review=(order:FirebaseFirestore.DocumentSnapshot)=>({...result,state:'review' as const,
+    ...(order.get('reason')==='music_review'&&{refundStatus:order.get('refundStatus')||'pending'})});
   for(const g of basket.groups){
     const order=db().collection('campaignMediaOrders').doc(g.order);
     const saved=await order.get(),state=saved.get('state');
-    if(state==='expired'||state==='review')return {...result,state,...(state==='expired'&&declinedMediaReason(saved.get('reason')))};
+    if(state==='review'){
+      if(saved.get('reason')==='music_review'&&saved.get('session')&&
+          ['pending','requires_action'].includes(saved.get('refundStatus')??'pending')){
+        // The signed notification may be delayed. Reconcile only the
+        // authorized basket's own payment, using the original account.
+        const {reconcileBuyerCart}=await import('./campaignCart');
+        await reconcileBuyerCart(saved,client());
+        return review(await order.get());
+      }
+      return review(saved);
+    }
+    if(state==='expired')return {...result,state,...declinedMediaReason(saved.get('reason'))};
     if(basket.expiredGroup===g.order&&!state)return {...result,state:'expired'};
     if(state!=='paid'){
       if(!state&&Date.now()-basket.createdAt>=86400000)return {...result,state:'expired'};
@@ -194,7 +207,8 @@ export async function checkoutBasket(uid:string|undefined,data:any,client:()=>St
       }catch(error){
         const e=error as {code?:string;details?:{reason?:string}};
         if(e.details?.reason==='checkout_expired')return {...result,state:'expired',...declinedMediaReason((await order.get()).get('reason'))};
-        if(e.details?.reason==='music_refund'||(await order.get()).get('state')==='review')return {...result,state:'review'};
+        const latest=await order.get();
+        if(e.details?.reason==='music_refund'||latest.get('state')==='review')return review(latest);
         // Previous purchases are durable even when a remaining offer has changed.
         if(paidOrders.length&&['failed-precondition','not-found','already-exists','permission-denied'].includes(e.code??'')){
           const stopped=await db().runTransaction(async tx=>{

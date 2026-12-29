@@ -1,6 +1,10 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{db}/documents {
+    // A public page may observe only its own server-written availability signal.
+    match /creatorLandingStatus/{page} {
+      allow get: if true;
+    }
     // Helper Functions (Struppi-System)
     function signedIn() { return request.auth != null && !exists(/databases/$(db)/documents/accountErasures/$(request.auth.uid)); }
     function registeredMember() {
@@ -39,9 +43,12 @@ service cloud.firestore {
     }
 
     function premiumOwner(uid) {
-      let doc = /databases/$(db)/documents/ownerStorage/$(uid);
-      return exists(doc) && get(doc).data.get('plan','') in ['month','year']
-        && get(doc).data.get('paidUntil',0) > request.time.toMillis();
+      let term = get(/databases/$(db)/documents/ownerStorage/$(uid));
+      let guard = get(/databases/$(db)/documents/creditPackageOrders/$(uid));
+      return term != null && term.data.get('plan','') in ['month','year']
+        && term.data.get('paidUntil',0) > request.time.toMillis()
+        && !exists(/databases/$(db)/documents/accountErasures/$(uid))
+        && (guard == null || guard.data.get('deletionUntil',0) <= request.time.toMillis());
     }
     function publiclyAvailable(data) {
       return data.get('isPublic', false) == true && data.get('deleting', false) == false;
@@ -57,21 +64,21 @@ service cloud.firestore {
     }
     function passwordlessFeed(id) {
       let avatar = get(/databases/$(db)/documents/avatars/$(id)).data;
-      let password = /databases/$(db)/documents/avatars/$(id)/privateAccess/password;
+      let password = get(/databases/$(db)/documents/avatars/$(id)/privateAccess/password);
       return avatar.get('userId','') is string && avatar.userId.size() > 0
         && !avatar.get('deleting',false)
         && (avatar.get('isPublic',null) == false || (avatar.get('isPublic',null) == null && hasProfilePhoto(avatar)))
-        && (!exists(password) || get(password).data.get('hash',null) == null);
+        && (password == null || password.data.get('hash',null) == null);
     }
     function currentPrivateGrant(id) {
-      let avatar = /databases/$(db)/documents/avatars/$(id);
-      let member = /databases/$(db)/documents/avatars/$(id)/avatarMembers/$(request.auth.uid);
-      let password = /databases/$(db)/documents/avatars/$(id)/privateAccess/password;
-      return exists(avatar) && !get(avatar).data.get('deleting', false)
-        && (!exists(member) || !get(member).data.get('blocked', false))
-        && (get(avatar).data.userId == request.auth.uid ||
-          (exists(member) && get(member).data.get('joined', false)
-            && get(member).data.get('version', '') == (exists(password) ? get(password).data.get('version', 'initial') : 'initial')));
+      let avatar = get(/databases/$(db)/documents/avatars/$(id));
+      let member = get(/databases/$(db)/documents/avatars/$(id)/avatarMembers/$(request.auth.uid));
+      let password = get(/databases/$(db)/documents/avatars/$(id)/privateAccess/password);
+      return avatar != null && !avatar.data.get('deleting', false)
+        && (member == null || !member.data.get('blocked', false))
+        && (avatar.data.userId == request.auth.uid ||
+          (member != null && member.data.get('joined', false)
+            && member.data.get('version', '') == (password != null ? password.data.get('version', 'initial') : 'initial')));
     }
     function accessibleFeed(id) {
       return liveFeed(id) || (passwordlessFeed(id) && (request.auth == null ||
@@ -90,13 +97,24 @@ service cloud.firestore {
         && member.revision == circle.revision && member.next == circle.posts.size();
     }
 
+    function noPendingDeletion(uid) {
+      let guard = get(/databases/$(db)/documents/creditPackageOrders/$(uid));
+      return !exists(/databases/$(db)/documents/accountErasures/$(uid))
+        && (guard == null || guard.data.get('deletionUntil',0) <= request.time.toMillis());
+    }
+    function activeDiscussionOwner(id) {
+      let uid = get(/databases/$(db)/documents/avatars/$(id)).data.userId;
+      return uid is string && uid.matches('[^/]+') && uid != '.' && uid != '..'
+        && uid.toUtf8().size() <= 1500
+        && noPendingDeletion(uid);
+    }
     function readableDiscussion(id) {
-      let feed = /databases/$(db)/documents/avatars/$(id)/community/feed;
-      return accessibleFeed(id) && canParticipate(id) && (!exists(feed) || get(feed).data.get('visible', true));
+      let feed = get(/databases/$(db)/documents/avatars/$(id)/community/feed);
+      return accessibleFeed(id) && canParticipate(id) && activeDiscussionOwner(id) && (feed == null || feed.data.get('visible', true));
     }
     function canParticipate(id) {
-      let ref = /databases/$(db)/documents/avatars/$(id)/avatarMembers/$(request.auth.uid);
-      return registeredMember() && (!exists(ref) || !get(ref).data.get('blocked',false));
+      let member = get(/databases/$(db)/documents/avatars/$(id)/avatarMembers/$(request.auth.uid));
+      return registeredMember() && (member == null || !member.data.get('blocked',false));
     }
     function managesCommunity(id) {
       let avatar = /databases/$(db)/documents/avatars/$(id);
@@ -119,9 +137,9 @@ service cloud.firestore {
     // Comment hearts are one atomic pair. Each side requires the other side
     // of the same user's change. The callable still owns all other writes.
     match /avatars/{id}/community/feed {
-      allow get: if accessibleFeed(id);
+      allow get: if accessibleFeed(id) && activeDiscussionOwner(id);
       match /viewers/{viewer}/hearts/{target} {
-        allow read: if signedIn() && request.auth.uid == viewer && accessibleFeed(id);
+        allow read: if signedIn() && request.auth.uid == viewer && accessibleFeed(id) && activeDiscussionOwner(id);
         function pairedCounter(delta) {
           let row = /databases/$(db)/documents/avatars/$(id)/community/feed/threads/$(target);
           return registeredMember() && request.auth.uid == viewer
@@ -143,14 +161,9 @@ service cloud.firestore {
             && ((after == before + 1 && !exists(marker) && existsAfter(marker))
               || (after == before - 1 && exists(marker) && !existsAfter(marker)));
         }
-        function validCommentOwner() {
-          let uid = get(/databases/$(db)/documents/avatars/$(id)).data.userId;
-          return uid is string && uid.matches('[^/]+') && uid != '.' && uid != '..'
-            && uid.toUtf8().size() <= 1500;
-        }
         allow update: if registeredMember() && thread.matches('[a-zA-Z0-9]{20}')
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hearts'])
-          && pairedHeart() && validCommentOwner() && readableDiscussion(id);
+          && pairedHeart() && readableDiscussion(id);
       }
     }
 
@@ -235,7 +248,7 @@ service cloud.firestore {
     function createTypedMedia(avatarId,table,id) {
       return ownsAvatar(avatarId) && validMediaPricing(request.resource.data)
         && (table != 'audios' || verifiedAudioUpload(avatarId,id,request.resource.data))
-        && !request.resource.data.keys().hasAny(['bundleOnlyIds','musicRights','thumbnailLocator','thumbnailSource'])
+        && !request.resource.data.keys().hasAny(['bundleOnlyIds','musicRights','thumbnailLocator','thumbnailSource','downloadRotation'])
         && priceMatchesRights(avatarId,{'images':'image','videos':'video','audios':'audio','documents':'document'}[table],request.resource.data)
         && publishedWithRights(avatarId,table,id)
         && request.resource.data.mediaCreatedAt == request.time;
@@ -254,7 +267,7 @@ service cloud.firestore {
     function updateTypedMedia(avatarId,table,id) {
       let changes = request.resource.data.diff(resource.data).affectedKeys();
       return ownsAvatar(avatarId) && validMediaPricing(request.resource.data)
-        && !changes.hasAny(['mediaCreatedAt','bundleOnlyIds','musicRights','thumbnailLocator','thumbnailSource'])
+        && !changes.hasAny(['mediaCreatedAt','bundleOnlyIds','musicRights','thumbnailLocator','thumbnailSource','downloadRotation'])
         && (!changes.hasAny(['url','storagePath','rightsUid','rightsReceipt','rightsMode','rightsAt',
           'saleSuspended','price','isFree','useGlobalPrice','currency','creditPriceEurCents']) || validRightsEdit(avatarId,table,id,changes))
         && (!('mediaCreatedAt' in resource.data)
@@ -267,7 +280,7 @@ service cloud.firestore {
       return ['isAdmin', 'admin', 'role', 'roles', 'sellerDeclaration', 'sellerDisclosure', 'sellerDisclosureConfirmedAt', 'stripeCustomerId', 'stripeConnectAccountId',
         'stripeConnectStatus', 'stripeDirectChargeAccountId', 'payoutsEnabled', 'isSeller', 'pendingEarnings', 'totalEarnings',
         'sellerDisconnectRequested', 'sellerDisconnectRequestedAt', 'sellerDisconnectRequestedAccountId',
-        'sellerDisconnecting', 'creditsRemainder',
+        'sellerDisconnecting', 'sellerStatusCheckedAt', 'creditsRemainder',
         'redeemableCredits', 'creditsFrozen', 'payoutsFrozen', 'pendingWithdrawal', 'sellerDebtCents', 'musicReserveSurplusMicros',
         'creditsPurchasedRemainder', 'creditsSpentRemainder', 'creditsEarnedRemainder'];
     }

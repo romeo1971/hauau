@@ -2,8 +2,10 @@ import { authorizeAvatar } from './avatarHttpAccess';
 import {memorySourceId, rawFileGuards} from './memorySourceVisibility';
 import {fileChunks, importSettings} from './avatarMemoryFiles';
 import {getStorage} from 'firebase-admin/storage';
+import {FieldValue} from 'firebase-admin/firestore';
 import {storageObjectPath} from './mediaDeletion';
 import {randomUUID} from 'node:crypto';
+import {Errors, Pinecone} from '@pinecone-database/pinecone';
 import { HttpsError, onRequest } from 'firebase-functions/v2/https';
 import { PineconeService } from './pinecone_service';
 
@@ -73,24 +75,51 @@ export const avatarMemoryInsert = onRequest({
     };
     const writer = randomUUID();
     const marker = root.collection('imports').doc(writer);
+    type Retired = {index:string; revision:string};
     const claim = await root.firestore.runTransaction(async tx => {
       const epoch = await epochIn(tx);
       if (epoch === null) return {status:409} as const;
-      const revision = memorySourceId(sourceId + ':' + epoch);
+      const key = memorySourceId(JSON.stringify([sourceId, epoch, indexName]));
       const state = await tx.get(entry);
-      if (state.get('revision') === revision && !state.get('revoked')) return {status:200} as const;
-      const same = state.get('staging') === revision;
-      if (same && state.get('leaseUntil') > Date.now()) return {status:202} as const;
-      const offset = same ? state.get('offset') || 0 : 0;
+      if (state.exists && state.get('uid') !== user_id) return {status:409} as const;
+      const cleanup:Retired[] = state.get('cleanup') ?? [];
+      if (state.get('leaseUntil') > Date.now()) return {status:202} as const;
+      const staging = state.get('staging'), stagedIndex = state.get('stagingIndex');
+      const resume = staging && stagedIndex === indexName && state.get('stagingKey') === key &&
+        !state.get('revoked') && Number.isSafeInteger(state.get('offset')) &&
+        state.get('offset') >= 0 && state.get('offset') < parts.length;
+      if (staging && !resume && staging !== state.get('revision')) {
+        for (const index of stagedIndex ? [stagedIndex] : state.get('removeIndexes') ?? []) {
+          cleanup.push({index,revision:staging});
+        }
+      }
+      if (state.get('key') === key && state.get('index') === indexName && state.get('revision') &&
+          state.get('count') === parts.length && !state.get('revoked')) {
+        if (staging) tx.update(entry,{staging:FieldValue.delete(), stagingKey:FieldValue.delete(),
+          stagingIndex:FieldValue.delete(),writer:FieldValue.delete(),cleanup});
+        return {status:200,cleanup} as const;
+      }
+      // Returning to a previously retired index needs fresh IDs. A late
+      // deletion of its previous edition must never erase the new one.
+      const revision = resume ? staging : writer;
+      const offset = resume ? state.get('offset') : 0;
+      const legacyId = resume ? state.get('legacyId') === true : !state.exists && !epoch && !path;
       // Claim the erasure barrier in the same transaction as the first batch.
       tx.create(marker, {until:Date.now()+540_000});
-      tx.set(entry, {uid:user_id, writer, leaseUntil:Date.now()+540_000, staging:revision, offset}, {merge:true});
-      return {status:201, epoch, revision, offset} as const;
+      // Remember the target before the first write, including a lost response
+      // followed by a configuration change and complete avatar erasure.
+      tx.set(entry, {uid:user_id, writer, leaseUntil:Date.now()+540_000, staging:revision, offset, legacyId,
+        stagingKey:key, stagingIndex:indexName, cleanup,
+        removeIndexes:FieldValue.arrayUnion(indexName)}, {merge:true});
+      return {status:201, key, epoch, revision, offset, legacyId, cleanup} as const;
     });
     if (claim.status === 409) { res.status(409).json({error:'Import superseded'}); return; }
     if (claim.status === 202) { res.set('Retry-After','2').status(202).json({status:'pending',ok:false}); return; }
+    let retired = claim.cleanup;
     if (claim.status === 201) {
-      const {epoch, revision} = claim;
+      const {epoch, revision, key} = claim;
+      const owns = (row:FirebaseFirestore.DocumentSnapshot) => row.get('writer') === writer &&
+        row.get('staging') === revision && row.get('stagingKey') === key && row.get('stagingIndex') === indexName;
       let written = claim.offset > 0;
       let superseded = false;
       let target: Awaited<ReturnType<typeof pinecone.memoryNamespace>> | undefined;
@@ -99,30 +128,42 @@ export const avatarMemoryInsert = onRequest({
         for (let offset = claim.offset; offset < parts.length; offset += 8) {
           const batch = parts.slice(offset, offset + 8);
           const embeddings = await pinecone.generateTextEmbeddings(batch);
-          const current = await root.firestore.runTransaction(async tx =>
-            await epochIn(tx) === epoch && (await tx.get(entry)).get('writer') === writer);
+          const current = await root.firestore.runTransaction(async tx => {
+            if (await epochIn(tx) !== epoch || !owns(await tx.get(entry))) return false;
+            tx.update(marker,{until:Date.now()+540_000});
+            return true;
+          });
           if (!current) { superseded = true; break; }
           // The remote write can succeed even when its acknowledgement is lost.
           written = true;
           await target.upsert(batch.map((text, i) => ({
             // Preserve the historical ID for requests without a separate file path.
-            id: !epoch && !path && offset + i === 0 ? documentId : revision + '-' + (offset + i),
+            id: claim.legacyId && offset + i === 0 ? documentId : revision + '-' + (offset + i),
             values: embeddings[i],
             metadata: {...metadata, text, chunk_index:offset + i, raw_generation:epoch, revision},
           })));
           const next = offset + batch.length;
           const published = await root.firestore.runTransaction(async tx => {
-            if (await epochIn(tx) !== epoch || (await tx.get(entry)).get('writer') !== writer) return false;
-            tx.update(entry, next === parts.length ? {offset:next, revision, index:indexName, count:next, revoked:false}
-              : {offset:next, leaseUntil:Date.now()+540_000});
-            return true;
+            const state = await tx.get(entry);
+            if (await epochIn(tx) !== epoch || !owns(state)) return null;
+            const cleanup:Retired[] = state.get('cleanup') ?? [];
+            if (next === parts.length) {
+              const previous = state.get('revision'), index = state.get('index');
+              if (previous && index && index !== indexName) cleanup.push({index,revision:previous});
+              tx.update(entry,{key, offset:next, revision, index:indexName, count:next, revoked:false, cleanup, leaseUntil:0,
+                staging:FieldValue.delete(), stagingKey:FieldValue.delete(), stagingIndex:FieldValue.delete()});
+            } else tx.update(entry,{offset:next, leaseUntil:Date.now()+540_000});
+            return cleanup;
           });
           if (!published) { superseded = true; break; }
+          retired = published;
         }
       } finally {
         const revoked = await root.firestore.runTransaction(async tx => {
-          const retired = (written || superseded) && await epochIn(tx) !== epoch;
-          if ((await tx.get(entry)).get('writer') === writer) tx.update(entry, {leaseUntil:0});
+          const state = await tx.get(entry);
+          const retired = (written || superseded) && (await epochIn(tx) !== epoch ||
+            (state.get('revision') !== revision && state.get('staging') !== revision));
+          if (state.get('writer') === writer) tx.update(entry, {leaseUntil:0});
           return retired;
         });
         if (revoked) {
@@ -132,6 +173,16 @@ export const avatarMemoryInsert = onRequest({
         await marker.delete();
       }
       if (superseded) { res.status(409).json({error:'Import superseded'}); return; }
+    }
+
+    for (const task of retired) {
+      try {
+        const index = new Pinecone({apiKey:process.env.PINECONE_API_KEY!}).index(task.index);
+        await index.namespace(namespace).deleteMany({source_id:{$eq:sourceId},revision:{$eq:task.revision}});
+      } catch (error) {
+        if (!(error instanceof Errors.PineconeNotFoundError)) throw error;
+      }
+      await entry.update({cleanup:FieldValue.arrayRemove(task)});
     }
 
     res.status(200).json({

@@ -95,6 +95,8 @@ async function ownsStripeSession(session, stripe, account) {
     if (!md || !['credits_purchase', 'storage_subscription', 'media_purchase', 'campaign_cart', 'hauau_promotion', 'ghost_cash'].includes(md.type)) {
         return false;
     }
+    if (md.type === 'hauau_promotion' && md.checkoutProject && md.checkoutProject !== (0, config_1.activeProjectId)())
+        return false;
     if (account) {
         const table = md.type === 'media_purchase' ? 'mediaCheckoutOrders' : md.type === 'campaign_cart' ? 'campaignMediaOrders' : null;
         if (!table || !/^[a-f0-9]{64}$/.test(md.orderKey || ''))

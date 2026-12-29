@@ -326,13 +326,20 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
   int _visibilityEpoch = 0;
   bool get _current => mounted && currentOwnerLogin() == widget.login;
   Future<String>? _browser;
+  bool get _guest => FirebaseAuth.instance.currentUser?.isAnonymous != false;
+  bool _measured = false;
+  Future<void>? _measuring;
   bool get _foreground =>
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
   Future<Map<String, dynamic>> _request(
     Map<String, dynamic> fields, {
     String? host,
   }) async {
-    final browser = await _readMeasurement()
+    if (_guest && fields['event'] == 'click') await _measuring;
+    if (!_current) throw StateError('Session changed');
+    final browser =
+        (!_guest || _measured || fields['event'] == 'measure') &&
+            await _readMeasurement()
         ? await (_browser ??= shareDevice(
             'timeline.ad.${FirebaseAuth.instance.app.options.projectId}.${widget.delivery.id}',
             _adKey,
@@ -340,8 +347,15 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
         : null;
     final sendBrowser = browser != null && await _readMeasurement();
     if (!_current) throw StateError('Session changed');
+    if (_guest && !sendBrowser && fields['event'] != 'click') {
+      return {'skipped': true};
+    }
     final r = await _functions.httpsCallable('timelineAdAction').call({
       if (sendBrowser) 'browser': browser,
+      if (_guest) ...{
+        'presentation': widget.delivery.ad['presentation'],
+        'replay': widget.delivery.ad['replay'],
+      },
       'host': host ?? widget.host,
       'visit': _visit,
       ...fields,
@@ -406,6 +420,23 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
     if (mounted) setState(() {});
   }
 
+  Future<void> _beginMeasurement() async {
+    try {
+      final result = await _event('measure');
+      if (!_current || _ad == null || result['skipped'] == true) return;
+      if (result['available'] != true) {
+        _remove();
+        return;
+      }
+      _measured = true;
+    } catch (_) {
+      if (_current && !_failed) setState(() => _failed = true);
+    } finally {
+      _measuring = null;
+      if (_measured && _current) _syncVisibility();
+    }
+  }
+
   void _syncVisibility() {
     if (!mounted || _ad == null) return;
     final visible = _visible();
@@ -423,8 +454,11 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
     if (_viewed ||
         _timer != null ||
         _counting ||
-        (FirebaseAuth.instance.currentUser?.isAnonymous != false &&
-            !_guestMeasurement.value)) {
+        (_guest && !_guestMeasurement.value)) {
+      return;
+    }
+    if (_guest && !_measured) {
+      _measuring ??= _beginMeasurement();
       return;
     }
     final epoch = _visibilityEpoch;
@@ -434,7 +468,7 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
       _counting = true;
       try {
         final r = await _event('view');
-        if (_current && epoch == _visibilityEpoch) {
+        if (_current && epoch == _visibilityEpoch && r['skipped'] != true) {
           if (r['available'] == true) {
             setState(() => _viewed = true);
           } else {
@@ -530,7 +564,7 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
         try {
           await _pause();
           final result = await _event('click');
-          if (!_current) return;
+          if (!mounted || currentOwnerLogin() != widget.login) return;
           if (result['available'] != true) {
             _remove();
             return;
@@ -541,8 +575,9 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
               await Navigator.pushNamed(context, '/sign-in');
             }
             if (!mounted ||
-                FirebaseAuth.instance.currentUser?.isAnonymous != false)
+                FirebaseAuth.instance.currentUser?.isAnonymous != false) {
               return;
+            }
             await Navigator.push(
               context,
               MaterialPageRoute<void>(

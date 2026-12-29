@@ -144,7 +144,8 @@ class _CommunityActionsState extends State<CommunityActions> {
       _sharing = false;
   LocalHistoryEntry? _history;
   AppLifecycleListener? _composerReturn, _shareVisitLifecycle;
-  String? _outgoingToken, _incomingToken, _openedToken, _openingToken;
+  AvatarShareLink? _outgoingLink;
+  String? _incomingToken, _openedToken, _openingToken;
   Timer? _shareRetry;
   int _shareRetries = 0;
   String? _panel;
@@ -261,20 +262,23 @@ class _CommunityActionsState extends State<CommunityActions> {
     }
   }
 
-  bool get _shareReady =>
-      _panel == 'share' && (!_signed || _outgoingToken != null);
+  bool get _shareReady => _panel == 'share' && _outgoingLink != null;
 
   Future<void> _openSharePanel() async {
     if (_expanded || !_current || ModalRoute.isCurrentOf(context) == false) {
       return;
     }
+    _outgoingLink = null;
     _showPanel('share');
     if (_panel != 'share' || _shareReady || !_writing.add('shareLink')) return;
     final id = widget.avatarId;
     try {
-      final token = await GhostAvatarShare.link(id, _viewer!.uid);
+      final link = await GhostAvatarShare.link(
+        id,
+        _signed ? _viewer!.uid : null,
+      );
       if (_current && widget.avatarId == id) {
-        setState(() => _outgoingToken = token);
+        setState(() => _outgoingLink = link);
       }
     } catch (_) {
       if (_current && widget.avatarId == id && _panel == 'share') {
@@ -301,6 +305,7 @@ class _CommunityActionsState extends State<CommunityActions> {
     _summary = feedSnapshots(_ref, _rail).listen(
       (doc) {
         if (!_current) return;
+        final composeWasClosed = _data?['compose'] == false;
         setState(() {
           _statsFailed = false;
           _data = doc.data() ?? {};
@@ -314,6 +319,12 @@ class _CommunityActionsState extends State<CommunityActions> {
           _history?.remove();
         }
         if (!_visible && _page != null) _stopDiscussion();
+        if (_open &&
+            _visible &&
+            composeWasClosed &&
+            _data?['compose'] != false) {
+          unawaited(_loadAuthors());
+        }
         if (_visible && !widget.privateChat) _prepareComments();
       },
       onError: (Object error) {
@@ -394,7 +405,10 @@ class _CommunityActionsState extends State<CommunityActions> {
   }
 
   Map<String, Object?> _row(Map<String, dynamic> data) => {
-    if (data['authorDeleted'] == true) 'displayName': data['displayName'] ?? '',
+    if (data['authorDeleted'] == true) ...{
+      'authorDeleted': true,
+      'adminNote': data['adminNote'],
+    },
     'comment': data['comment'],
     'parentCommentId': data['parentCommentId'],
     'hearts': data['hearts'] ?? 0,
@@ -423,9 +437,11 @@ class _CommunityActionsState extends State<CommunityActions> {
   }
 
   String? _author(String id) {
-    final deleted = _confirmedRow(id)?['displayName'];
-    if (deleted is String) return deleted;
     final label = _page?.labels[id];
+    if (_confirmedRow(id)?['authorDeleted'] == true ||
+        label?['authorDeleted'] == true) {
+      return _label(context, 'feed.deletedUser');
+    }
     if (label?['mine'] == true &&
         AccountProfileDocuments.instance.confirmed(_viewer!.uid) != null) {
       return _commentName;
@@ -436,15 +452,22 @@ class _CommunityActionsState extends State<CommunityActions> {
   Map<String, Object?> _presentRow(String id, Map<String, Object?> data) {
     final label = _page?.labels[id];
     final author = _author(id);
+    final target = label?['replyToId'] as String?;
+    final deletedTarget =
+        label?['replyToDeleted'] == true ||
+        (target != null && _confirmedRow(target)?['authorDeleted'] == true);
     return {
       ...data,
+      if (label?['authorDeleted'] == true) 'authorDeleted': true,
       'displayName': author,
       if (author == null || data['parentCommentId'] != null && label == null)
         'namePending': !_nameFailures.contains(id),
       if (data['parentCommentId'] != null)
-        'replyToName':
-            label?['mentionsMe'] == true &&
-                AccountProfileDocuments.instance.confirmed(_viewer!.uid) != null
+        'replyToName': deletedTarget
+            ? _label(context, 'feed.deletedUser')
+            : label?['mentionsMe'] == true &&
+                  AccountProfileDocuments.instance.confirmed(_viewer!.uid) !=
+                      null
             ? _commentName
             : label?['replyToName'],
     };
@@ -456,6 +479,7 @@ class _CommunityActionsState extends State<CommunityActions> {
       _page!.confirmLocal(id, _confirmedRow(id)?['createdAt'] as int?, {
         'mine': true,
         'displayName': local.name,
+        'replyToId': local.replyTo ?? local.root,
         'replyToName': local.replyName,
       });
     }
@@ -497,7 +521,7 @@ class _CommunityActionsState extends State<CommunityActions> {
           final row = _confirmedRow(id);
           return row != null &&
               !page.fresh(id) &&
-              (row['displayName'] == null || row['parentCommentId'] != null);
+              (row['authorDeleted'] != true || row['parentCommentId'] != null);
         })
         .toSet()
         .take(120)
@@ -685,10 +709,18 @@ class _CommunityActionsState extends State<CommunityActions> {
     _prepareTimer?.cancel();
     _prepareTimer = null;
     _acquirePage().markOpened();
+    if (_data?['compose'] != false) unawaited(_loadAuthors());
     _watchCommentName();
     _watchMarkers();
     if (_comments == null) _readRows();
     if (_rows != null) _prepareNames();
+  }
+
+  Future<void> _loadAuthors() async {
+    final page = _page;
+    if (page == null || !page.current) return;
+    await page.authors.load({'avatarId': widget.avatarId});
+    if (_current && page == _page && page.current) setState(() {});
   }
 
   void _watchMarkers() {
@@ -830,11 +862,28 @@ class _CommunityActionsState extends State<CommunityActions> {
     }
     final root = message['root'] as String? ?? '';
     final reply = message['replyTo'] as String? ?? '';
+    final target =
+        existing?.replyTo ??
+        existing?.root ??
+        (reply.isNotEmpty ? reply : root);
+    if (target.isNotEmpty && _confirmedRow(target)?['authorDeleted'] == true) {
+      throw StateError('Comment unavailable');
+    }
+    final authors = _page!.authors;
+    final chosen = message['authorAvatarId'] as String?;
+    if (existing == null &&
+        (authors.items == null ||
+            (authors.items!.isNotEmpty &&
+                !authors.items!.any((item) => item['id'] == chosen)))) {
+      throw StateError('Author unavailable');
+    }
+    if (existing == null) authors.selected = chosen;
     final comment =
         existing ??
         LocalComment(
           id: id,
           text: message['text'] as String,
+          authorAvatarId: chosen,
           name: _commentName,
           root: root.isEmpty ? null : root,
           replyTo: reply.isEmpty ? null : reply,
@@ -915,14 +964,15 @@ class _CommunityActionsState extends State<CommunityActions> {
           }
         case 'shareTarget':
           if (_shareReady) {
-            final text = '${widget.heading}\n$_shareUrl';
+            final title = _outgoingLink!.isPublic ? widget.heading : 'hauau';
+            final text = '$title\n$_shareUrl';
             final link = switch (m['target']) {
               'whatsapp' => Uri.parse(
                 'https://wa.me/?text=${Uri.encodeComponent(text)}',
               ),
               'messages' => Uri.parse('sms:?body=${Uri.encodeComponent(text)}'),
               'mail' => Uri.parse(
-                'mailto:?subject=${Uri.encodeComponent(widget.heading)}&body=${Uri.encodeComponent(text)}',
+                'mailto:?subject=${Uri.encodeComponent(title)}&body=${Uri.encodeComponent(text)}',
               ),
               _ => null,
             };
@@ -1005,6 +1055,8 @@ class _CommunityActionsState extends State<CommunityActions> {
                   'action': 'report',
                 });
           });
+        case 'retryAuthors':
+          if (_open && _signed && _readable) await _loadAuthors();
         case 'comment':
         case 'retryComment':
           if (!_signed || !_open || !_visible || _data?['compose'] == false) {
@@ -1065,11 +1117,7 @@ class _CommunityActionsState extends State<CommunityActions> {
   String get _shareUrl {
     final project = FirebaseFirestore.instance.app.options.projectId;
     final origin = kIsWeb ? Uri.base.origin : 'https://$project.web.app';
-    return GhostAvatarShare.url(
-      origin,
-      widget.avatarId,
-      _signed ? _outgoingToken : null,
-    );
+    return GhostAvatarShare.previewUrl(origin, widget.avatarId, _outgoingLink!);
   }
 
   Future<void> _share(BuildContext anchor) async {
@@ -1139,6 +1187,9 @@ class _CommunityActionsState extends State<CommunityActions> {
       'commentsTitle': loc.t('feed.comments'),
       'commentsLoading': loc.t('creatorAd.loading'),
       'commentAnonymous': loc.t('feed.member'),
+      'commentDeletedUser': loc.t('feed.deletedUser'),
+      'commentAdminNote': loc.t('feed.adminNote'),
+      'commentChooseAvatar': loc.t('feed.chooseAvatar'),
       'commentReplyAction': loc.t('feed.reply'),
       'reportComment': loc.t('access.report'),
       'reportSent': loc.t('access.reportSent'),
@@ -1207,6 +1258,9 @@ class _CommunityActionsState extends State<CommunityActions> {
       'favoriteEnd': cssColor(favoriteColors.last),
       'readError': _failed,
       if (_open) ...{
+        'authorChoices': _page?.authors.items,
+        'authorsFailed': _page?.authors.failed == true,
+        'selectedAuthor': _page?.authors.selected,
         'discussionVersion': _discussionVersion,
         'nameView': _nameView,
         'view': _commentView,

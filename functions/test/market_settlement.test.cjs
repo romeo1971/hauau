@@ -72,6 +72,9 @@ test('the commission floor follows each sale through partial and full refunds, i
 test('withdrawal releases a rejected transfer and reconciles a lost response without a second transfer', async t => {
   const user=db.collection('users').doc(), uid=user.id,destination='acct_'+uid;
   await user.set({walletVersion:2,credits:1200,redeemableCredits:200,payoutsEnabled:true,stripeConnectAccountId:destination});
+  t.mock.method(require('../lib/campaignCatalog'),'requirePrincipal',async(tx,issuer)=>{
+    assert.equal(typeof tx.get,'function');assert.equal(issuer,'admin');
+  });
   await setPayoutTariff('admin',{fixedCents:2,basisPoints:0,direct:false});
   const transfers=new Map();
   let mode='reject', calls=0;

@@ -1,4 +1,65 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
+
+/// Keyboard activation follows the same selection mode as touch.
+class ChatMessageActions extends StatelessWidget {
+  const ChatMessageActions({
+    super.key,
+    required this.child,
+    this.onLongPress,
+    this.onTap,
+  });
+
+  final Widget child;
+  final VoidCallback? onLongPress;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final activate = onTap ?? onLongPress;
+    if (activate == null) return child;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
+            activate,
+        const SingleActivator(LogicalKeyboardKey.space, includeRepeats: false):
+            activate,
+        const SingleActivator(
+          LogicalKeyboardKey.contextMenu,
+          includeRepeats: false,
+        ): activate,
+        const SingleActivator(
+          LogicalKeyboardKey.f10,
+          shift: true,
+          includeRepeats: false,
+        ): activate,
+      },
+      child: Focus(
+        child: Builder(
+          builder: (context) => DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              border: Focus.of(context).hasPrimaryFocus
+                  ? Border.all(
+                      color: Theme.of(context).colorScheme.primary,
+                      width: 2,
+                    )
+                  : null,
+            ),
+            child: GestureDetector(
+              onLongPress: onLongPress,
+              onTap: onTap,
+              child: child,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 /// Icon-Picker Dialog für Hero Chat Highlights
 /// Wird AN der Chat-Blase positioniert beim Tap
@@ -49,7 +110,9 @@ class HeroChatIconPicker extends StatefulWidget {
           // Icon-Picker AN der Blase positioniert
           Positioned(
             left: alignRight ? null : position.dx,
-            right: alignRight ? MediaQuery.of(context).size.width - position.dx : null,
+            right: alignRight
+                ? MediaQuery.of(context).size.width - position.dx
+                : null,
             top: position.dy,
             child: Material(
               color: Colors.transparent,
@@ -66,14 +129,19 @@ class HeroChatIconPicker extends StatefulWidget {
                   }
                   entry.remove();
                 },
-                onDelete: onDelete != null ? () {
-                  onDelete();
-                  entry.remove();
-                } : null,
-                onMultiDeleteStart: onMultiDeleteStart != null ? () {
-                  onMultiDeleteStart();
-                  entry.remove();
-                } : null,              ),
+                onDelete: onDelete != null
+                    ? () {
+                        onDelete();
+                        entry.remove();
+                      }
+                    : null,
+                onMultiDeleteStart: onMultiDeleteStart != null
+                    ? () {
+                        onMultiDeleteStart();
+                        entry.remove();
+                      }
+                    : null,
+              ),
             ),
           ),
         ],
@@ -93,53 +161,36 @@ class HeroChatIconPicker extends StatefulWidget {
     VoidCallback? onDelete,
     VoidCallback? onMultiDeleteStart,
   }) {
-    final overlay = Overlay.of(context);
-    late OverlayEntry entry;
+    showDialog<void>(
+      context: context,
+      useRootNavigator: false,
+      barrierColor: Colors.transparent,
+      builder: (dialogContext) {
+        void finish(VoidCallback change) {
+          if (ModalRoute.isCurrentOf(dialogContext) != true) return;
+          Navigator.of(dialogContext).pop();
+          if (context.mounted) change();
+        }
 
-    entry = OverlayEntry(
-      builder: (context) => Stack(
-        children: [
-          // Tap ins Leere schließt den Dialog
-          Positioned.fill(
-            child: GestureDetector(
-              onTap: () => entry.remove(),
-              child: Container(color: Colors.transparent),
+        return Center(
+          child: Material(
+            color: Colors.transparent,
+            child: HeroChatIconPicker(
+              selectedIcon: selectedIcon,
+              alignRight: alignRight,
+              onIconSelected: (icon) => finish(() => onIconSelected(icon)),
+              onClose: () => finish(() {
+                if (selectedIcon != null) onRemove();
+              }),
+              onDelete: onDelete == null ? null : () => finish(onDelete),
+              onMultiDeleteStart: onMultiDeleteStart == null
+                  ? null
+                  : () => finish(onMultiDeleteStart),
             ),
           ),
-          // Zentrierter Picker
-          Positioned.fill(
-            child: Center(
-              child: Material(
-                color: Colors.transparent,
-                child: HeroChatIconPicker(
-                  selectedIcon: selectedIcon,
-                  alignRight: alignRight,
-                  onIconSelected: (icon) {
-                    onIconSelected(icon);
-                    entry.remove();
-                  },
-                  onClose: () {
-                    if (selectedIcon != null) {
-                      onRemove();
-                    }
-                    entry.remove();
-                  },
-                  onDelete: onDelete != null ? () {
-                    onDelete();
-                    entry.remove();
-                  } : null,
-                  onMultiDeleteStart: onMultiDeleteStart != null ? () {
-                    onMultiDeleteStart();
-                    entry.remove();
-                  } : null,                ),
-              ),
-            ),
-          ),
-        ],
-      ),
+        );
+      },
     );
-
-    overlay.insert(entry);
   }
 }
 
@@ -147,9 +198,30 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
   bool _showDeleteConfirm = false;
 
   static const List<String> _icons = [
-    '🐣', '🔥', '🍻', '🌈', '🍀', '❤️', '😂', '😱', '💪', '👍',
-    '🥰', '🥳', '😘', '🖖', '😢', '😡', '🤯', '🤮', '🫶', '🙌',
-    '👏', '😎', '🤪', '🤓',
+    '🐣',
+    '🔥',
+    '🍻',
+    '🌈',
+    '🍀',
+    '❤️',
+    '😂',
+    '😱',
+    '💪',
+    '👍',
+    '🥰',
+    '🥳',
+    '😘',
+    '🖖',
+    '😢',
+    '😡',
+    '🤯',
+    '🤮',
+    '🫶',
+    '🙌',
+    '👏',
+    '😎',
+    '🤪',
+    '🤓',
   ];
 
   @override
@@ -172,7 +244,15 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
           ),
         ],
       ),
-      child: _showDeleteConfirm ? _buildDeleteConfirm() : _buildIconPicker(),
+      child: Material(
+        type: MaterialType.transparency,
+        child: SingleChildScrollView(
+          primary: false,
+          child: _showDeleteConfirm
+              ? _buildDeleteConfirm()
+              : _buildIconPicker(),
+        ),
+      ),
     );
   }
 
@@ -207,24 +287,32 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
   }
 
   Widget _buildDeleteConfirm() {
+    final loc = context.watch<LocalizationService>();
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        const Text(
-          'Nachricht löschen?',
-          style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600),
+        Text(
+          loc.t('chat.delete'),
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
+          ),
+          textAlign: TextAlign.center,
         ),
         const SizedBox(height: 8),
-        const Text(
-          'Diese Nachricht wird dauerhaft gelöscht.',
-          style: TextStyle(color: Colors.white70, fontSize: 12),
+        Text(
+          loc.t('chat.deleteWarning', params: const {'count': '1'}),
+          style: const TextStyle(color: Colors.white70, fontSize: 12),
           textAlign: TextAlign.center,
         ),
         const SizedBox(height: 12),
         Row(
           children: [
             Expanded(
-              child: GestureDetector(
+              child: InkWell(
+                autofocus: true,
+                focusColor: Colors.white30,
                 onTap: () => setState(() => _showDeleteConfirm = false),
                 child: Container(
                   padding: const EdgeInsets.symmetric(vertical: 8),
@@ -232,9 +320,9 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
                     color: Colors.white.withValues(alpha: 0.1),
                     borderRadius: BorderRadius.circular(6),
                   ),
-                  child: const Text(
-                    'Abbrechen',
-                    style: TextStyle(color: Colors.white70, fontSize: 13),
+                  child: Text(
+                    loc.t('buttons.cancel'),
+                    style: const TextStyle(color: Colors.white70, fontSize: 13),
                     textAlign: TextAlign.center,
                   ),
                 ),
@@ -242,7 +330,8 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
             ),
             const SizedBox(width: 8),
             Expanded(
-              child: GestureDetector(
+              child: InkWell(
+                focusColor: Colors.white30,
                 onTap: () {
                   if (widget.onDelete != null) widget.onDelete!();
                 },
@@ -251,11 +340,17 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
                   decoration: BoxDecoration(
                     color: Colors.red.withValues(alpha: 0.3),
                     borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: Colors.red.withValues(alpha: 0.6)),
+                    border: Border.all(
+                      color: Colors.red.withValues(alpha: 0.6),
+                    ),
                   ),
-                  child: const Text(
-                    'Löschen',
-                    style: TextStyle(color: Colors.red, fontSize: 13, fontWeight: FontWeight.w600),
+                  child: Text(
+                    loc.t('avatars.details.delete'),
+                    style: const TextStyle(
+                      color: Colors.red,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
                     textAlign: TextAlign.center,
                   ),
                 ),
@@ -269,7 +364,9 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
 
   Widget _buildIconButton(String icon) {
     final isSelected = widget.selectedIcon == icon;
-    return GestureDetector(
+    return InkWell(
+      autofocus: icon == _icons.first,
+      focusColor: Colors.white30,
       onTap: () => widget.onIconSelected(icon),
       child: Container(
         width: 34,
@@ -286,18 +383,14 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
                 )
               : null,
         ),
-        child: Center(
-          child: Text(
-            icon,
-            style: const TextStyle(fontSize: 20),
-          ),
-        ),
+        child: Center(child: Text(icon, style: const TextStyle(fontSize: 20))),
       ),
     );
   }
 
   Widget _buildRemoveButton() {
-    return GestureDetector(
+    return InkWell(
+      focusColor: Colors.white30,
       onTap: widget.onClose,
       child: Container(
         width: double.infinity,
@@ -316,12 +409,15 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
           children: [
             const Icon(Icons.close, color: Colors.red, size: 14),
             const SizedBox(width: 4),
-            const Text(
-              'Auswahl aufheben',
-              style: TextStyle(
-                color: Colors.red,
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
+            Flexible(
+              child: Text(
+                context.watch<LocalizationService>().t('chat.clearSelection'),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.red,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
           ],
@@ -331,7 +427,8 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
   }
 
   Widget _buildDeleteButton() {
-    return GestureDetector(
+    return InkWell(
+      focusColor: Colors.white30,
       onTap: () => setState(() => _showDeleteConfirm = true),
       child: Container(
         width: double.infinity,
@@ -350,12 +447,15 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
           children: [
             const Icon(Icons.delete_outline, color: Colors.red, size: 14),
             const SizedBox(width: 4),
-            const Text(
-              'Nachricht löschen',
-              style: TextStyle(
-                color: Colors.red,
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
+            Flexible(
+              child: Text(
+                context.watch<LocalizationService>().t('chat.delete'),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.red,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
           ],
@@ -365,7 +465,8 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
   }
 
   Widget _buildMultiDeleteButton() {
-    return GestureDetector(
+    return InkWell(
+      focusColor: Colors.white30,
       onTap: widget.onMultiDeleteStart,
       child: Container(
         width: double.infinity,
@@ -384,12 +485,15 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
           children: [
             const Icon(Icons.checklist, color: Colors.orange, size: 14),
             const SizedBox(width: 4),
-            const Text(
-              'Mehrere Nachrichten löschen',
-              style: TextStyle(
-                color: Colors.orange,
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
+            Flexible(
+              child: Text(
+                context.watch<LocalizationService>().t('chat.deleteMany'),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.orange,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
           ],
@@ -398,5 +502,3 @@ class _HeroChatIconPickerState extends State<HeroChatIconPicker> {
     );
   }
 }
-
-

@@ -150,7 +150,7 @@ exports.avatarPreparedContent = (0, https_1.onCall)({ region: 'us-central1' }, a
         throw new https_1.HttpsError('invalid-argument', 'Invalid avatar.');
     const db = admin.firestore(), uid = auth.uid, scope = parseScope(data.scope);
     const result = await db.runTransaction(async (tx) => {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l;
         const avatar = await tx.get(db.collection('avatars').doc(data.avatarId));
         if (!avatar.exists || avatar.get('deleting'))
             throw new https_1.HttpsError('not-found', 'Avatar unavailable.');
@@ -253,6 +253,7 @@ exports.avatarPreparedContent = (0, https_1.onCall)({ region: 'us-central1' }, a
                 avatar.get('training.voice.cloneVoiceId') === voice && !await (0, ownerStorage_1.ownerHasPremium)(tx, uid);
             const price = text && owner ? (0, campaignPrices_1.preparedAudioPrice)(text, id) : 0;
             return { text, available: !!(audio === null || audio === void 0 ? void 0 : audio.exists), ...((audio === null || audio === void 0 ? void 0 : audio.exists) && { version: (0, mediaPricing_1.mediaKey)([avatar.id, audio.get('path')]) }),
+                ...(owner && !id && !audition && data.action === 'status' && { defaultGreetingUsed: !((_k = avatar.get('greetingText')) === null || _k === void 0 ? void 0 : _k.trim()) }),
                 ...(owner && { voice, ...settings, ...(audition && { audition: true }), ...(canRegenerate && { canRegenerate: true, regenerationCredits: price }),
                     credits: (audio === null || audio === void 0 ? void 0 : audio.exists) ? 0 : price, ...(needsPremium && { needsPremium: true }) }),
                 ...(data.action === 'audio' && (audio === null || audio === void 0 ? void 0 : audio.exists) && { path: audio.get('path') }) };
@@ -273,7 +274,7 @@ exports.avatarPreparedContent = (0, https_1.onCall)({ region: 'us-central1' }, a
                 tx.set(recording, { path: old.get('previewPath') });
                 tx.set(approvedRecordingRef(avatar, null, text), { path: old.get('previewPath') });
                 tx.update(old.ref, { recordingKey: recording.id });
-                if (!((_k = avatar.get('greetingText')) === null || _k === void 0 ? void 0 : _k.trim()))
+                if (!((_l = avatar.get('greetingText')) === null || _l === void 0 ? void 0 : _l.trim()))
                     tx.update(avatar.ref, { greetingText: text });
             }
             return { available: true, version: (0, mediaPricing_1.mediaKey)([avatar.id, old.get('previewPath')]), requestId: old.id, text, voice,

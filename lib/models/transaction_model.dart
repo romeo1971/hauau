@@ -35,6 +35,7 @@ class Transaction {
   final int? feeCents;
   final int? netCents;
   final int? grossCents;
+  final int? debtOffsetCents;
   final int? credits; // Credits amount (bei credit-bezogenen Transaktionen)
   final double? amount; // Geld amount in EUR/USD
   final String? currency; // eur, usd
@@ -69,6 +70,7 @@ class Transaction {
     this.feeCents,
     this.netCents,
     this.grossCents,
+    this.debtOffsetCents,
     this.credits,
     this.amount,
     this.currency,
@@ -122,9 +124,11 @@ class Transaction {
       case 'media_connect_adjustment':
         type = TransactionType.mediaConnectAdjustment;
         break;
+      case 'service_spent':
       case 'credit_spent':
         type = TransactionType.creditSpent;
         break;
+      case 'service_refund':
       case 'credit_earned':
         type = TransactionType.creditEarned;
         break;
@@ -162,12 +166,17 @@ class Transaction {
       id: id,
       userId: map['userId'] as String,
       type: type,
-      action: map['action'] as String?,
+      action: const {'service_spent', 'service_refund'}.contains(map['type'])
+          ? map['type'] as String
+          : map['action'] as String?,
       reason: map['reason'] as String?,
       sellerAdjustmentCents: (map['sellerAdjustmentCents'] as num?)?.toInt(),
       feeCents: (map['feeCents'] as num?)?.toInt(),
       netCents: (map['netCents'] as num?)?.toInt(),
       grossCents: (map['grossCents'] as num?)?.toInt(),
+      debtOffsetCents: map['type'] == 'service_refund'
+          ? (map['debtOffsetCents'] as num?)?.toInt()
+          : null,
       credits: (map['credits'] as num?) == null
           ? null
           : (map['credits'] as num).toInt() *
@@ -205,7 +214,7 @@ class Transaction {
         typeStr = 'credit_gift';
         break;
       case TransactionType.creditSpent:
-        typeStr = 'credit_spent';
+        typeStr = action == 'service_spent' ? 'service_spent' : 'credit_spent';
         break;
       case TransactionType.walletAdjustment:
         typeStr = 'wallet_adjustment';
@@ -214,7 +223,9 @@ class Transaction {
         typeStr = 'seller_withdrawal';
         break;
       case TransactionType.creditEarned:
-        typeStr = 'credit_earned';
+        typeStr = action == 'service_refund'
+            ? 'service_refund'
+            : 'credit_earned';
         break;
       case TransactionType.mediaDirectSale:
         typeStr = 'media_direct_sale';
@@ -265,6 +276,7 @@ class Transaction {
       if (netCents != null) 'netCents': netCents,
       if (grossCents != null) 'grossCents': grossCents,
       if (credits != null) ...{'credits': credits, 'creditUnit': 'cent'},
+      if (debtOffsetCents != null) 'debtOffsetCents': debtOffsetCents,
       if (amount != null) 'amount': amount,
       if (currency != null) 'currency': currency,
       if (exchangeRate != null) 'exchangeRate': exchangeRate,
@@ -287,10 +299,23 @@ class Transaction {
   /// Betrag in Hauptwährungseinheit (z. B. EUR) – Firestore speichert Cents
   double get amountMajorUnit => (amount ?? 0.0) / 100.0;
 
-  /// Formatiert Betrag für Anzeige (aus Cents → EUR/USD)
+  // The ledger normalizes even historical JPY amounts to hundredths.
+  String get currencyCode => switch (currency?.trim().toUpperCase()) {
+    null || '' || '€' => 'EUR',
+    r'$' || r'US$' => 'USD',
+    '£' => 'GBP',
+    '¥' => 'JPY',
+    final code => code,
+  };
+
   String get formattedAmount {
-    final symbol = currency == 'usd' ? '\$' : '€';
-    return '${amountMajorUnit.toStringAsFixed(2)} $symbol';
+    final symbol = switch (currencyCode) {
+      'USD' => r'$',
+      'EUR' => '€',
+      final code => code,
+    };
+    final wholeYen = currencyCode == 'JPY' && (amount ?? 0) % 100 == 0;
+    return '${amountMajorUnit.toStringAsFixed(wholeYen ? 0 : 2)} $symbol';
   }
 
   /// Formatiert Credits für Anzeige
@@ -339,6 +364,7 @@ class Transaction {
   int? get creditDelta {
     final value = credits;
     if (value == null || isSellerSale || isSellerAdjustment) return null;
+    if (action == 'service_refund') return value - (debtOffsetCents ?? 0);
     if (type == TransactionType.walletAdjustment &&
         value == 0 &&
         sellerAdjustmentCents == null) {
@@ -348,6 +374,8 @@ class Transaction {
   }
 
   String? get titleKey {
+    if (action == 'service_spent') return 'payment.spent';
+    if (action == 'service_refund') return 'creatorAd.refunded';
     if (type == TransactionType.creditGift) return 'transactions.creditGift';
     if (type == TransactionType.sellerWithdrawal) return 'wallet.sent';
     if (isSellerSale) return 'wallet.gross';

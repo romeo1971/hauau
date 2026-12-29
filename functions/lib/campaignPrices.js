@@ -40,6 +40,8 @@ exports.prices = prices;
 exports.setPrices = setPrices;
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
+const campaignCatalog_1 = require("./campaignCatalog");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 function preparedAudioPrice(text, answerId) {
     const rate = 2;
     if (!answerId)
@@ -101,6 +103,9 @@ async function setPrices(uid, raw, revision) {
     const values = validatePrices(raw);
     const ref = priceRef();
     return ref.firestore.runTransaction(async (tx) => {
+        if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid) || await (0, campaignCatalog_1.campaignRole)(uid, tx) === 'none') {
+            throw new https_1.HttpsError('permission-denied', 'admin-required');
+        }
         const current = await prices(tx);
         if (current.revision !== revision)
             throw new https_1.HttpsError('aborted', 'Prices changed. Reload.');

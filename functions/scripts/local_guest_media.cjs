@@ -28,6 +28,7 @@ admin.firestore().settings({authClient:client});
 admin.storage().bucket().storage.authClient.cachedCredential = client;
 const {getMediaTimelineOffers} = require('../lib/mediaTimeline');
 const {getMediaOfferPreview} = require('../lib/mediaOfferPreview');
+const {promotionAction} = require('../lib/promotions');
 const app = express();
 app.disable('x-powered-by');
 const origins = ['127.0.0.1','localhost'].map(host => 'http://' + host + ':' + webPort);
@@ -56,7 +57,12 @@ function guestRead(path, handler, fields, valid = () => true) {
   });
 }
 guestRead('getMediaTimelineOffers',getMediaTimelineOffers,['avatarId','utcOffsetMinutes','paged','after']);
+// Only the public landing read from the v2 callable, never another action.
+guestRead('promotionAction',{run:data=>promotionAction.run({data})},
+  ['action','id','includeDraftSlots','knownPhotos'],
+  data=>data.action==='landing'&&typeof data.id==='string'&&data.includeDraftSlots===true);
 guestRead('getMediaOfferPreview',getMediaOfferPreview,
-  ['avatarId','mediaType','mediaId','documentId','utcOffsetMinutes','currency','playlistId','itemId','knownVersion'],
-  data => data.mediaType === 'audio' && typeof data.playlistId === 'string' && typeof data.itemId === 'string');
+  ['avatarId','mediaType','mediaId','documentId','utcOffsetMinutes','currency','playlistId','itemId','knownVersion','campaignId'],
+  data => data.mediaType === 'audio' && !data.campaignId && typeof data.playlistId === 'string' && typeof data.itemId === 'string' ||
+    data.mediaType === 'image' && typeof data.campaignId === 'string' && !!data.campaignId && !data.playlistId && !data.itemId);
 app.listen(apiPort,'127.0.0.1',() => console.log('Lokaler Gast-Lesezugriff auf Port %d bereit.',apiPort));

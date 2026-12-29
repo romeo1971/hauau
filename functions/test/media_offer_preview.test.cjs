@@ -60,7 +60,9 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     await sine(80);
     await generate('-f','lavfi','-i','color=c=green:s=160x90:r=5','-f','lavfi','-i','sine=frequency=222:sample_rate=16000',
       '-t','240','-c:v','libx264','-threads','2','-preset','ultrafast','-c:a','aac','-pix_fmt','yuv420p',file('input.mp4'));
-    await sharp({create:{width:600,height:400,channels:3,background:'orange'}}).png().toFile(file('input.png'));
+    await sharp({create:{width:1200,height:800,channels:3,background:'orange'}})
+      .composite([{input:{create:{width:600,height:800,channels:3,background:'black'}},left:0,top:0}])
+      .png().toFile(file('input.png'));
     await Promise.all([['input.wav',audio], ['input.mp4',video], ['input.png',picture]].map(([name,row]) =>
       bucket.upload(file(name),{destination:row.input.name})));
     const pdf = new PDFDocument();
@@ -151,9 +153,10 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     const ownInput={avatarId:avatar.id,mediaType:'image',mediaId:row.mediaId,documentId:row.documentId,version:row.version,creatorPreview:true};
     const ownPreview=await getMediaOfferPreview.run({...ownInput,displayImage:true},{auth:{uid:owner.id}});
     const ownImage=await sharp(Buffer.from(ownPreview.url.split(',')[1],'base64')).metadata();
-    assert.equal(ownImage.width,600);
-    assert.equal(ownImage.height,400);
+    assert.equal(ownImage.width,1200);
+    assert.equal(ownImage.height,800);
     await assert.rejects(getMediaOfferPreview.run({...ownInput,displayImage:true},auth));
+    let storefrontPhoto=row;
     if(process.platform==='darwin'){
       // Produce real HEVC/HEIF input using the system codec, as on an iPhone.
       await run('/usr/bin/sips',['-s','format','heic',file('input.png'),'--out',file('photo.heic')]);
@@ -162,12 +165,57 @@ test('real paid samples are playable, clipped, source-versioned and only made on
       await declare(heic,{kind:'noMusic'});
       const {items}=await creatorMedia(owner.id,{avatarId:avatar.id});
       const item=items.find(entry=>entry.documentId===heic.doc.id);
+      storefrontPhoto=item;
       for(const displayImage of [false,true]){
         const result=await getMediaOfferPreview.run({...item,creatorPreview:true,displayImage},{auth:{uid:owner.id}});
         const decoded=await sharp(Buffer.from(result.url.split(',')[1],'base64')).metadata();
-        assert.equal(decoded.format,'jpeg');assert.equal(decoded.width,600);assert.equal(decoded.height,400);
+        assert.equal(decoded.format,'jpeg');assert.equal(decoded.width,displayImage?1200:960);assert.equal(decoded.height,displayImage?800:640);
       }
     }
+    // Exercise the same guest callable as the storefront with real derivatives.
+    // A thumbnail pointing at the PDF itself must never return document bytes.
+    const page=db.collection('ownerCampaigns').doc();
+    const entries=[storefrontPhoto];
+    let cursor=listing.next;
+    while(cursor){
+      const part=await creatorMedia(owner.id,{avatarId:avatar.id,cursor});
+      entries.push(...part.items);
+      cursor=part.next;
+    }
+    assert.equal(entries.length,4);
+    await page.set({pageKind:'creator',creator:owner.id,avatarId:avatar.id,
+      published:true,status:'creatorPublished',items:entries});
+    const open=type=>getMediaOfferPreview.run({...entries.find(item=>item.mediaType===type),campaignId:page.id},{});
+    assert.deepEqual(await open('document'),{details:true});
+    const thumb=source('documents/thumbs/book.png');
+    await thumb.save(await fs.readFile(file('input.png')),{resumable:false,contentType:'image/png'});
+    await doc.doc.update({thumbUrl:stored(thumb)});
+    const [photo,clip,song,book]=await Promise.all(['image','video','audio','document'].map(open));
+    assert.ok(book.url.startsWith('data:image/png;base64,'));
+    assert.ok(photo.url.startsWith('data:image/jpeg;base64,'));
+    const warmPhoto={...storefrontPhoto,campaignId:page.id,knownVersion:photo.version};
+    const ownerTile=await getMediaOfferPreview.run({...storefrontPhoto,creatorPreview:true},{auth:{uid:owner.id}});
+    assert.ok(photo.url===ownerTile.url,'Guest and creator see the same checked JPEG');
+    assert.deepEqual(await getMediaOfferPreview.run(warmPhoto,{}),{unchanged:true,version:photo.version});
+    assert.equal((await getMediaOfferPreview.run({...warmPhoto,knownVersion:'old'},{})).url,photo.url);
+    const sample=sharp(Buffer.from(photo.url.split(',')[1],'base64'));
+    assert.equal((await sample.metadata()).width,960);
+    const edge=await sample.extract({left:478,top:300,width:4,height:1}).removeAlpha().raw().toBuffer();
+    assert.ok(edge[9]-edge[0]>180,'A sharp transition survives in the public photo');
+    assert.equal((await getMediaOfferPreview.run({...warmPhoto,displayImage:true,knownVersion:'old'},auth)).url,photo.url);
+    const publicFile=avatar.collection('images').doc(storefrontPhoto.documentId);
+    await publicFile.update({isFree:true});
+    assert.deepEqual(await getMediaOfferPreview.run(warmPhoto,{}),{unchanged:true,version:photo.version});
+    await publicFile.update({bundleOnlyIds:['bundle']});
+    assert.equal((await open('image')).url,photo.url);
+    await publicFile.update({isFree:false,bundleOnlyIds:[]});
+    assert.ok(clip.url===videoPreview.url);
+    assert.ok(song.url.startsWith('data:audio/mpeg;base64,'));
+    await fetchTo(song.url,file('campaign.mp3'));
+    assert.ok(Math.abs((await seconds(file('campaign.mp3')))-20)<.15);
+    await page.update({published:false});
+    await assert.rejects(getMediaOfferPreview.run(warmPhoto,{}),{code:'permission-denied'});
+    for(const entry of entries)await assert.rejects(open(entry.mediaType),{code:'permission-denied'});
     const old = (await audio.cache.getMetadata())[0].generation;
     await request(audio);
     assert.equal((await audio.cache.getMetadata())[0].generation,old);

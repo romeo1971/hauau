@@ -9,98 +9,78 @@ export function startElevenStream(opts: {
   voice_id: string;
   apiKey: string;
   text: string;
+  signal: AbortSignal;
   onAudio: (pcm: Buffer) => void;
   onTimestamp: (ts: TimestampEvent) => void;
-  onDone: () => void;
-}) {
-  return new Promise<WebSocket>((resolve, reject) => {
+}, connect = (url: string, apiKey: string) =>
+    new WebSocket(url, {headers: {"xi-api-key": apiKey}})) {
+  return new Promise<void>((resolve, reject) => {
+    const {signal} = opts;
+    if (signal.aborted) { reject(signal.reason); return; }
     const base = process.env.ELEVENLABS_BASE || "api.elevenlabs.io";
     const model = process.env.ELEVENLABS_MODEL_ID || "eleven_turbo_v2";
-    
-    // Official endpoint + Header xi-api-key (REQUIRED!)
     const url = `wss://${base}/v1/text-to-speech/${opts.voice_id}/stream-input?model_id=${model}&output_format=mp3_44100_128`;
-    
-    
-    const ws = new WebSocket(url, {
-      headers: { "xi-api-key": opts.apiKey }
-    });
+    const ws = connect(url, opts.apiKey);
+    let ended = false, receivedAudio = false;
 
+    function finish(error?: unknown) {
+      if (ended) return;
+      ended = true;
+      signal.removeEventListener("abort", cancel);
+      if (error === undefined) resolve();
+      else reject(error);
+      if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+        ws.terminate();
+      }
+    }
+    function cancel() {
+      finish(signal.reason ?? new Error("Speech cancelled"));
+    }
     ws.on("open", () => {
-      console.log("✅ ElevenLabs connected");
-      
-      // Init-Frame (optional settings)
-      const initMessage = {
-        text: " ",
-        voice_settings: {
-          stability: 0.5,
-          similarity_boost: 0.8,
-          speed: 1,
-        },
-      };
-      
-      console.log("📤 Sending INIT");
-      ws.send(JSON.stringify(initMessage));
-      
-      // TEXT SENDEN
-      ws.send(JSON.stringify({ text: opts.text }));
-      
-      // EOS
-      console.log("📤 Sending EOS");
-      ws.send(JSON.stringify({ text: "" }));
-      
-      resolve(ws);
-    });
-
-    ws.on("message", (data) => {
+      if (ended) return;
       try {
-        const msg = JSON.parse(data.toString());
-        
-        
-        // Audio chunk (base64 PCM 16kHz mono)
-        if (msg.audio) {
-          const audioBuffer = Buffer.from(msg.audio, "base64");
-          opts.onAudio(audioBuffer);
-        }
-        
-        // Alignment data (character timestamps)
-        if (msg.alignment) {
-          const chars = msg.alignment.chars || [];
-          const charStartTimesMs = msg.alignment.charStartTimesMs || [];
-          const charDurationsMs = msg.alignment.charDurationsMs || [];
-          
-          for (let i = 0; i < chars.length; i++) {
-            opts.onTimestamp({
-              t_ms: charStartTimesMs[i] || 0,
-              phoneme: chars[i], // Character als Phoneme (wird zu Viseme gemappt)
-              word: null,
-              pitch: 0,
-              energy: 0,
-            });
-          }
-        }
-        
-        // Stream complete
-        if (msg.isFinal) {
-          console.log("✅ Stream complete");
-          opts.onDone();
-        }
-        
-        // Errors
-        if (msg.error) {
-          console.error("ElevenLabs reported a streaming error");
-        }
-      } catch (e) {
-        console.error("Invalid ElevenLabs stream event");
+        ws.send(JSON.stringify({
+          text: " ", voice_settings: {stability: 0.5, similarity_boost: 0.8, speed: 1},
+        }));
+        if (!ended) ws.send(JSON.stringify({text: opts.text}));
+        if (!ended) ws.send(JSON.stringify({text: ""}));
+      } catch {
+        finish(new Error("Speech request failed"));
       }
     });
 
-    ws.on("error", (err) => {
-      console.error("ElevenLabs connection failed");
-      reject(err);
+    ws.on("message", data => {
+      if (ended) return;
+      try {
+        const msg = JSON.parse(data.toString());
+        if (msg.error || msg.detail || msg.status === "error") throw Error();
+        if (msg.audio) {
+          const audio = Buffer.from(msg.audio, "base64");
+          if (!audio.length || audio.toString("base64") !== msg.audio) throw Error();
+          receivedAudio = true;
+          opts.onAudio(audio);
+        }
+        const alignment = msg.alignment;
+        if (alignment) {
+          const chars = alignment.chars || [];
+          for (let i = 0; i < chars.length && !ended; i++) {
+            opts.onTimestamp({
+              t_ms: alignment.charStartTimesMs?.[i] || 0,
+              phoneme: chars[i], word: null, pitch: 0, energy: 0,
+            });
+          }
+        }
+        if (msg.isFinal === true) {
+          if (!receivedAudio) throw Error();
+          finish();
+        }
+      } catch {
+        finish(new Error("Invalid speech stream"));
+      }
     });
-
-    ws.on("close", (code) => {
-      console.log(`ElevenLabs closed: ${code}`);
-    });
+    ws.on("error", () => finish(new Error("Speech connection failed")));
+    ws.on("close", () => finish(new Error("Speech ended before final confirmation")));
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, {once: true});
   });
 }

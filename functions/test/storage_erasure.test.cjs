@@ -105,14 +105,34 @@ test('account erasure revokes live permits, including finalized jobs and histori
 
     // An earlier release may have reached a later step before the change.
     const queued=db.doc('accountErasures/'+other),seed=db.batch();
+    const landing=db.collection('ownerCampaigns').doc(),foreign=db.collection('ownerCampaigns').doc();
+    const cached=landing.collection('landingTranslations').doc('de'),nested=cached.collection('legacy').doc('copy');
+    const consent=landing.collection('consents').doc(other),kept=foreign.collection('landingTranslations').doc('de');
+    const signalRef=db.doc('creatorLandingStatus/'+landing.id);
+    seed.create(landing,{creator:other,pageKind:'creator',published:true,publishedRevision:12});
+    seed.create(foreign,{creator:uid,pageKind:'creator',published:true,publishedRevision:9});
+    for(const ref of [cached,nested,kept,consent])seed.create(ref,{text:'fixture'});
     const holds=db.doc('ownerStorage/'+other).collection('reservations');
     const deadline=new Date(Date.now()+3600000);
     for(let i=0;i<101;i++)seed.set(holds.doc(),{ownerUid:other,writeUntil:deadline});
     seed.create(queued,{phase:'feeds',step:4,avatar:root.id});
     await seed.commit();
     const event={params:{uid:other},data:{after:await queued.get()}};
+    const removeTree=db.recursiveDelete.bind(db);
+    const interrupted=t.mock.method(db,'recursiveDelete',async ref=>{
+      if(ref.path===cached.parent.path)throw Error('interrupted translation cleanup');
+      return removeTree(ref);
+    });
+    await assert.rejects(processAccountErasure.run(event),/interrupted translation cleanup/);
+    interrupted.mock.restore();
+    assert.deepEqual((await landing.get()).data(),{published:false,status:'removed'});
+    assert.deepEqual((await signalRef.get()).data(),{state:'deleted',revision:13});
+    assert.equal((await queued.get()).get('step'),4);
     await processAccountErasure.run(event);
     await processAccountErasure.run(event);
+    assert.deepEqual((await db.getAll(cached,nested,kept,consent)).map(row=>row.exists),[false,false,true,true]);
+    assert.equal((await queued.collection('retiredLandingPages').get()).empty,true);
+    assert.deepEqual((await signalRef.get()).data(),{state:'deleted',revision:13});
     assert.equal((await queued.get()).get('step'),5);
     assert.equal((await holds.where('writeUntil','>',new Date()).get()).size,0);
     assert.equal((await otherJob.get()).get('storagePermits'),undefined);
@@ -127,6 +147,10 @@ test('account erasure revokes live permits, including finalized jobs and histori
     const accountHolds=(await jobs.get()).size;
     assert.ok(accountHolds>0);
     await queued.set({phase:'profile',step:6,uploadsRevoked:true});
+    const application=db.doc('campaignApplications/'+other),pool=db.doc('campaignCandidatePool/'+other);
+    const bookmark=db.doc('campaignBookmarks/'+uid+'/media/'+other),unrelated=db.doc('other/'+uid+'/media/'+other);
+    const item={ownerId:other,name:'Pending selection'};
+    await Promise.all([application.set({uid:other,item}),pool.set({item}),bookmark.set({item}),unrelated.set({item})]);
     const finalEvent={params:{uid:other},data:{after:await queued.get()}};
     const cleanup=t.mock.method(Object.getPrototypeOf(bucket),'deleteFiles',async()=>{throw Error('interrupted');});
     await assert.rejects(processAccountErasure.run(finalEvent),/interrupted/);
@@ -136,6 +160,7 @@ test('account erasure revokes live permits, including finalized jobs and histori
     await processAccountErasure.run(finalEvent);
     await processAccountErasure.run(finalEvent);
     assert.equal((await queued.get()).get('phase'),'done');
+    assert.deepEqual((await db.getAll(application,pool,bookmark,unrelated)).map(row=>row.exists),[false,false,false,true]);
     assert.equal((await holds.get()).size,0);
     assert.equal((await jobs.get()).size,accountHolds);
     assert.deepEqual((await usage.get()).data(),{plan:'year',paidUntil:123});

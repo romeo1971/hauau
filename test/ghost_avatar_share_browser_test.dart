@@ -8,6 +8,57 @@ import 'package:sunriza26/services/ghost_share_device.dart'
 
 void main() {
   test(
+    'hosted sharing hides internal IDs and keeps referral in the fragment only',
+    () {
+      const token = '0123456789abcdef0123456789abcdef';
+      const path = '/s/ABcdefghijklmnopqrstuvwxyz012345/fedcba9876543210';
+      for (final origin in [
+        'https://hauau-dev.web.app',
+        'https://hauau-prod.web.app',
+        'https://hauau.de',
+        'https://www.hauau.de',
+      ]) {
+        final link = GhostAvatarShare.previewUrl(origin, 'internal-id', (
+          path: path,
+          token: token,
+          isPublic: true,
+        ));
+        final wa = Uri.parse(
+          'https://wa.me/?text=${Uri.encodeComponent('Avatar\n$link')}',
+        );
+        final received = Uri.parse(
+          wa.queryParameters['text']!.split('\n').last,
+        );
+        expect(received.toString(), '$origin$path#share=$token');
+        expect(received.removeFragment().toString(), '$origin$path');
+        expect(
+          GhostAvatarShare.previewUrl(origin, 'internal-id', (
+            path: path,
+            token: null,
+            isPublic: true,
+          )),
+          '$origin$path',
+        );
+      }
+      expect(
+        GhostAvatarShare.previewUrl('http://localhost:5123', 'local', (
+          path: path,
+          token: token,
+          isPublic: true,
+        )),
+        'http://localhost:5123/#/feed/local?share=$token',
+      );
+      expect(
+        () => GhostAvatarShare.previewUrl('https://hauau.de', 'x', (
+          path: '//foreign.invalid',
+          token: null,
+          isPublic: false,
+        )),
+        throwsFormatException,
+      );
+    },
+  );
+  test(
     'WhatsApp text preserves the public feed route and optional sender token',
     () {
       const token = '0123456789abcdef0123456789abcdef';

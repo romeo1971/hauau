@@ -212,12 +212,14 @@ async function settleStorageInvoice(stripe, incoming) {
     await recordStoragePeriod(order, invoice.id, plan, invoice.total, line.period.start * 1000, line.period.end * 1000, refId(detail.subscription));
 }
 exports.manageStorageSubscription = (0, https_1.onCall)({ region: 'us-central1', timeoutSeconds: 300 }, async (req) => {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
     const uid = (_a = req.auth) === null || _a === void 0 ? void 0 : _a.uid;
     if (!uid)
         throw new https_1.HttpsError('unauthenticated', 'Sign in.');
-    const { action, plan } = (_b = req.data) !== null && _b !== void 0 ? _b : {};
-    if (!['status', 'start', 'cancel', 'accountDeletion'].includes(action) || (action === 'start' && !validPlan(plan)))
+    if (((_b = req.data) === null || _b === void 0 ? void 0 : _b.expectedUserId) !== undefined && req.data.expectedUserId !== uid)
+        throw new https_1.HttpsError('permission-denied', 'Account changed.');
+    const { action, plan } = (_c = req.data) !== null && _c !== void 0 ? _c : {};
+    if (!['status', 'start', 'cancel', 'cancelSubscription', 'accountDeletion'].includes(action) || (action === 'start' && !validPlan(plan)))
         throw invalid();
     const slot = rootFor(uid);
     const summary = async () => {
@@ -254,7 +256,7 @@ exports.manageStorageSubscription = (0, https_1.onCall)({ region: 'us-central1',
     }
     const order = await slot.collection('orders').doc(orderId).get();
     if (!order.exists || order.get('uid') !== uid || (action === 'start' && plan !== order.get('plan')) ||
-        (action === 'cancel' && req.data.orderId !== orderId))
+        ((action === 'cancel' || action === 'cancelSubscription') && req.data.orderId !== orderId))
         throw invalid();
     const session = await sessionFor(stripe, order);
     if (!session || session.status === 'expired') {
@@ -306,9 +308,15 @@ exports.manageStorageSubscription = (0, https_1.onCall)({ region: 'us-central1',
         await releaseOrder(order);
         return { status: 'none', ...await summary() };
     }
-    if (action === 'cancel' && !subscription.cancel_at_period_end)
+    // An old "cancel" confirms only the open checkout, even if another tab paid.
+    const before = subscription.latest_invoice;
+    if (action === 'cancelSubscription' && !subscription.cancel_at_period_end)
         subscription = await stripe.subscriptions.update(subscriptionId, { cancel_at_period_end: true }, { idempotencyKey: 'end-storage-' + order.id });
-    return { status: subscription.cancel_at_period_end ? 'ending' : subscription.status === 'active' ? 'active' : 'paymentPending',
-        plan: order.get('plan'), orderId, periodEnd: (_c = subscription.items.data[0]) === null || _c === void 0 ? void 0 : _c.current_period_end, ...await summary() };
+    const latest = typeof subscription.latest_invoice === 'string' && refId(before) === subscription.latest_invoice
+        ? before : subscription.latest_invoice;
+    const paymentPending = subscription.status !== 'active' ||
+        (!!latest && typeof latest !== 'string' && latest.status === 'open' && latest.amount_remaining > 0);
+    return { status: subscription.cancel_at_period_end ? 'ending' : paymentPending ? 'paymentPending' : 'active', paymentPending,
+        plan: order.get('plan'), orderId, periodEnd: (_d = subscription.items.data[0]) === null || _d === void 0 ? void 0 : _d.current_period_end, ...await summary() };
 });
 //# sourceMappingURL=storageSubscription.js.map

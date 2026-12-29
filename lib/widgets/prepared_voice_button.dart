@@ -351,6 +351,7 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
         'stability': data['stability'],
         'similarity': data['similarity'],
         'answerId': ?widget.answerId,
+        'defaultGreetingUsed': ?data['defaultGreetingUsed'],
         'renderKey': ?data['renderKey'],
         if (widget.audition) 'audition': true,
         if (replace) 'replaceVersion': data['version'],

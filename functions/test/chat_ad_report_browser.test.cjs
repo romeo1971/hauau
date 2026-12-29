@@ -28,7 +28,8 @@ test('the admin panel distinguishes missing evidence, a confirmed zero and fract
   const page = `<!doctype html><meta charset="utf-8">${panel}<output id="result"></output>
     <script type="module">
       import {chatAdReporting} from './campaign-chat-ads.js';
-      const stats = chatAdReporting();
+      const labels = ${await fs.readFile(path.join(web, '../assets/lang/de.json'), 'utf8')};
+      const stats = chatAdReporting(key => labels['campaignAdmin.'+key], error => error.message);
       const values = () => [...document.querySelectorAll('dd')].map(x => x.textContent);
       const check = value => {if (!value) throw Error('Incorrect report ' + values().join(', '));};
       try {

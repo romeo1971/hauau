@@ -5,8 +5,34 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'ghost_share_device.dart'
     if (dart.library.js_interop) '../web/ghost_share_device_web.dart';
 
+typedef AvatarShareLink = ({String path, String? token, bool isPublic});
+
 class GhostAvatarShare {
   static final tokenFormat = RegExp(r'^[A-Za-z0-9_-]{32}$');
+  static final _previewPath = RegExp(r'^/s/[A-Za-z0-9_-]{32}/[a-f0-9]{16}$');
+
+  static String previewUrl(
+    String origin,
+    String avatarId,
+    AvatarShareLink link,
+  ) {
+    final site = Uri.parse(origin);
+    final token = link.token;
+    if (!_previewPath.hasMatch(link.path) ||
+        (token != null && !tokenFormat.hasMatch(token))) {
+      throw const FormatException('Invalid share link');
+    }
+    // The local Flutter preview has no Firebase Hosting rewrites.
+    if (const {'localhost', '127.0.0.1', '::1'}.contains(site.host)) {
+      return url(origin, avatarId, token);
+    }
+    return Uri.parse(site.origin)
+        .replace(
+          path: link.path,
+          fragment: token == null ? null : 'share=$token',
+        )
+        .toString();
+  }
 
   static String url(String origin, String avatarId, String? token) {
     final feed = Uri(
@@ -52,8 +78,25 @@ class GhostAvatarShare {
     return response.data;
   }
 
-  static Future<String> link(String avatarId, String viewer) async =>
-      (await _invoke('link', avatarId, viewer))['token'] as String;
+  static Future<AvatarShareLink> link(String avatarId, String? viewer) async {
+    final result = viewer == null
+        ? (await FirebaseFunctions.instance
+                  .httpsCallable('ghostAvatarShare')
+                  .call({
+                    'action': 'previewLink',
+                    'avatarId': avatarId,
+                    'viewer': null,
+                  }))
+              .data
+        : await _invoke('link', avatarId, viewer);
+    final path = result['path'] as String;
+    final token = viewer == null ? null : result['token'] as String;
+    if (!_previewPath.hasMatch(path) ||
+        (token != null && !tokenFormat.hasMatch(token))) {
+      throw const FormatException('Invalid share link');
+    }
+    return (path: path, token: token, isPublic: result['public'] == true);
+  }
 
   static Future<void> open(
     String avatarId,

@@ -12,6 +12,14 @@ const local=/^(127\.0\.0\.1|localhost):\d+$/.test(process.env.FIRESTORE_EMULATOR
 if(local)admin.initializeApp({projectId:'demo-hauau-offers',storageBucket:'demo-hauau-offers.appspot.com'});
 after(async()=>{if(local)await admin.app().delete();});
 
+test('Premium requests reject a changed login before reading the plan or booking',async()=>{
+  for(const action of ['status','start','cancel','cancelSubscription']){
+    await assert.rejects(manageStorageSubscription.run({
+      auth:{uid:'replacement'},data:{expectedUserId:'first',action,plan:'month'},
+    }),{code:'permission-denied'});
+  }
+});
+
 test('Premium expires at the paid boundary, annual leap day and continuous publication epochs',()=>{
   const first=storagePeriodChanges(null,'month',1000,2000,'sub');
   assert.equal(first.publicationEpoch,1000);
@@ -31,6 +39,7 @@ test('anonymous withdrawal/cancellation accepted once with dated downloadable te
       ...(kind==='cancellation'&&{extraordinary:true,requestedDate:'2026-12-31',reason:'Vertragsverstoß'})};
     const receipts=await Promise.all([request(input),request(input)]);
     assert.deepEqual(receipts[0],receipts[1]);
+    assert.deepEqual(await request({...input,lang:'fr'}),receipts[0]);
     const stored=await db.doc('legalDeclarations/'+input.id).get();
     assert.equal(receipts[0].receivedAt,stored.get('receivedAt').toMillis());
     assert.match(receipts[0].text,/(widerrufe|kündige)/);assert.ok(receipts[0].text.includes(input.contract));
@@ -39,6 +48,10 @@ test('anonymous withdrawal/cancellation accepted once with dated downloadable te
     await assert.rejects(manageLegalDeclarations.run({auth:{uid:'other'},data:{action:'list'}}));
     const box=await manageLegalDeclarations.run({auth:{uid},data:{action:'list'}});
     assert.equal(box.items.find(x=>x.id===input.id).text,receipts[0].text);
+    const translated=await manageLegalDeclarations.run({auth:{uid},data:{action:'list',lang:'fr'}});
+    const text=translated.items.find(x=>x.id===input.id).text;
+    assert.ok(text.includes(require('../../assets/lang/fr.json')[kind==='cancellation'?'contract.extraordinaryText':'contract.withdrawText']));
+    assert.ok(text.includes(input.contract)&&text.includes(input.name));
     await manageLegalDeclarations.run({auth:{uid},data:{action:'handled',id:input.id}});
     assert.equal((await stored.ref.get()).get('handledBy'),uid);
   }
@@ -107,6 +120,22 @@ test('separate storage Checkout: annual payment never creates a subscription, mo
       assert.equal((await root.get()).get('publicationEpoch'),1000000);
       await settleStorageInvoice(stripe,invoice(3010,4000,'again','subscription_cycle'));
       assert.equal((await root.get()).get('publicationEpoch'),3010000);
+      let updates=0;
+      const current={customer,metadata:session.metadata,status:'active',cancel_at_period_end:false,
+        items:{data:[{current_period_end:4000}]}};
+      stripe.subscriptions={retrieve:async()=>current,update:async(id,change)=>{
+        assert.equal(id,session.subscription);
+        assert.deepEqual(change,{cancel_at_period_end:true});
+        updates++;
+        return Object.assign(current,change);
+      }};
+      const cancel=(action,orderId=order.orderId)=>manageStorageSubscription.run({auth:{uid},data:{action,orderId}});
+      assert.equal((await cancel('cancel')).status,'active');
+      await assert.rejects(cancel('cancelSubscription','stale'),{code:'failed-precondition'});
+      assert.equal(updates,0);
+      assert.equal((await cancel('cancelSubscription')).status,'ending');
+      assert.equal((await cancel('cancelSubscription')).status,'ending');
+      assert.equal(updates,1);
     }
     mock.mock.restore();cfg.mock.restore();
   }
@@ -233,6 +262,14 @@ test('Storage Rules accept a bound permit, reject absent/wrong ones; inventory, 
   assert.equal(await upload({},moment+'verified/receipt'),403);
   assert.equal(await upload({},moment+'personal.jpg'),200);
   assert.equal(await upload({},moment+'personal.jpg'),403);
+  const original=moment+'server-original.jpg';
+  await bucket.file(original).save(data);
+  const read=async name=>(await fetch('http://'+process.env.FIREBASE_STORAGE_EMULATOR_HOST+'/v0/b/'+bucket.name+
+    '/o/'+encodeURIComponent(name)+'?alt=media',{headers:{authorization:'Firebase '+token}})).status;
+  assert.equal(await read(original),200);
+  await bucket.file(original).setMetadata({metadata:{hauauAccessRevoked:'true'}});
+  assert.equal(await read(original),403);
+  assert.equal(await read(moment+'personal.jpg'),200);
   assert.equal(await upload({}),403);
   assert.equal(await upload({...withPermit,storageToken:'different'}),403);
   assert.equal(await upload(withPermit),200);

@@ -35,13 +35,16 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.closeTimelineAds = exports.timelineAdAction = void 0;
 exports.timelinePackagePrice = timelinePackagePrice;
+exports.eraseAdAudience = eraseAdAudience;
 const admin = __importStar(require("firebase-admin"));
+const campaignCatalog_1 = require("./campaignCatalog");
 const firestore_1 = require("firebase-admin/firestore");
 const crypto_1 = require("crypto");
 const https_1 = require("firebase-functions/v2/https");
 const scheduler_1 = require("firebase-functions/v2/scheduler");
 const avatarPublication_1 = require("./avatarPublication");
 const circles_1 = require("./circles");
+const avatarAccess_1 = require("./avatarAccess");
 const campaignOffers_1 = require("./campaignOffers");
 const mediaPricing_1 = require("./mediaPricing");
 const mediaMoment_1 = require("./mediaMoment");
@@ -53,6 +56,7 @@ const sellerDisclosure_1 = require("./sellerDisclosure");
 const mediaTimeline_1 = require("./mediaTimeline");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
 const mediaPricing_2 = require("./mediaPricing");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const purchaseConfirmation_1 = require("./purchaseConfirmation");
 const db = () => admin.firestore();
 const ads = () => db().collection('timelineAds');
@@ -80,6 +84,7 @@ async function timelinePackagePrice(uid, data) {
         const previous = tariff(await tx.get(ref));
         if (data.action === 'timelinePackagePrice')
             return { quote: previous };
+        await (0, campaignCatalog_1.requirePrincipal)(tx, uid);
         if (!positive(data.cents))
             throw (0, campaignOffers_1.problem)('Paketpreis prüfen.');
         if ((previous === null || previous === void 0 ? void 0 : previous.cents) === data.cents)
@@ -139,28 +144,55 @@ function ownerRow(ad) {
         packageSize: (_b = d.packageSize) !== null && _b !== void 0 ? _b : null, remaining: (_c = d.remaining) !== null && _c !== void 0 ? _c : null, creativeRevision: (_d = d.creativeRevision) !== null && _d !== void 0 ? _d : 0,
         budget: d.budget, followUp: d.followUp === true, state: d.state, quote: (_e = d.quote) !== null && _e !== void 0 ? _e : null, spent: (_f = d.spent) !== null && _f !== void 0 ? _f : 0, metrics: (_g = d.metrics) !== null && _g !== void 0 ? _g : {}, returned: (_h = d.returned) !== null && _h !== void 0 ? _h : 0 };
 }
+// Old Circle packages have no back-reference on the Circle. Read a bounded
+// owner-only page, without loading artwork or historical purchase contracts.
+async function circlePackages(tx, uid, avatar, id, after) {
+    const scope = ads().where('owner', '==', uid).where('pageId', '==', avatar).where('circleId', '==', id);
+    const pages = await Promise.all(['blocked', 'paused', 'active'].map(state => {
+        const q = scope.where('state', '==', state).orderBy(admin.firestore.FieldPath.documentId())
+            .select('kind', 'state', 'approvedAt', 'remaining', 'packageSize', 'revision', 'creativeRevision', 'item.name');
+        return tx.get((after ? q.startAfter(key(after)) : q).limit(11));
+    }));
+    const rows = pages.flatMap(page => page.docs).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    return { packages: rows.slice(0, 10).filter(row => row.get('kind') === 'circle' && row.get('approvedAt') &&
+            row.get('packageSize') === impressions && positive(row.get('remaining')))
+            .map(row => {
+            var _a;
+            return ({ id: row.id, title: row.get('item.name'), state: row.get('state'), remaining: row.get('remaining'),
+                revision: row.get('revision'), previous: (_a = row.get('creativeRevision')) !== null && _a !== void 0 ? _a : 0 });
+        }),
+        next: rows.length > 10 ? rows[9].id : null };
+}
 async function manage(uid, data, orderEmail) {
     const circle = data.kind === 'circle';
     const ref = ads().doc(key(data.id)), pageRef = circle ? db().collection('avatars').doc(key(data.avatarId)) : (0, campaignOffers_1.campaignRef)(data.pageId);
     return db().runTransaction(async (tx) => {
-        var _a, _b, _c, _d, _e, _f;
+        var _a, _b, _c, _d, _e, _f, _g, _h;
         const [ad, page] = await tx.getAll(ref, pageRef);
         if (ad.exists && (ad.get('owner') !== uid || ad.get('pageId') !== page.id || (ad.get('kind') === 'circle') !== circle))
             throw deny();
-        if (circle && page.get('userId') !== uid)
+        if (circle && (page.get('userId') !== uid || ad.exists && ad.get('circleId') !== data.circleId))
+            throw deny();
+        if (['save', 'fund', 'reactivate', 'resume'].includes(data.action) && await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
             throw deny();
         if (circle && data.action === 'save') {
-            const item = await (0, circles_1.circleCreative)(tx, page, data.circleId, uid);
+            if (ad.get('approvedAt'))
+                return { id: ref.id, approved: true, state: ad.get('state') };
+            if (ad.exists && ad.get('state') !== 'draft')
+                throw (0, campaignOffers_1.problem)('Paket bereits gebucht.');
+            const { postTitles, ...item } = await (0, circles_1.circleCreative)(tx, page, data.circleId, uid);
+            const contracts = await circlePackages(tx, uid, page.id, item.circle.id, data.after);
             const quote = tariff(await tx.get(settings()));
-            if (!quote)
+            if (!quote && !contracts.packages.length && !contracts.next)
                 throw (0, campaignOffers_1.problem)('Paketpreis prüfen.');
             const signature = (0, mediaPricing_1.mediaKey)([uid, page.id, item.circle.id, item.circle.revision]);
-            if (ad.exists && (ad.get('signature') !== signature || ad.get('state') !== 'draft'))
-                throw (0, campaignOffers_1.problem)('Paket bereits gebucht.');
-            if (!ad.exists)
-                tx.create(ref, { kind: 'circle', owner: uid, pageId: page.id, circleId: item.circle.id, revision: item.circle.revision, item,
+            // Requote a changed publication under the same unpaid request ID. A
+            // delayed fund with the previous signature will fail, never double debit.
+            if (!ad.exists || ad.get('signature') !== signature)
+                tx.set(ref, { kind: 'circle', owner: uid, pageId: page.id, circleId: item.circle.id, revision: item.circle.revision, item,
                     signature, packageSize: impressions, start: Date.now(), state: 'draft', target: '', followUp: false });
-            return { id: ref.id, signature, quote: { ...quote, contractHash: (0, purchaseConfirmation_1.purchaseContract)().sha256 } };
+            return { id: ref.id, signature, publication: { ...item.circle, postTitles }, ...contracts,
+                quote: quote ? { ...quote, contractHash: (0, purchaseConfirmation_1.purchaseContract)().sha256 } : null };
         }
         if (data.action === 'save') {
             if (page.get('creator') !== uid || page.get('publishedRevision') !== data.revision)
@@ -188,6 +220,26 @@ async function manage(uid, data, orderEmail) {
         const isPackage = ad.get('packageSize') === impressions;
         if (data.action === 'reactivate') {
             const revision = (_a = ad.get('creativeRevision')) !== null && _a !== void 0 ? _a : 0;
+            if (circle) {
+                if (!isPackage || !ad.get('approvedAt') || !positive(ad.get('remaining')) || data.approved !== true ||
+                    !(0, mediaPricing_1.validMediaId)(data.revision) || !Number.isSafeInteger(data.previous) || data.previous < 0)
+                    throw deny();
+                const { postTitles: _, ...item } = await (0, circles_1.circleCreative)(tx, page, ad.get('circleId'), uid, data.revision);
+                const same = ad.get('revision') === data.revision;
+                if (state === 'active' && same && (revision === data.previous || revision === data.previous + 1))
+                    return { state };
+                // A republish can precede the next delivery that would set blocked.
+                if (revision !== data.previous || !['active', 'blocked', 'paused'].includes(state))
+                    throw (0, campaignOffers_1.problem)('Die Veröffentlichung hat sich geändert.');
+                const now = Date.now();
+                tx.create(ref.collection('creativeHistory').doc(String(revision)), {
+                    revision, circleRevision: ad.get('revision'), trackVersion: ad.get('item.version'), title: ad.get('item.name'),
+                    from: (_b = ad.get('creativeFrom')) !== null && _b !== void 0 ? _b : ad.get('start'), until: (_c = ad.get('stoppedAt')) !== null && _c !== void 0 ? _c : now, changedBy: uid, changedAt: now,
+                });
+                tx.update(ref, { item, revision: data.revision, creativeRevision: revision + 1, creativeFrom: now,
+                    state: 'active', serving: true, stoppedAt: del(), closeAt: del() });
+                return { state: 'active' };
+            }
             if (!isPackage || !ad.get('approvedAt') || !positive(ad.get('remaining')) || page.get('creator') !== uid)
                 throw deny();
             if (!Number.isSafeInteger(data.previous) || data.previous < 0 || !Number.isSafeInteger(data.slot) || data.slot < 0 ||
@@ -212,8 +264,8 @@ async function manage(uid, data, orderEmail) {
                 tx.update(ref, { state: 'active', serving: true });
                 return { state: 'active' };
             }
-            const now = Date.now(), from = (_b = ad.get('creativeFrom')) !== null && _b !== void 0 ? _b : ad.get('start');
-            const through = (_c = ad.get('stoppedAt')) !== null && _c !== void 0 ? _c : now;
+            const now = Date.now(), from = (_d = ad.get('creativeFrom')) !== null && _d !== void 0 ? _d : ad.get('start');
+            const through = (_e = ad.get('stoppedAt')) !== null && _e !== void 0 ? _e : now;
             tx.create(ref.collection('creativeHistory').doc(String(revision)), {
                 revision, trackVersion: ad.get('item.version'), from, until: through, changedBy: uid, changedAt: now,
             });
@@ -235,8 +287,17 @@ async function manage(uid, data, orderEmail) {
         }
         if (!isPackage)
             throw (0, campaignOffers_1.problem)('Bitte den Entwurf als Einblendungspaket neu speichern.');
-        if (circle)
+        if (circle) {
             await (0, circles_1.circleCreative)(tx, page, ad.get('circleId'), uid, ad.get('revision'), ad.get('item.cover'));
+            if (data.action === 'fund' && data.revision !== ad.get('revision')) {
+                // Older dialogs used the draft title. Only honor them when it still
+                // represents the published version and no newer draft exists.
+                const draft = await tx.get(page.ref.collection('circleDrafts').doc(ad.get('circleId')));
+                const rights = await tx.get(draft.ref.collection('publicationRights').doc(String(draft.get('edit'))));
+                if (data.revision !== undefined || rights.get('revision') !== ad.get('revision'))
+                    throw (0, campaignOffers_1.problem)('Die Veröffentlichung hat sich geändert.');
+            }
+        }
         else
             await verify(tx, ad);
         if (data.action === 'resume' && state === 'paused') {
@@ -251,8 +312,8 @@ async function manage(uid, data, orderEmail) {
         const [price, profile] = await tx.getAll(settings(), user);
         const quote = tariff(price);
         const contract = (0, purchaseConfirmation_1.purchaseContract)(orderEmail);
-        if (!quote || quote.version !== ((_d = data.quote) === null || _d === void 0 ? void 0 : _d.version) || quote.cents !== ((_e = data.quote) === null || _e === void 0 ? void 0 : _e.cents) ||
-            contract.sha256 !== ((_f = data.quote) === null || _f === void 0 ? void 0 : _f.contractHash))
+        if (!quote || quote.version !== ((_f = data.quote) === null || _f === void 0 ? void 0 : _f.version) || quote.cents !== ((_g = data.quote) === null || _g === void 0 ? void 0 : _g.cents) ||
+            contract.sha256 !== ((_h = data.quote) === null || _h === void 0 ? void 0 : _h.contractHash))
             throw (0, campaignOffers_1.problem)('Paketpreis und Bedingungen erneut bestätigen.');
         const balance = profile.data();
         if (!balance)
@@ -300,16 +361,26 @@ async function list(uid, data) {
         quote: tariff(price) ? { ...tariff(price), contractHash: (0, purchaseConfirmation_1.purchaseContract)().sha256 } : null, rows: rows.docs.slice(0, 20).filter(d => d.get('owner') === uid).map(d => ({ ...ownerRow(d), signature: d.get('signature') })),
         next: rows.size > 20 ? rows.docs[19].id : null };
 }
-function eligible(ad, host, uid, now) {
-    return (0, avatarPublication_1.isLiveAvatar)(host) && uid !== ad.get('owner') && host.get('userId') !== ad.get('owner') &&
+async function eligible(tx, ad, host, uid, now) {
+    if (!((0, avatarPublication_1.isLiveAvatar)(host) && uid !== ad.get('owner') && host.get('userId') !== ad.get('owner') &&
         (!ad.get('target') || ad.get('target') === host.id) && ad.get('start') <= now &&
-        (ad.get('packageSize') === impressions || now < ad.get('end'));
+        (ad.get('packageSize') === impressions || now < ad.get('end'))))
+        return false;
+    // The host can enter deletion after prefetch. Read all involved accounts
+    // together again in the same transaction that may record or bill the event.
+    const accounts = [host.get('userId'), ad.get('owner')];
+    if (!isGuest(uid))
+        accounts.push(uid);
+    const active = await (0, stripeAccountOwner_1.activeAccountOwners)(db(), accounts, tx);
+    return accounts.every(id => active.has(id));
 }
 const consentRef = (uid) => db().collection('timelineAdConsent').doc(uid);
 async function preference(uid, data) {
     const ref = consentRef(uid);
     return db().runTransaction(async (tx) => {
         var _a;
+        if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+            throw deny();
         const prev = await tx.get(ref), enabled = prev.get('enabled') === true, revision = (_a = prev.get('revision')) !== null && _a !== void 0 ? _a : null;
         if (data.action === 'preference' || data.enabled === enabled)
             return { enabled, revision };
@@ -345,10 +416,13 @@ async function inAudience(tx, ad, uid) {
     }
 }
 function knownUnavailable(e) { return ['not-found', 'failed-precondition', 'permission-denied'].includes(e === null || e === void 0 ? void 0 : e.code); }
-async function validTrack(tx, ad, withArtwork = false) {
+async function validTrack(tx, ad, uid, withArtwork = false) {
+    // A personal block only prevents this delivery.
     try {
         if (ad.get('kind') === 'circle') {
             const avatar = await tx.get(db().collection('avatars').doc(ad.get('pageId')));
+            if (!isGuest(uid) && (await tx.get((0, avatarAccess_1.memberRef)(avatar, uid))).get('blocked') === true)
+                return null;
             return await (0, circles_1.circleCreative)(tx, avatar, ad.get('circleId'), ad.get('owner'), ad.get('revision'), ad.get('item.cover'));
         }
         return await verify(tx, ad, withArtwork);
@@ -361,9 +435,63 @@ async function validTrack(tx, ad, withArtwork = false) {
     }
 }
 function daily(ad, now) {
-    return ad.ref.collection('days').doc(new Date(now).toISOString().slice(0, 10));
+    return ad.collection('days').doc(new Date(now).toISOString().slice(0, 10));
+}
+const memberAudienceId = (uid) => (0, mediaPricing_1.mediaKey)(['member', uid]);
+// Signed-in visits use one campaign marker and UTC-day markers. A view and
+// play on the same visit can fall on different days. Never infer an account
+// from a browser key, or modify aggregate delivery and billing counters.
+async function eraseAdAudience(tx, uid, visits) {
+    const member = memberAudienceId(uid);
+    const refs = new Map();
+    for (const visit of visits) {
+        const campaign = visit.get('campaignId');
+        if (visit.get('uid') !== uid || !(0, mediaPricing_1.validMediaId)(campaign))
+            continue;
+        const ad = ads().doc(campaign);
+        const viewer = ad.collection('audience').doc(member);
+        refs.set(viewer.path, viewer);
+        for (const field of ['view', 'play']) {
+            const time = visit.get(field);
+            if (!Number.isSafeInteger(time) || time < 0 || !Number.isFinite(new Date(time).getTime()))
+                continue;
+            const day = daily(ad, time).collection('audience').doc(member);
+            refs.set(day.path, day);
+        }
+    }
+    if (!refs.size)
+        return;
+    for (const person of await tx.getAll(...refs.values())) {
+        if (!person.exists)
+            continue;
+        const { listened, reached, ...evidence } = person.data();
+        if (listened === undefined && reached === undefined)
+            continue;
+        // Preserve the one-charge guard, including the case where a prior
+        // guest visit was billed. The browser's own marker stays untouched.
+        if (Object.keys(evidence).length)
+            tx.update(person.ref, { listened: del(), reached: del() });
+        else
+            tx.delete(person.ref);
+    }
 }
 const placement = (uid, host, id) => db().collection('timelineAdPlacements').doc((0, mediaPricing_1.mediaKey)([uid, host, id]));
+// Identifies the presentation, not a permission or a billable delivery. Every
+// opening still checks the current audience, rights, host and publication.
+function guestPresentation(ad, host, uid, replay) {
+    var _a;
+    return (0, mediaPricing_1.mediaKey)([ad.id, host.id, uid, String((_a = ad.get('creativeRevision')) !== null && _a !== void 0 ? _a : 0), String(replay)]);
+}
+function recordDelivery(tx, ticket, ad, host, uid, replay) {
+    var _a;
+    const delivered = Date.now();
+    // Only provisional guest events expire. The campaign's browser marker
+    // and a billed ticket remain the evidence for the single-charge rule.
+    tx.create(ticket, { campaignId: ad.id, host: host.id, uid, creativeRevision: (_a = ad.get('creativeRevision')) !== null && _a !== void 0 ? _a : 0, replay, delivered,
+        ...(isGuest(uid) && { expiresAt: admin.firestore.Timestamp.fromMillis(delivered + 60 * 60000) }) });
+    tx.update(ad.ref, { 'metrics.delivered': inc(1) });
+    tx.set(daily(ad.ref, delivered), { delivered: inc(1) }, { merge: true });
+}
 async function deliver(uid, data) {
     var _a;
     if (!(0, mediaPricing_1.validMediaId)(data.host))
@@ -388,20 +516,19 @@ async function deliver(uid, data) {
             var _a, _b;
             const ticket = placement(uid, hostRef.id, candidate.id).collection('visits').doc(key(data.visit));
             const [ad, host, existing] = await tx.getAll(candidate.ref, hostRef, ticket);
-            if (ad.get('state') !== 'active' || !eligible(ad, host, uid, Date.now()) || (isGuest(uid) && ad.get('followUp')))
+            if (ad.get('state') !== 'active' || (isGuest(uid) && ad.get('followUp')) || !await eligible(tx, ad, host, uid, Date.now()))
                 return null;
-            const item = await validTrack(tx, ad);
+            const item = await validTrack(tx, ad, uid);
             if (!item || !await inAudience(tx, ad, uid))
                 return null;
             const creativeRevision = (_a = ad.get('creativeRevision')) !== null && _a !== void 0 ? _a : 0;
             if (existing.exists && ((_b = existing.get('creativeRevision')) !== null && _b !== void 0 ? _b : 0) !== creativeRevision)
                 return null;
-            if (!existing.exists) {
-                tx.create(ticket, { campaignId: ad.id, host: host.id, uid, creativeRevision, replay: !!repeated, delivered: Date.now() });
-                tx.update(ad.ref, { 'metrics.delivered': inc(1) });
-                tx.set(daily(ad, Date.now()), { delivered: inc(1) }, { merge: true });
-            }
-            return { id: ad.id, artist: item.artist, name: item.name, ...('circle' in item ? { circle: item.circle, cover: item.cover } : { occurrence: item.occurrence }), visibleMs };
+            // Guest prefetches are stateless, even if an ad never reaches the screen.
+            if (!existing.exists && !isGuest(uid))
+                recordDelivery(tx, ticket, ad, host, uid, !!repeated);
+            return { id: ad.id, artist: item.artist, name: item.name, ...('circle' in item ? { circle: item.circle, cover: item.cover } : { occurrence: item.occurrence }), visibleMs,
+                ...(isGuest(uid) && { presentation: guestPresentation(ad, host, uid, !!repeated), replay: !!repeated }) };
         });
         if (result)
             return { ad: result };
@@ -409,6 +536,12 @@ async function deliver(uid, data) {
     return { next: !batch ? null : batch.size === 10 ? { after: batch.docs[9].id, wrapped } : !wrapped ? { wrapped: true } : null };
 }
 const isGuest = (uid) => uid.startsWith('guest-visit:');
+function clickTarget(ad, item) {
+    if ('circle' in item)
+        return { circle: item.circle };
+    return { item: { mediaId: item.mediaId, documentId: item.documentId, avatarId: item.avatarId, mediaType: 'audio', campaignId: ad.get('pageId'), timelineVersion: item.version, timelineGeneration: item.generation },
+        occurrence: { ...item.occurrence, timelineAdId: ad.id, timelineVersion: item.version, timelineGeneration: item.generation }, page: ad.get('pageId'), slot: item.slot, version: item.version };
+}
 async function event(uid, data) {
     if (!(0, mediaPricing_1.validMediaId)(data.host))
         throw deny();
@@ -416,19 +549,44 @@ async function event(uid, data) {
     const ticket = contact.collection('visits').doc(key(data.visit));
     const guest = isGuest(uid);
     const browser = data.browser;
-    if (guest && data.event !== 'click' && (typeof browser !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(browser)))
+    const measured = typeof browser === 'string' && /^[A-Za-z0-9_-]{32}$/.test(browser);
+    if (guest && !measured && data.event !== 'click')
         throw deny();
-    const viewer = ref.collection('audience').doc((0, mediaPricing_1.mediaKey)(guest ? ['browser', browser !== null && browser !== void 0 ? browser : uid] : ['member', uid]));
-    const browserRef = !guest && typeof browser === 'string' && /^[A-Za-z0-9_-]{32}$/.test(browser)
+    // An unmeasured guest may open the current offer without a persistent
+    // visit or click. Only opt-in starts the server-side visibility clock.
+    if (guest && (!measured || data.event === 'measure')) {
+        return (0, mediaPricing_2.runMediaTransaction)(db(), async (tx) => {
+            var _a, _b;
+            const [ad, host, seen] = await tx.getAll(ref, db().collection('avatars').doc(data.host), ticket);
+            const replay = data.replay === true;
+            if (ad.get('packageSize') !== impressions || ad.get('followUp') || !await eligible(tx, ad, host, uid, Date.now()) ||
+                !(ad.get('state') === 'active' || ad.get('state') === 'exhausted' && seen.get('view')))
+                return { available: false };
+            if (seen.exists && ((_a = seen.get('creativeRevision')) !== null && _a !== void 0 ? _a : 0) !== ((_b = ad.get('creativeRevision')) !== null && _b !== void 0 ? _b : 0))
+                return { available: false };
+            if ((!seen.exists || data.presentation != null) && data.presentation !== guestPresentation(ad, host, uid, replay))
+                return { available: false };
+            const item = await validTrack(tx, ad, uid, !measured);
+            if (!item)
+                return { available: false };
+            if (!measured)
+                return { available: true, ...clickTarget(ad, item) };
+            if (!seen.exists)
+                recordDelivery(tx, ticket, ad, host, uid, replay);
+            return { available: true };
+        });
+    }
+    const viewer = ref.collection('audience').doc(guest ? (0, mediaPricing_1.mediaKey)(['browser', browser !== null && browser !== void 0 ? browser : uid]) : memberAudienceId(uid));
+    const browserRef = !guest && measured
         ? ref.collection('audience').doc((0, mediaPricing_1.mediaKey)(['browser', browser])) : null;
     return (0, mediaPricing_2.runMediaTransaction)(db(), async (tx) => {
         var _a, _b, _c, _d, _e;
         const now = Date.now(), type = data.event;
-        const dayRef = ref.collection('days').doc(new Date(now).toISOString().slice(0, 10));
+        const dayRef = daily(ref, now);
         const dayPerson = dayRef.collection('audience').doc(viewer.id);
         const [ad, seen, host, person, seenToday] = await tx.getAll(ref, ticket, db().collection('avatars').doc(data.host), viewer, dayPerson);
         if (!seen.exists || ((_a = seen.get('creativeRevision')) !== null && _a !== void 0 ? _a : 0) !== ((_b = ad.get('creativeRevision')) !== null && _b !== void 0 ? _b : 0) ||
-            ad.get('packageSize') !== impressions || !eligible(ad, host, uid, now) ||
+            ad.get('packageSize') !== impressions || !await eligible(tx, ad, host, uid, now) ||
             !(ad.get('state') === 'active' || ad.get('state') === 'exhausted' && seen.get('view')))
             return { available: false };
         const sameBrowser = browserRef ? await tx.get(browserRef) : null;
@@ -436,7 +594,7 @@ async function event(uid, data) {
         const linkedGuest = (sameBrowser === null || sameBrowser === void 0 ? void 0 : sameBrowser.get('billed')) && (!browserMember || browserMember === viewer.id);
         if (!await inAudience(tx, ad, uid))
             return { available: false };
-        const item = await validTrack(tx, ad, type === 'click');
+        const item = await validTrack(tx, ad, uid, type === 'click');
         if (!item)
             return { available: false };
         const started = seen.get('play');
@@ -484,6 +642,8 @@ async function event(uid, data) {
                     delta['metrics.view'] = inc(1);
                     delta['metrics.billed'] = inc(1);
                     mark.billed = true;
+                    if (guest)
+                        mark.expiresAt = del();
                     if (left === 1) {
                         delta.state = 'exhausted';
                         delta.serving = del();
@@ -542,10 +702,7 @@ async function event(uid, data) {
         }
         if (Object.keys(audience).length)
             tx.set(viewer, audience, { merge: true });
-        if ('circle' in item)
-            return { available: true, ...(type === 'click' && { circle: item.circle }) };
-        return { available: true, ...(type === 'click' && { item: { mediaId: item.mediaId, documentId: item.documentId, avatarId: item.avatarId, mediaType: 'audio', campaignId: ad.get('pageId'), timelineVersion: item.version, timelineGeneration: item.generation },
-                occurrence: { ...item.occurrence, timelineAdId: ad.id, timelineVersion: item.version, timelineGeneration: item.generation }, page: ad.get('pageId'), slot: item.slot, version: item.version }) };
+        return { available: true, ...(type === 'click' && clickTarget(ad, item)) };
     });
 }
 async function report(uid, data) {
@@ -611,6 +768,13 @@ exports.timelineAdAction = (0, https_1.onCall)({ region: 'us-central1' }, async 
             const ad = await tx.get(ads().doc(key(data.id)));
             if (!ad.exists || !ad.get('approvedAt') || ad.get('kind') === 'circle')
                 throw deny();
+            if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, ad.get('owner'))) {
+                if ((await tx.get(db().collection('accountErasures').doc(ad.get('owner')))).exists)
+                    throw deny();
+                // The cart removes definitively unavailable offers. Keep the selection
+                // retryable when a temporary reservation might still be released.
+                throw new https_1.HttpsError('unavailable', 'Angebot vorübergehend nicht verfügbar.');
+            }
             const item = await verify(tx, ad);
             return { ...item.occurrence, timelineAdId: ad.id, timelineVersion: item.version, timelineGeneration: item.generation };
         }, { readOnly: true });

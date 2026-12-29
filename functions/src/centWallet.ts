@@ -16,8 +16,10 @@ export function walletAmount(profile:Profile, field:Field='credits'):number {
   return total;
 }
 
-export async function normalizeWallet(ref: FirebaseFirestore.DocumentReference) {
+export async function normalizeWallet(ref: FirebaseFirestore.DocumentReference,
+  authorize?:(tx:FirebaseFirestore.Transaction)=>Promise<void>) {
   return ref.firestore.runTransaction(async tx => {
+    await authorize?.(tx);
     const profile = await tx.get(ref);
     if (!profile.exists) return null;
     const data = profile.data()!;

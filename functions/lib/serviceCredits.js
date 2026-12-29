@@ -33,7 +33,8 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.spendServiceCredits = exports.normalizeCreditWallet = exports.liveAvatarCost = void 0;
+exports.spendServiceCredits = exports.normalizeCreditWallet = exports.isLiveAvatarModel = exports.liveAvatarCost = void 0;
+exports.livePlaybackModel = livePlaybackModel;
 exports.generationRef = generationRef;
 exports.ownedAvatar = ownedAvatar;
 exports.refundLiveAvatar = refundLiveAvatar;
@@ -44,6 +45,19 @@ const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 exports.liveAvatarCost = 250;
+// bitHuman selects the rendering model when LiveKit opens AvatarSession.
+// The agent generation API only receives the source media and prompt.
+const isLiveAvatarModel = (value) => value === 'essence' || value === 'expression';
+exports.isLiveAvatarModel = isLiveAvatarModel;
+function livePlaybackModel(selected, readyModels) {
+    if (!readyModels.length)
+        return undefined;
+    const recorded = new Set(readyModels.filter(value => value != null));
+    // Legacy receipts can lack a model. Prefer a single recorded choice over
+    // the SDK default whenever the old profile has no model of its own.
+    const model = selected !== null && selected !== void 0 ? selected : (recorded.size === 0 ? 'essence' : recorded.size === 1 ? [...recorded][0] : undefined);
+    return (0, exports.isLiveAvatarModel)(model) && (!recorded.size || recorded.has(model)) ? model : undefined;
+}
 function generationRef(uid, id) {
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
         throw new https_1.HttpsError('invalid-argument', 'Invalid generation request.');
@@ -87,11 +101,12 @@ async function refundLiveAvatar(tx, receipt, reason) {
     const amount = debit.get('creditUnit') === 'cent' ? debit.get('credits') : debit.get('credits') * 10;
     const refund = user.collection('transactions').doc();
     const now = admin.firestore.FieldValue.serverTimestamp();
-    tx.create(refund, { type: 'service_refund', userId: uid, service: 'liveAvatar', credits: amount, creditUnit: 'cent',
+    const { changes, debtOffsetCents } = (0, marketWallet_1.serviceRefundPosting)(profile, amount, (_a = debit.get('earnedUsed')) !== null && _a !== void 0 ? _a : 0);
+    tx.create(refund, { type: 'service_refund', userId: uid, service: 'liveAvatar', credits: amount, creditUnit: 'cent', debtOffsetCents,
         avatarId: receipt.get('avatarId'), generationRequestId: receipt.id, originalTransactionId: debitId,
         status: 'completed', createdAt: now, reason });
     tx.update(debit.ref, { status: 'refunded', refundTransactionId: refund.id });
-    tx.update(user, (0, marketWallet_1.refundServiceFunds)(profile, amount, (_a = debit.get('earnedUsed')) !== null && _a !== void 0 ? _a : 0));
+    tx.update(user, changes);
     tx.update(receipt.ref, { state: 'refunded', refundTransactionId: refund.id, refundedAt: now, reason });
     return { status: 'refunded' };
 }
@@ -141,6 +156,9 @@ exports.spendServiceCredits = (0, https_1.onCall)({ region: 'us-central1' }, asy
                     throw new https_1.HttpsError('already-exists', 'This payment belongs to a different request.');
                 }
                 return { ok: true, remaining: previous.get('remaining') };
+            }
+            if (!(0, exports.isLiveAvatarModel)(metadata.model)) {
+                throw new https_1.HttpsError('invalid-argument', 'Invalid live avatar model.');
             }
         }
         else if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid)) {

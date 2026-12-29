@@ -35,11 +35,13 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.clean = void 0;
 exports.isPrincipalAddress = isPrincipalAddress;
+exports.requirePrincipal = requirePrincipal;
 exports.campaignRole = campaignRole;
 exports.appointAdmin = appointAdmin;
 exports.catalogPage = catalogPage;
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const avatarPublication_1 = require("./avatarPublication");
 const campaignSeats_1 = require("./campaignSeats");
 const mediaPricing_1 = require("./mediaPricing");
@@ -48,13 +50,19 @@ const roles = () => admin.firestore().collection('campaignAdmins');
 function isPrincipalAddress(email) {
     return (email === null || email === void 0 ? void 0 : email.toLowerCase()) === rootEmail;
 }
-async function campaignRole(uid) {
+async function requirePrincipal(tx, uid) {
+    if (!uid || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid) || await campaignRole(uid, tx) !== 'principal')
+        throw new https_1.HttpsError('permission-denied', 'principal-required');
+}
+async function campaignRole(uid, tx) {
     const user = await admin.auth().getUser(uid);
     if (user.disabled || !user.emailVerified)
         return 'none';
     if (isPrincipalAddress(user.email)) {
         const binding = admin.firestore().doc('campaignSettings/principal');
-        const isRoot = await binding.firestore.runTransaction(async (tx) => {
+        // A recheck inside a write must read the existing binding in that
+        // transaction. Only the normal entry point can establish a new one.
+        const isRoot = tx ? (await tx.get(binding)).get('uid') === uid : await binding.firestore.runTransaction(async (tx) => {
             const saved = await tx.get(binding);
             if (saved.exists)
                 return saved.get('uid') === uid;
@@ -64,7 +72,8 @@ async function campaignRole(uid) {
         if (isRoot)
             return 'principal';
     }
-    return (await roles().doc(uid).get()).exists ? 'admin' : 'none';
+    const role = roles().doc(uid);
+    return (tx ? await tx.get(role) : await role.get()).exists ? 'admin' : 'none';
 }
 async function appointAdmin(uid, email) {
     if (await campaignRole(uid) !== 'principal')
@@ -74,7 +83,13 @@ async function appointAdmin(uid, email) {
     const user = await admin.auth().getUserByEmail(email.trim());
     if (!user.emailVerified || user.disabled)
         throw new https_1.HttpsError('failed-precondition', 'Verified account required.');
-    await roles().doc(user.uid).set({ appointedBy: uid, email: user.email, appointedAt: admin.firestore.FieldValue.serverTimestamp() });
+    const role = roles().doc(user.uid);
+    await role.firestore.runTransaction(async (tx) => {
+        await requirePrincipal(tx, uid);
+        if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, user.uid))
+            throw new https_1.HttpsError('failed-precondition', 'Account unavailable.');
+        tx.set(role, { appointedBy: uid, email: user.email, appointedAt: admin.firestore.FieldValue.serverTimestamp() });
+    });
     return { ok: true };
 }
 const types = Object.keys(mediaPricing_1.mediaFolders);
@@ -113,7 +128,7 @@ async function catalogPage(input) {
         if (!search.every(word => words.includes(word)) || (tag && ![category, ...tags].some(t => t.toLocaleLowerCase() === tag)))
             return [];
         return [{ avatarId: a.id, mediaId: d.get('id') || d.id, documentId: d.id, mediaType: kind, name: title, owner, ownerId: a.get('userId'), tags, category,
-                version: (0, campaignSeats_1.sourceVersion)({ key: (0, mediaPricing_1.mediaKey)([a.id, kind, d.id]), sellerId: a.get('userId'), mediaUrl: d.get('url'), sourceCreatedAt: d.createTime }) }];
+                version: (0, campaignSeats_1.sourceVersion)({ key: (0, mediaPricing_1.mediaKey)([a.id, kind, d.id]), sellerId: a.get('userId'), mediaUrl: (0, mediaPricing_1.identityUrl)(d.data()), sourceCreatedAt: d.createTime }) }];
     });
     const next = page.size === 80 ? { group: index, after: page.docs[79].ref.path } : index + 1 < selected.length ? { group: index + 1 } : null;
     return { items, next };

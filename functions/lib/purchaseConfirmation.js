@@ -193,7 +193,7 @@ async function deliverConfirmation(ref, transport) {
     var _a, _b;
     const db = ref.firestore, now = Date.now();
     const claimed = await db.runTransaction(async (tx) => {
-        var _a;
+        var _a, _b;
         const doc = await tx.get(ref), job = doc.data();
         if (!job || !['pending', 'sending'].includes(job.state) || job.nextAttemptAt > now)
             return;
@@ -206,9 +206,16 @@ async function deliverConfirmation(ref, transport) {
             tx.update(ref, { state: 'review', reason: 'provider_idempotency_window', nextAttemptAt: admin.firestore.FieldValue.delete() });
             return;
         }
+        // Cover crashes during recipient lookup or preparation of an attachment.
+        // Keep this separate from the provider's window after a possible delivery.
+        if (!job.firstDispatchAt && job.preparationStartedAt != null && job.preparationStartedAt + retryWindow <= now) {
+            tx.update(ref, { state: 'review', reason: 'preparation_failed', nextAttemptAt: admin.firestore.FieldValue.delete() });
+            return;
+        }
         const attempts = job.attempts + 1;
         const idempotencyKey = (_a = job.brevoIdempotencyKey) !== null && _a !== void 0 ? _a : (0, node_crypto_1.randomUUID)();
-        tx.update(ref, { state: 'sending', attempts, brevoIdempotencyKey: idempotencyKey, nextAttemptAt: now + leaseMs });
+        tx.update(ref, { state: 'sending', attempts, brevoIdempotencyKey: idempotencyKey, nextAttemptAt: now + leaseMs,
+            preparationStartedAt: (_b = job.preparationStartedAt) !== null && _b !== void 0 ? _b : now });
         return { confirmation: job.confirmation, message: job.message, attempts, idempotencyKey, firstDispatchAt: job.firstDispatchAt };
     });
     if (!claimed)

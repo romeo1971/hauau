@@ -45,6 +45,9 @@ void main() {
         ],
         'labels': {
           'commentAnonymous': 'Mitglied',
+          'commentDeletedUser': 'Benutzer gelöscht',
+          'commentAdminNote': 'Hinweis von hauau',
+          'commentChooseAvatar': 'Avatar wählen',
           'commentsUnavailable': 'Keine Inhalte verfügbar',
           'retry': 'Erneut laden',
           'commentTextPlaceholderFor': 'Kommentar schreiben · {name}',
@@ -391,6 +394,70 @@ void main() {
       await settle();
       expect(visible().last['viewId'], 2);
       expect(visible().last['ids'], contains('post0'));
+      state['authorChoices'] = [
+        {'id': 'first', 'name': 'A'},
+        {'id': 'second', 'name': 'B'},
+      ];
+      state['rows'] = [
+        {
+          'id': 'retired',
+          'data': {
+            'comment': 'Original',
+            'displayName': 'Previous',
+            'authorDeleted': true,
+            'adminNote': '<b>Explanation</b>',
+          },
+        },
+        {
+          'id': 'existing',
+          'data': {
+            'parentCommentId': 'retired',
+            'comment': 'Earlier reply',
+            'displayName': 'Mira',
+          },
+        },
+      ];
+      await settle();
+      expect(content(), contains('Benutzer gelöscht'));
+      expect(content(), isNot(contains('Previous')));
+      expect(content(), contains('Hinweis von hauau'));
+      expect(content(), contains('<b>Explanation</b>'));
+      expect(content(), contains('Earlier reply'));
+      expect(
+        frame.contentDocument!.querySelector('[data-reply-target="retired"]'),
+        isNull,
+      );
+      expect(
+        frame.contentDocument!.querySelector('[data-report-comment="retired"]'),
+        isNull,
+      );
+      type('Selected author');
+      expect(get('[data-comments-send]').hasAttribute('disabled'), isTrue);
+      final author = get('[name="authorAvatarId"]') as web.HTMLSelectElement;
+      author
+        ..value = 'second'
+        ..dispatchEvent(web.Event('change'));
+      get('#commentsSheetClose').click();
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      state['view'] = messages.lastWhere((m) => m['action'] == 'close')['view'];
+      final choices = state['authorChoices'];
+      state['authorChoices'] = null;
+      frame.remove();
+      await open();
+      expect(input().value, 'Selected author');
+      expect(get('[data-comments-send]').hasAttribute('disabled'), isTrue);
+      state['authorChoices'] = choices;
+      await emit();
+      expect(
+        (get('[name="authorAvatarId"]') as web.HTMLSelectElement).value,
+        'second',
+      );
+      get('[data-comments-send]').click();
+      await emit();
+      expect(
+        messages.lastWhere((m) => m['action'] == 'comment')['authorAvatarId'],
+        'second',
+      );
       state.addAll({
         'open': false,
         'panel': null,

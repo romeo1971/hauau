@@ -1,11 +1,41 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {readFile} = require('node:fs/promises');
+const {readFile,readdir} = require('node:fs/promises');
 const path = require('node:path');
 
 const project = path.join(__dirname, '../..');
 const source = file => readFile(path.join(project, file), 'utf8').then(JSON.parse);
 const placeholders = text => (text.match(/\{[\w]+\}/g) || []).sort();
+
+test('the language template covers the app and each direct Dart key has local copy and matching parameters',async()=>{
+  const [de,en,template]=await Promise.all(['de','en','lang.template'].map(name=>source('assets/lang/'+name+'.json')));
+  assert.deepEqual(Object.keys(template).sort(),Object.keys(de).sort());
+  assert.deepEqual(template,en);
+  const required=new Set(['common.irreversible','common.deleteForever','chat.cardMinimum','common.reorder',
+    'playlists.documentId','playlists.deleteWarning','chat.deleteMany','chat.deleteWarning','common.removePost',
+    'playlist.timeline.hideMedia','playlist.timeline.showMedia','campaignShop.downloadStorage',
+    'transactions.creditPurchase','transactions.creditEarned','transactions.creditSpent',
+    'transactions.mediaPurchase','transactions.duplicateMediaPayment']);
+  for(const name of await readdir(path.join(project,'lib'),{recursive:true})){
+    if(!name.endsWith('.dart'))continue;
+    const dart=await readFile(path.join(project,'lib',name),'utf8');
+    for(const [,key] of dart.matchAll(/\.t\(\s*['"]([\w.-]+)['"]/g))required.add(key);
+    // Label helpers, switches and ternaries also select keys before calling t().
+    for(const [,key] of dart.matchAll(/['"]([\w-]+(?:\.[\w-]+)+)['"]/g)){
+      if(Object.hasOwn(de,key))required.add(key);
+    }
+  }
+  const names=(await readdir(path.join(project,'assets/lang'))).filter(name=>name.endsWith('.json'));
+  assert.ok(names.includes('lang.template.json'));
+  for(const name of names){
+    const labels=await source('assets/lang/'+name);
+    assert.deepEqual(Object.keys(labels).sort(),Object.keys(template).sort(),name);
+    for(const key of new Set([...Object.keys(template),...required])){
+      assert.ok(typeof labels[key]==='string'&&labels[key].trim(),name+' '+key);
+      assert.deepEqual(placeholders(labels[key]),placeholders(de[key]),name+' '+key);
+    }
+  }
+});
 
 test('a free file carries no extra currency into the cart total', async () => {
   const {cartPrices} = await import('../../web/campaign-cart.js');
@@ -55,12 +85,12 @@ test('every language offered by the landing page serves complete local shop copy
   });
 
   const template = await source('assets/lang/lang.template.json');
-  const keys = Object.keys(template).filter(key => key.startsWith('campaignShop.')).sort();
+  const keys = Object.keys(template).filter(key => key.startsWith('campaignShop.') || key.startsWith('contract.')).sort();
   assert.ok(keys.includes('campaignShop.deliveryConsent'));
   assert.ok(keys.includes('campaignShop.previewCreditResult'));
   for (const locale of locales) {
     const labels = await landingCatalog(locale);
-    assert.deepEqual(Object.keys(labels).filter(key => key.startsWith('campaignShop.')).sort(), keys, locale);
+    assert.deepEqual(Object.keys(labels).filter(key => key.startsWith('campaignShop.') || key.startsWith('contract.')).sort(), keys, locale);
     for (const key of keys) {
       const label = labels[key];
       assert.ok(typeof label === 'string' && label.trim(), locale + ' ' + key);

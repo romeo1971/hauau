@@ -1,25 +1,92 @@
 import {node,el,button,invoke} from './promotion-client.js';
 import {cartItemLabel,hasCartPrice,recentGuestPurchase,rememberCartOrder,completeCartOrder} from './campaign-cart.js';
-import {priceLabel} from './campaign-templates.js';
+import {priceLabel,publicPhotos} from './campaign-templates.js';
 import {styleMediaDialog,bindMediaDismiss} from './campaign-look.js';
 
 // A storefront keeps a short-lived preview per file so repeated placements share one read.
-export function campaignPreviews(campaignId,{creatorPreview=false,localPreview}={}){
+export function campaignPreviews(campaignId,{creatorPreview=false,localPreview,labels={},publication,viewer,publicItems=[],checkedPhotos,retained=[],onAccessError}={}){
   const cache=new Map(),tiles=new WeakMap();
+  const failed=new Map();
+  // Only small public previews from the same tab, revision and visitor.
+  // Opening the viewer still requires a successful version and access check.
+  const {scope,photos,slots,previewKey}=publicPhotos(campaignId,publication,viewer,publicItems);
+  // The owner's previous thumbnails stay separate from the public photo store.
+  if(creatorPreview)for(const item of retained){
+    if(item?.mediaType==='image'&&item.photoVersion&&item.thumbnail?.length<=250000&&/^data:image\/(jpeg|webp|png);base64,/.test(item.thumbnail)){
+      photos.set(previewKey(item),{version:item.photoVersion,url:item.thumbnail});
+    }
+  }
+  let closed=false;
+  function remember(id,file){
+    if(closed)return;
+    if(file?.version&&file.url?.length<=250000&&/^data:image\/(jpeg|webp|png);base64,/.test(file.url))photos.set(id,file);
+    else photos.delete(id);
+    if(scope)storePhotos();
+  }
+  function storePhotos(){
+    try{
+      sessionStorage.setItem('hauau.landingPhotos',JSON.stringify({scope,images:[...photos]}));
+    }catch{}
+  }
+  function cacheRead(id,result,validating=false){
+    cache.set(id,{until:Date.now()+30000,result,validating});
+    return result;
+  }
+  if(scope&&checkedPhotos){
+    let updated=false;
+    slots.forEach((id,index)=>{
+      if(!id||cache.has(id))return;
+      const file=checkedPhotos[publicItems[index].version];
+      if(!file?.version)return;
+      if(file.unchanged){
+        if(photos.get(id)?.version!==file.version)return;
+      }else{
+        if(!file.url||file.url.length>250000||!file.url.startsWith('data:image/jpeg;base64,'))return;
+        photos.set(id,file);updated=true;
+      }
+      cacheRead(id,Promise.resolve(photos.get(id)));
+    });
+    if(updated)storePhotos();
+  }
   const visible=new IntersectionObserver(entries=>{
     for(const entry of entries)if(entry.isIntersecting){
       visible.unobserve(entry.target);tiles.get(entry.target)?.();
     }
   });
-  function fetchPreview(item,{displayImage=false}={}){
+  function fetchPreview(item,{displayImage=false,retainedDisplay}={}){
     const full=creatorPreview&&displayImage&&item.mediaType==='image';
-    const id=JSON.stringify([item.avatarId,item.mediaType,item.documentId,creatorPreview?item.version:null,full]);
+    // A reduced display image can validate the card, never satisfy a full-screen request.
+    const id=previewKey(item,full);
     const saved=cache.get(id);
-    if(saved&&Date.now()<saved.until)return saved.result;
+    if(saved&&Date.now()<saved.until){
+      if(saved.validating&&!retainedDisplay)return saved.result.then(data=>data.unchanged?fetchPreview(item,{displayImage}):data);
+      return saved.result;
+    }
+    const reusable=(scope||creatorPreview&&!full)&&item.mediaType==='image'&&item.version;
+    const photo=reusable&&photos.get(id);
+    const knownVersion=photo?.version||retainedDisplay?.dataset.displayVersion;
     const result=(localPreview?localPreview(item):invoke('getMediaOfferPreview',{avatarId:item.avatarId,mediaType:item.mediaType,documentId:item.documentId,mediaId:item.mediaId,
+      ...(knownVersion&&{knownVersion}),
       ...(creatorPreview?{creatorPreview:true,version:item.version,...(full&&{displayImage:true})}:{campaignId})}))
-      .catch(error=>{if(cache.get(id)?.result===result)cache.delete(id);throw error;});
-    cache.set(id,{until:Date.now()+30000,result});return result;
+      .then(data=>{
+        if(photo&&data.unchanged&&data.version===photo.version)return photo;
+        if(retainedDisplay&&data.unchanged){
+          if(cache.get(id)?.result===result)cache.delete(id);
+          return data;
+        }
+        if(reusable)remember(id,data);
+        return data;
+      })
+      .catch(error=>{
+        if(cache.get(id)?.result===result)cache.delete(id);
+        // A cancelled request on a second reload does not revoke a photo.
+        if(photo&&scope&&/^(functions\/)?(permission-denied|unauthenticated|not-found|failed-precondition)$/.test(error?.code)){
+          remember(id,null);
+        }
+        if(!closed&&creatorPreview)onAccessError?.(error,item);
+        throw error;
+      });
+    return cacheRead(id,result,!!retainedDisplay);
   }
   function observe(cover,item,sleeve,paintArtwork=()=>{},{eager=false}={}){
     function paint(source){
@@ -27,7 +94,7 @@ export function campaignPreviews(campaignId,{creatorPreview=false,localPreview}=
       if(!sleeve.querySelector('[data-full-photo]'))sleeve.replaceChildren(source);
       paintArtwork(source);
     }
-    tiles.set(cover,async()=>{
+    async function load(){
       try{
         if(!cover.isConnected)return;
         if(item.thumbnail){
@@ -40,7 +107,8 @@ export function campaignPreviews(campaignId,{creatorPreview=false,localPreview}=
         }
         if(item.mediaType==='audio'||!cover.isConnected)return;
         const {url}=await fetchPreview(item);
-        if(!url||!cover.isConnected)return;
+        if(!cover.isConnected)return;
+        if(!url)throw Error();
         if(item.mediaType==='video'){
           const video=node('video');video.muted=true;video.playsInline=true;video.preload='auto';video.src=url;
           video.addEventListener('loadeddata',()=>{
@@ -51,21 +119,45 @@ export function campaignPreviews(campaignId,{creatorPreview=false,localPreview}=
             }finally{video.removeAttribute('src');video.load();}
           },{once:true});
         }else{
+          const shown=sleeve.querySelector('img');
+          if(scope&&shown?.naturalWidth&&shown.getAttribute('src')===url)return;
           const image=node('img');image.className='release-cover';image.alt='';image.src=url;
-          await image.decode();
+          try{await image.decode();}
+          catch(error){cache.delete(previewKey(item));if(scope||creatorPreview)remember(previewKey(item),null);throw error;}
           paint(image);
         }
-      }catch{/* The artwork button retries through the regular preview action. */}
-    });
+      }catch{
+        if(scope&&item.mediaType==='image'&&!photos.has(previewKey(item))){
+          sleeve.replaceChildren();
+          cover.querySelector('.shop-mini')?.replaceChildren();
+        }
+        if(!campaignId||item.mediaType!=='image'||!cover.isConnected||sleeve.querySelector('img'))return;
+        const prompt=node('span',[labels['campaignAdmin.previewUnavailable'],labels['campaignShop.retryTranslation']].filter(Boolean).join('\n'));
+        prompt.className='shop-retry';sleeve.replaceChildren(prompt);
+        const key=previewKey(item);
+        if(!failed.has(key))failed.set(key,new Set());
+        failed.get(key).add(load);
+        const retry=()=>{
+          const tasks=failed.get(key);failed.delete(key);
+          tasks?.forEach(task=>task());
+        };
+        cover.onclickRetry=retry;
+        sleeve.onclick=retry;
+      }
+    }
+    if(campaignId&&item.mediaType==='image')cover.addEventListener('click',()=>cover.onclickRetry?.());
+    tiles.set(cover,load);
     if(eager)queueMicrotask(tiles.get(cover));else visible.observe(cover);
   }
   function observeDisplay(cover,item,sleeve){
     if(!creatorPreview||item.mediaType!=='image')return;
     tiles.set(cover,async()=>{
       try{
-        const {url}=await fetchPreview(item,{displayImage:true});
+        const retainedDisplay=sleeve.querySelector('img[data-retained][data-display-version]');
+        const {url,version}=await fetchPreview(item,{displayImage:true,retainedDisplay});
         if(!url||!cover.isConnected)return;
         const image=node('img');image.alt='';image.dataset.fullPhoto='';image.src=url;
+        if(version)image.dataset.displayVersion=version;
         await image.decode();
         if(cover.isConnected)sleeve.replaceChildren(image);
       }catch{/* Keep the smaller preview while the original size is unavailable. */}
@@ -75,7 +167,8 @@ export function campaignPreviews(campaignId,{creatorPreview=false,localPreview}=
   function clearTiles(host){
     for(const tile of host.querySelectorAll('.media-list-preview'))visible.unobserve(tile);
   }
-  return {fetchPreview,observe,observeDisplay,clearTiles,close(){visible.disconnect();cache.clear();}};
+  return {fetchPreview,observe,observeDisplay,clearTiles,photo:item=>photos.get(previewKey(item)),
+    close(){closed=true;visible.disconnect();cache.clear();photos.clear();failed.clear();}};
 }
 export function landingMedia(item,previews,sleeve,labels={}){
   const t=(key,fallback)=>labels['campaignShop.'+key]||fallback;
@@ -85,7 +178,9 @@ export function landingMedia(item,previews,sleeve,labels={}){
     styleMediaDialog(dialog,open);
     el('landingMediaClose').textContent=t('close','Schließen');
     open.closest('.scene-shop')?.querySelectorAll('audio,video').forEach(media=>media.pause());
-    el('landingMediaTitle').textContent=item.name;host.replaceChildren();dialog.showModal();
+    const caption=item.mediaType==='image'&&open.closest('.shop-product')?.querySelector('.shop-caption');
+    const title=caption?.textContent||item.name;
+    el('landingMediaTitle').textContent=title;host.replaceChildren();dialog.showModal();
     const waiting=node('p',t('loadingPreview','Vorschau wird geladen …'));host.append(waiting);
     const valid=()=>dialog.open&&waiting.parentNode===host;
     try{
@@ -97,10 +192,10 @@ export function landingMedia(item,previews,sleeve,labels={}){
       if(previous?.source!==source||previous.media.error){
         const media=node(playable?item.mediaType:'img');
         if(playable){media.controls=true;media.playsInline=true;if(item.mediaType==='video'&&item.thumbnail)media.poster=item.thumbnail;}
-        else media.alt=item.name;
         media.src=source;previous={source,media};
       }
       const {media}=previous;
+      if(!playable)media.alt=title;
       if(item.mediaType==='audio'&&item.thumbnail&&open.closest('.scene-shop')){
         const cover=node('img');cover.className='viewer-cover';cover.alt='';cover.src=item.thumbnail;
         host.replaceChildren(cover,media);
@@ -109,11 +204,14 @@ export function landingMedia(item,previews,sleeve,labels={}){
         if(item.mediaType==='audio')media.ontimeupdate=()=>{if(media.currentTime>=20){media.pause();media.currentTime=0;}};
         await media.play().catch(()=>{});
       }
-    }catch(error){if(valid())waiting.textContent=error.message;}
+    }catch(error){if(valid())waiting.textContent=labels['campaignAdmin.previewUnavailable']||error.message;}
   });
   open.className='release-cover-link';
   open.setAttribute('aria-haspopup','dialog');
-  open.refreshLanguage=()=>open.setAttribute('aria-label',[item.name,labels['campaignShop.'+item.mediaType]].filter(Boolean).join(' · '));
+  open.refreshLanguage=()=>{
+    const caption=item.mediaType==='image'&&open.closest('.shop-product')?.querySelector('.shop-caption');
+    open.setAttribute('aria-label',caption?.textContent||[item.name,labels['campaignShop.'+item.mediaType]].filter(Boolean).join(' · '));
+  };
   open.refreshLanguage();
   open.append(sleeve);return open;
 }
@@ -163,7 +261,7 @@ export async function quoteCart(items,campaignId,uid,labels,force,current){
   try{sessionStorage.setItem(key,JSON.stringify({scope,quote}));}catch{}
   return quote;
 }
-export function cartPayment(items,campaignId,uid,labels,current){
+export function cartPayment(items,campaignId,uid,labels,current,selection){
   const input=checkoutItems(items,true);
   return async function pay(method,quote){
     if(!current())return;
@@ -226,19 +324,19 @@ export function cartPayment(items,campaignId,uid,labels,current){
       if(!active())return;
       if(basket){
         if(!/^[a-f0-9]{64}$/.test(result.basket))throw Error(labels['campaignShop.unavailable']);
-        rememberCartOrder(result.basket,key,items,!uid,campaignId);
+        rememberCartOrder(result.basket,key,items,!uid,campaignId,selection);
         sessionStorage.setItem('hauau.cart.activeBasket.'+campaignId,JSON.stringify({basket:result.basket,uid}));
         sessionStorage.setItem('hauau.basket.resume.'+result.basket,basket.resumeToken);
         location.assign('/promotion.html?basket='+result.basket);
         return true;
       }
-      rememberCartOrder(result.order,key,items,!uid,campaignId);
+      rememberCartOrder(result.order,key,items,!uid,campaignId,selection);
       if(result.url){const url=new URL(result.url);if(url.origin!=='https://checkout.stripe.com')throw Error('Ungültiger Checkout.');location.assign(url.href);return true;}
       if(!result.ok)throw Error('Zahlung noch offen.');
       completeCartOrder(result.order);location.assign('/promotion.html?order='+encodeURIComponent(result.order)+'&campaign='+encodeURIComponent(campaignId));return true;
     }catch(e){
       if(!current()||sessionStorage.getItem(key)!==requestId)return;
-      if(e.details?.reason==='checkout_expired')sessionStorage.removeItem(key);
+      if(['checkout_expired','credit_sale_unavailable'].includes(e.details?.reason))sessionStorage.removeItem(key);
       throw e;
     }
   };

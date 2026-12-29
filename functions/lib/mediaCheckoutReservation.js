@@ -33,9 +33,11 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.orderRef = void 0;
+exports.PendingCart = exports.orderRef = void 0;
 exports.openBuyerCheckouts = openBuyerCheckouts;
 exports.checkExpiredBuyerCheckouts = checkExpiredBuyerCheckouts;
+exports.checkExpiredCheckouts = checkExpiredCheckouts;
+exports.withCartCheck = withCartCheck;
 exports.currentOrder = currentOrder;
 exports.reserveOrder = reserveOrder;
 exports.prepareOrder = prepareOrder;
@@ -63,16 +65,24 @@ async function openBuyerCheckouts(uid, tx) {
         .select('expired', 'fulfilled', 'expires', 'sessionId', 'stripeAccount');
     const carts = db().collection('campaignMediaOrders').where('uid', '==', uid)
         .where('method', '==', 'stripe').where('state', '==', 'open')
-        .select('expires', 'session', 'stripeAccount');
+        .select('expires', 'session', 'stripeAccount', 'state');
     const [orders, baskets] = await Promise.all([tx ? tx.get(single) : single.get(), tx ? tx.get(carts) : carts.get()]);
     return [...orders.docs.filter(row => !row.get('expired') && !row.get('fulfilled')), ...baskets.docs];
 }
 // A failed staging request or lost provider response may leave no webhook.
 // Reconcile strictly after expiry, without creating, cancelling or capturing.
 async function checkExpiredBuyerCheckouts(uid, client) {
+    await checkExpiredCheckouts(await openBuyerCheckouts(uid), client);
+}
+async function checkExpiredCheckouts(orders, client) {
     var _a, _b, _c;
-    for (const row of await openBuyerCheckouts(uid)) {
+    for (const row of orders) {
+        if (!row.exists || !row.updateTime || !row.createTime)
+            continue;
+        const version = row.updateTime;
         const single = row.ref.parent.id === 'mediaCheckoutOrders';
+        if (single ? row.get('expired') || row.get('fulfilled') : row.get('state') !== 'open')
+            continue;
         // Legacy orders use the same 24-hour window as currentOrder.
         const expires = (_a = row.get('expires')) !== null && _a !== void 0 ? _a : Math.floor(row.createTime.toMillis() / 1000) + 86400;
         const id = row.get(single ? 'sessionId' : 'session');
@@ -101,7 +111,7 @@ async function checkExpiredBuyerCheckouts(uid, client) {
         const stages = await db().runTransaction(async (tx) => {
             var _a;
             const cart = await tx.get(row.ref);
-            if (!((_a = cart.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(row.updateTime)))
+            if (!((_a = cart.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(version)))
                 return [];
             if (cart.get('directFees'))
                 await (0, mediaDirectFees_1.releaseDirectFees)(tx, row.id);
@@ -111,12 +121,43 @@ async function checkExpiredBuyerCheckouts(uid, client) {
         await Promise.all([...new Set(stages)].map(mediaMoment_1.releaseCheckoutFiles));
     }
 }
+class PendingCart extends Error {
+    constructor(cart) {
+        super('Pending card checkout');
+        this.cart = cart;
+    }
+}
+exports.PendingCart = PendingCart;
+// Expiry ends the payment window, not a payment already made. Resolve the
+// specific prior cart outside Firestore, then repeat all ownership checks.
+async function withCartCheck(client, attempt) {
+    const checked = new Set();
+    for (;;) {
+        try {
+            return await attempt();
+        }
+        catch (error) {
+            if (!(error instanceof PendingCart))
+                throw error;
+            const { cart } = error;
+            if (checked.has(cart.id))
+                throw new v1_1.https.HttpsError('failed-precondition', 'Diese Kartenzahlung wird noch geprüft.');
+            checked.add(cart.id);
+            await (await Promise.resolve().then(() => __importStar(require('./campaignCart')))).reconcileBuyerCart(cart, client());
+        }
+    }
+}
 async function currentOrder(tx, uid, offer) {
     const cartLock = await tx.get(db().collection('campaignBuyerReservations').doc((0, mediaPricing_1.mediaKey)([uid, offer.key])));
-    if (cartLock.exists && cartLock.get('expires') > Date.now() / 1000) {
+    if (cartLock.exists) {
         const cart = await tx.get(db().collection('campaignMediaOrders').doc(cartLock.get('order')));
-        if (cart.get('state') === 'open')
+        if (cart.get('state') === 'open') {
+            if (cart.get('uid') === uid && cart.get('method') === 'stripe' && cart.get('expires') <= Date.now() / 1000)
+                throw new PendingCart(cart);
             throw new v1_1.https.HttpsError('failed-precondition', 'Für diese Datei ist ein Warenkorb-Checkout offen.');
+        }
+        if (cart.get('state') === 'review' && cart.get('refundStatus') !== 'succeeded')
+            throw new v1_1.https.HttpsError('failed-precondition', 'Diese Kartenzahlung wird noch geprüft.');
     }
     const slot = await tx.get(slotRef(uid, offer.key));
     if (slot.exists) {
@@ -138,7 +179,7 @@ async function currentOrder(tx, uid, offer) {
     tx.update(legacy.ref, fields);
     return { ...legacy.data(), ...fields };
 }
-async function reserveOrder(tx, uid, offer, amount, campaignEndsAt, campaignId, deliveryConsent, returnToLanding, connect) {
+async function reserveOrder(tx, uid, offer, amount, campaignEndsAt, campaignId, deliveryConsent, returnToLanding, connect, returnOrigin) {
     const { avatar, ...snapshot } = offer;
     const started = Math.floor(Date.now() / 1000);
     const expires = campaignEndsAt === undefined ? started + 86400 : Math.min(started + 86400, Math.floor(campaignEndsAt / 1000));
@@ -150,7 +191,7 @@ async function reserveOrder(tx, uid, offer, amount, campaignEndsAt, campaignId, 
     const directFees = await (0, mediaDirectFees_1.reserveDirectFees)(tx, { orderKey, sellerId: offer.sellerId, account: connect.stripeAccount, currency: offer.currency,
         lines: [{ id: 'single', amountMinor: amount, ...(connect.musicLicense && { musicLicense: connect.musicLicense }) }] });
     const order = { ...snapshot, minimumFeeCents: marketWallet_1.mediaMinimumFeeCents, ...connect, directFees, commissionBps: marketWallet_1.mediaCommissionBps, userId: uid, orderKey, amount, managed: (0, mediaMoment_1.managedOriginal)(offer),
-        started, expires, requireCardChallenge: true, returnBase: process.env.APP_URL || 'https://' + (0, config_1.activeProjectId)() + '.web.app',
+        started, expires, requireCardChallenge: true, returnBase: returnOrigin || process.env.APP_URL || 'https://' + (0, config_1.activeProjectId)() + '.web.app',
         ...(campaignId && { campaignId }), ...(campaignId && returnToLanding && { returnToLanding: true }), ...(deliveryConsent && { deliveryConsent }) };
     tx.create((0, exports.orderRef)(orderKey), { ...order, createdAt: admin.firestore.FieldValue.serverTimestamp() });
     tx.set(slotRef(uid, offer.key), { orderKey });

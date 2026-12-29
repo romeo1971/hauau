@@ -333,6 +333,110 @@ class RawMemoryImportTest(unittest.TestCase):
         self.assertFalse(list(self.markers.stream()))
         self.assertEqual(self.lookup(),[])
 
+    def test_interrupted_fallback_and_completed_import_are_bound_to_the_index_configuration(self):
+        save = self.upsert.side_effect
+        attempted = []
+        def lose_response(pc, index, ns, rows):
+            state = self.source.get().to_dict()
+            pending = state["pending"]
+            attempted.append((index, pending["index"], pending["indexes"], state["removeIndexes"]))
+            save(pc, index, ns, rows)
+            raise TimeoutError("ack lost")
+        self.upsert.side_effect = lose_response
+        with self.assertRaises(self.error) as response:
+            self.importer(self.body)
+        self.assertEqual(response.exception.status_code, 503)
+        self.assertEqual(attempted, [
+            ("primary", "primary", ["primary"], ["primary"]),
+            ("fallback", "fallback", ["primary", "fallback"], ["primary", "fallback"]),
+        ])
+        self.assertEqual(len(self.vectors), 2)
+        self.assertEqual(self.lookup(), [])
+        first = self.source.get().get("pending.revision")
+        self.upsert.side_effect = save
+        self.importer.__globals__.update(_pinecone_index_for=lambda *_: "new", PINECONE_INDEX="new")
+        self.assertEqual(self.importer(self.body).index_name, "new")
+        self.assertNotEqual(self.source.get().get("revision"), first)
+        self.assertEqual([key[0] for key in self.vectors], ["new"])
+        self.assertEqual(self.importer(self.body).index_name, "new")
+        self.assertEqual(self.upsert.call_count, 3)
+        self.importer.__globals__.update(_pinecone_index_for=lambda *_: "last", PINECONE_INDEX="last")
+        self.assertEqual(self.importer(self.body).index_name, "last")
+        self.assertEqual(self.upsert.call_count, 4)
+        self.assertEqual([key[0] for key in self.vectors], ["last"])
+        self.assertEqual(self.source.get().get("removeIndexes"), ["primary", "fallback", "new", "last"])
+        self.assertEqual(len(self.lookup()), 1)
+
+    def test_query_ignores_partial_primary_after_fallback_publishes_the_same_revision(self):
+        save = self.upsert.side_effect
+        def fallback(pc, index, ns, rows):
+            save(pc, index, ns, rows)
+            if index == "primary":
+                rows[0]["metadata"]["text"] = "partial"
+                raise TimeoutError("ack lost")
+        self.upsert.side_effect = fallback
+        self.remove.side_effect = RuntimeError("cleanup unavailable")
+        with self.assertRaises(self.error):
+            self.importer(self.body)
+        self.assertEqual(self.source.get().get("index"), "fallback")
+        self.assertEqual(len(self.vectors), 2)
+        self.assertEqual([hit["metadata"]["text"] for hit in self.lookup()], ["first"])
+        self.remove.side_effect = self.apply_removal
+        self.assertEqual(self.importer(self.body).index_name, "fallback")
+        self.assertEqual(self.upsert.call_count, 2)
+        self.assertEqual([key[0] for key in self.vectors], ["fallback"])
+
+    def test_late_upsert_after_a_target_change_cannot_restore_an_old_revision(self):
+        started, finish = Event(), Event()
+        save = self.upsert.side_effect
+        def delayed(pc, index, ns, rows):
+            if index == "primary":
+                started.set()
+                if not finish.wait(5):
+                    raise AssertionError("upsert did not resume")
+            save(pc, index, ns, rows)
+        self.upsert.side_effect = delayed
+        with ThreadPoolExecutor() as pool:
+            old = pool.submit(self.importer, self.body)
+            try:
+                self.assertTrue(started.wait(5))
+                self.source.update({"pending.leaseUntil": 0})
+                self.importer.__globals__.update(_pinecone_index_for=lambda *_: "new", PINECONE_INDEX="new")
+                self.assertEqual(self.importer(self.body).index_name, "new")
+            finally:
+                finish.set()
+            with self.assertRaises(self.error) as rejected:
+                old.result()
+            self.assertEqual(rejected.exception.status_code, 409)
+        self.assertEqual([key[0] for key in self.vectors], ["new"])
+        self.assertEqual(self.source.get().get("cleanup"), [])
+        self.assertFalse(list(self.markers.stream()))
+
+    def test_delete_uses_prior_owner_targets_and_retries_only_the_unconfirmed_remainder(self):
+        self.importer(self.body)
+        self.importer.__globals__.update(_pinecone_index_for=lambda *_: "new", PINECONE_INDEX="new")
+        sources = self.source.parent
+        sources.document("paused").set({"uid":self.owner, "pending":{"index":"old-worker"},
+                                        "cleanup":[{"index":"old-retry","revision":"r"}]})
+        sources.document("aborted").set({"uid":self.owner, "removeIndexes":["old-direct"]})
+        sources.document("foreign").set({"uid":"visitor", "index":"foreign"})
+        def fail(pc,index,ns,flt):
+            if index == "old-worker":
+                raise RuntimeError("interruption")
+            self.apply_removal(pc,index,ns,flt)
+        self.remove.side_effect = fail
+        with self.assertRaises(self.error):
+            self.delete_file(self.body)
+        self.importer.__globals__.update(_pinecone_index_for=lambda *_: "newer", PINECONE_INDEX="newer")
+        self.remove.side_effect = self.apply_removal
+        self.assertEqual(self.delete_file(self.body), {"deleted":True})
+        indexes = [call.args[1] for call in self.remove.call_args_list]
+        self.assertEqual(indexes.count("old-worker"), 2)
+        for index in ("old-direct", "old-retry", "primary"):
+            self.assertEqual(indexes.count(index), 1)
+        self.assertTrue({"foreign","newer"}.isdisjoint(indexes))
+        self.assertEqual(self.vectors, {})
+
     def test_exact_path_also_removes_filename_only_legacy_sources_but_not_other_paths(self):
         bodies = [SimpleNamespace(**{**vars(self.body),"file_path":path,"source":origin})
                   for path,origin in (("folder1/diary.txt","custom"),("folder2/diary.txt","custom"),(None,"another"))]

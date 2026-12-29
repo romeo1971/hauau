@@ -28,6 +28,8 @@ import 'package:intl/intl.dart' show NumberFormat;
 import '../widgets/custom_price_field.dart';
 import '../widgets/custom_currency_select.dart';
 import '../widgets/media_price_editor.dart';
+import '../widgets/media_music_rights.dart';
+import '../widgets/media_credit_loss_dialog.dart';
 import '../services/avatar_bundle_service.dart';
 import 'avatar_bundle_editor.dart';
 import 'circles_screen.dart';
@@ -115,14 +117,62 @@ typedef _PlaylistUse = ({
   bool legacy,
 });
 
+/// Open the gallery picker over the landing editor without loading gallery tabs
+/// or changing the avatar and tab remembered by the regular gallery.
+Future<List<Map<String, String>>> showGalleryUpload(
+  BuildContext context, {
+  required String avatarId,
+  required String uid,
+}) async {
+  final owner = currentOwnerLogin();
+  if (owner?.uid != uid || avatarId.isEmpty || avatarId.contains('/')) {
+    return const [];
+  }
+  final visit = AvatarSectionSession.lookup(avatarId);
+  final doc = visit == null
+      ? await FirebaseFirestore.instance
+            .collection('avatars')
+            .doc(avatarId)
+            .get(const GetOptions(source: Source.server))
+      : await AvatarSectionSession.avatar(avatarId);
+  if (!context.mounted ||
+      currentOwnerLogin() != owner ||
+      ModalRoute.isCurrentOf(context) != true) {
+    return const [];
+  }
+  final avatar = doc.data();
+  if (avatar == null ||
+      avatar['userId'] != uid ||
+      avatar['deleting'] == true ||
+      doc.metadata.isFromCache ||
+      doc.metadata.hasPendingWrites) {
+    throw StateError('Gallery owner unavailable');
+  }
+  final saved = await showDialog<List<AvatarMedia>>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => MediaGalleryScreen._upload(avatarId, avatar),
+  );
+  if (!context.mounted || currentOwnerLogin() != owner) return const [];
+  return [
+    for (final media in saved ?? const <AvatarMedia>[])
+      {
+        'mediaType': media.type.name,
+        'mediaId': media.id,
+        'documentId': media.documentId,
+      },
+  ];
+}
+
 class MediaGalleryScreen extends StatefulWidget {
   final String avatarId;
   final String? fromScreen; // 'avatar-list' oder null
-  const MediaGalleryScreen({
-    super.key,
-    required this.avatarId,
-    this.fromScreen,
-  });
+  final Map<String, dynamic>? _uploadAvatar;
+  const MediaGalleryScreen({super.key, required this.avatarId, this.fromScreen})
+    : _uploadAvatar = null;
+
+  const MediaGalleryScreen._upload(this.avatarId, this._uploadAvatar)
+    : fromScreen = null;
 
   @override
   State<MediaGalleryScreen> createState() => _MediaGalleryScreenState();
@@ -137,6 +187,20 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   final _searchController = TextEditingController();
 
   int _loadGeneration = 0;
+  bool _cropPending = false;
+  DialogRoute<void>? _cropRoute, _viewerRoute;
+
+  void _invalidateCrop() {
+    _cropPending = false;
+    for (final route in [_cropRoute, _viewerRoute]) {
+      if (route == null) continue;
+      scheduleMicrotask(() {
+        if (route.isActive) route.navigator?.removeRoute(route);
+      });
+    }
+    _cropRoute = _viewerRoute = null;
+  }
+
   int _storageRefresh = 0;
   String? _galleryUid;
   StreamSubscription<User?>? _authSubscription;
@@ -158,11 +222,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   };
   final _tabLoads = <AvatarMediaType, Future<void>>{};
   final _finishedTabs = <AvatarMediaType>{};
+  final _failedTabs = <AvatarMediaType>{};
+  bool _gallerySetupFailed = false;
   bool _playlistLookupStarted = false;
   final _coverLoads = <(String, String), Future<int?>>{};
   int? _refreshGeneration;
   final _tabsToRevalidate = <AvatarMediaType>{};
-  static (String, String)? _lastImageScope;
 
   // Effektive avatarId (aus Route oder SessionStorage)
   String _effectiveAvatarId = '';
@@ -291,6 +356,31 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   void initState() {
     super.initState();
 
+    final avatar = widget._uploadAvatar;
+    if (avatar != null) {
+      _effectiveAvatarId = widget.avatarId;
+      _galleryUid = avatar['userId'] as String;
+      _applyGallerySettings(avatar, _loadGeneration);
+      // The upload dialog above the landing editor does not run the gallery loader.
+      final login = currentOwnerLogin();
+      _authSubscription = FirebaseAuth.instance.authStateChanges().listen((
+        user,
+      ) {
+        if (!mounted ||
+            (user?.uid == _galleryUid && currentOwnerLogin() == login)) {
+          return;
+        }
+        ++_loadGeneration;
+        _galleryUid = null;
+        _invalidateCrop();
+        final picker = ModalRoute.of(context);
+        if (picker != null && picker.isActive) {
+          picker.navigator?.removeRoute(picker);
+        }
+      });
+      return;
+    }
+
     // WICHTIG: Stoppe evtl. laufenden Player (Hot-Restart)
     _stopAllPlayers();
 
@@ -313,13 +403,69 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     });
   }
 
+  Future<Set<int>> _globalCreditLosses(
+    String avatarId,
+    Map<String, dynamic> before,
+    Map<String, Map<String, dynamic>> changes,
+  ) async {
+    final losses = <int>{};
+    for (final entry in changes.entries) {
+      final old = before[entry.key] as Map?;
+      final next = {...?old, ...entry.value};
+      final active = next['enabled'] == true;
+      final amount = next['price'] as num? ?? 0;
+      if (active) {
+        final standard = mediaPriceCredits(amount, next['currency'] as String?);
+        if (creditSaleLosesMoney(standard)) losses.add(standard!);
+      }
+      // Other tabs may never have been opened. Only read potentially
+      // affected low overrides when a global change can reactivate them.
+      final disabling = old?['enabled'] == true && !active;
+      final activating =
+          active &&
+          amount > 0 &&
+          (old?['enabled'] != true || (old?['price'] ?? 0) == 0);
+      if (!activating && !disabling) continue;
+      final type = AvatarMediaType.values.byName(entry.key);
+      final collection = _mediaSvc.collection(avatarId, type);
+      for (final field in ['creditPriceEurCents', if (disabling) 'price']) {
+        final query = collection
+            .where(
+              field,
+              isGreaterThan: 0,
+              isLessThan: field == 'price'
+                  ? minimumCreditCommission / 100
+                  : minimumCreditCommission,
+            )
+            .limit(40);
+        QueryDocumentSnapshot<Map<String, dynamic>>? cursor;
+        while (true) {
+          final page =
+              await (cursor == null ? query : query.startAfterDocument(cursor))
+                  .get(const GetOptions(source: Source.server));
+          for (final doc in page.docs) {
+            final file = AvatarMedia.fromMap(doc.data());
+            final credits = effectiveMediaCredits(file, next);
+            if (creditSaleLosesMoney(credits) &&
+                credits != effectiveMediaCredits(file, old)) {
+              losses.add(credits!);
+            }
+          }
+          if (page.docs.length < 40) break;
+          cursor = page.docs.last;
+        }
+      }
+    }
+    return losses;
+  }
+
   Future<void> _openGlobalPriceDialog() async {
     ScaffoldMessenger.of(context).removeCurrentSnackBar();
     const types = {
-      'image': ('Bilder', Icons.image_outlined),
-      'video': ('Videos', Icons.videocam_outlined),
-      'document': ('Dokumente', Icons.description_outlined),
-      'audio': ('Audio', Icons.audiotrack),
+      'image': ('gallery.images', Icons.image_outlined),
+      'video': ('gallery.videos', Icons.videocam_outlined),
+      'document': ('gallery.documents', Icons.description_outlined),
+      'audio': ('campaignShop.audio', Icons.audiotrack),
     };
     final avatarId = _effectiveAvatarId;
     final generation = _loadGeneration;
@@ -360,6 +506,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     final route = DialogRoute<void>(
       context: context,
       builder: (ctx) {
+        final loc = ctx.watch<LocalizationService>();
         return StatefulBuilder(
           builder: (ctx, setLocal) => PopScope(
             canPop: !saving,
@@ -374,9 +521,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 title: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
-                      'Globale Preise',
-                      style: TextStyle(
+                    Text(
+                      loc.t('gallery.globalPrices'),
+                      style: const TextStyle(
                         color: Colors.white,
                         fontWeight: FontWeight.w600,
                         fontSize: 16,
@@ -399,22 +546,22 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                           ).createShader(bounds),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
-                            children: const [
+                            children: [
                               Text(
-                                'Credits',
-                                style: TextStyle(
+                                loc.t('campaignShop.creditUnit'),
+                                style: const TextStyle(
                                   color: Colors.white,
                                   fontSize: 12,
                                 ),
                               ),
-                              Text(
+                              const Text(
                                 ' → ',
                                 style: TextStyle(
                                   color: Colors.white,
                                   fontSize: 12,
                                 ),
                               ),
-                              Icon(
+                              const Icon(
                                 Icons.diamond,
                                 color: Colors.white,
                                 size: 12,
@@ -435,9 +582,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         child: SizedBox(
                           width: 232,
                           child: Text(
-                            ctx.watch<LocalizationService>().t(
-                              'gallery.price.enableHint',
-                            ),
+                            loc.t('gallery.price.enableHint'),
                             style: const TextStyle(
                               color: Colors.white70,
                               fontSize: 12,
@@ -449,7 +594,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         if (entry.key != types.keys.first)
                           const SizedBox(height: 14),
                         _buildGlobalPriceRow(
-                          label: entry.value.$1,
+                          label: loc.t(entry.value.$1),
                           icon: entry.value.$2,
                           controller: controllers[entry.key]!,
                           saving: saving,
@@ -498,6 +643,19 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                               final ref = FirebaseFirestore.instance
                                   .collection('avatars')
                                   .doc(avatarId);
+                              final losses = await _globalCreditLosses(
+                                avatarId,
+                                beforeSave,
+                                changes,
+                              );
+                              if (!ctx.mounted) return;
+                              if (!_currentLoad(generation) ||
+                                  losses.isNotEmpty &&
+                                      !await confirmCreditLoss(ctx, losses)) {
+                                if (ctx.mounted) setLocal(() => saving = false);
+                                return;
+                              }
+                              if (!ctx.mounted) return;
                               final activating = changes.keys.any(
                                 (type) =>
                                     enabled[type] == true &&
@@ -507,6 +665,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                               );
                               if (activating &&
                                   !await MediaRights.ensureSeller(ctx)) {
+                                if (ctx.mounted) setLocal(() => saving = false);
+                                return;
+                              }
+                              if (!_currentLoad(generation) ||
+                                  !identical(_globalPricing, beforeSave)) {
                                 if (ctx.mounted) setLocal(() => saving = false);
                                 return;
                               }
@@ -564,9 +727,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                           Color(0xFF00E5FF),
                         ],
                       ).createShader(bounds),
-                      child: const Text(
-                        'Speichern',
-                        style: TextStyle(color: Colors.white),
+                      child: Text(
+                        loc.t('avatars.details.saveTooltip'),
+                        style: const TextStyle(color: Colors.white),
                       ),
                     ),
                   ),
@@ -823,6 +986,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     for (final operation in _trimOperations.values) {
       operation.cancel();
     }
+    _invalidateCrop();
     _authSubscription?.cancel();
     _gallerySettingsChanges?.cancel();
     _visitClosed?.cancel();
@@ -860,6 +1024,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   Future<void> _load() async {
     if (!mounted) return;
+    _invalidateCrop();
     final generation = ++_loadGeneration;
     final previousAvatar = _effectiveAvatarId;
     _visitClosed?.cancel();
@@ -884,6 +1049,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       _tabLoads.clear();
       _tabsToRevalidate.clear();
       _finishedTabs.clear();
+      _failedTabs.clear();
+      _gallerySetupFailed = false;
       _coverLoads.clear();
       _docPreviewTextFuture.clear();
       _docPreviewImageFuture.clear();
@@ -963,16 +1130,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       if (_currentLoad(generation)) {
         unawaited(_resumeUploads(avatarId, generation));
       }
-      if (_currentLoad(generation) &&
-          previousAvatar.isEmpty &&
-          _selectedType == AvatarMediaType.image) {
-        final scope = (_galleryUid!, avatarId);
-        if (_lastImageScope == scope && !kIsWeb)
-          unawaited(_updateExistingImageTags());
-        _lastImageScope = scope;
-      }
     } catch (error) {
-      if (_currentLoad(generation)) _showGalleryLoadError(error);
+      if (_currentLoad(generation)) {
+        setState(() => _gallerySetupFailed = true);
+        _showGalleryLoadError(error);
+      }
     } finally {
       if (_currentLoad(generation)) setState(() => _loading = false);
     }
@@ -1009,6 +1171,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       if (!_currentLoad(generation)) return;
       setState(() {
         ++_loadGeneration;
+        _invalidateCrop();
         _stopAllPlayers();
         _disposePreviewPlayers();
         _items.clear();
@@ -1017,6 +1180,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         _globalPricing.clear();
         _tabLoads.clear();
         _finishedTabs.clear();
+        _failedTabs.clear();
+        _gallerySetupFailed = false;
         _coverLoads.clear();
         _docPreviewTextFuture.clear();
         _docPreviewImageFuture.clear();
@@ -1053,9 +1218,26 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     if (uid == null || !_currentLoad(generation)) return;
     final recovery = GalleryUploadRecovery(avatarId: avatarId, ownerUid: uid);
     late final List<AvatarMedia> recovered;
+    void showRecoveryError() {
+      if (!mounted || !_currentLoad(generation)) return;
+      final loc = context.read<LocalizationService>();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(loc.t('gallery.recoveryError')),
+          action: SnackBarAction(
+            label: loc.t('campaignAdmin.files.retry'),
+            onPressed: () {
+              if (_currentLoad(generation)) _refreshGallery();
+            },
+          ),
+        ),
+      );
+    }
+
     try {
       recovered = await recovery.resume(
         visit: reviewMissing ? null : AvatarSectionSession.lookup(avatarId),
+        onRecoveryError: showRecoveryError,
         discardMissing: reviewMissing
             ? (upload) async {
                 if (!_currentLoad(generation)) return false;
@@ -1086,12 +1268,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               }
             : null,
       );
-    } catch (error) {
+    } catch (_) {
       // The gallery can display its cached tabs offline. Pending work stays on
       // the server for a subsequent opening or a manual refresh.
-      if (reviewMissing && _currentLoad(generation)) {
-        _showGalleryLoadError(error);
-      }
+      showRecoveryError();
       return;
     }
     if (!_currentLoad(generation)) return;
@@ -1102,6 +1282,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   /// Refresh the visible tab now and revalidate the others when opened.
   Future<void> _refreshGallery() async {
+    if (_gallerySetupFailed) return _load();
     if (_effectiveAvatarId.isEmpty || _refreshGeneration == _loadGeneration) {
       return;
     }
@@ -1226,7 +1407,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       if (!_currentLoad(generation)) return;
       _tabLoads.remove(type);
       setState(() {
-        _finishedTabs.add(type);
+        _finishedTabs.remove(type);
+        _failedTabs.add(type);
         if (error is FirebaseException &&
             (error.code == 'permission-denied' ||
                 error.code == 'unauthenticated')) {
@@ -1271,6 +1453,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       );
       _isDeleteMode = _selectedMediaIds.isNotEmpty;
       _finishedTabs.add(type);
+      _failedTabs.remove(type);
       _priceRevision.value++;
     });
   }
@@ -1452,10 +1635,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       if (decoded == null) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
+            SnackBar(
               content: Text(
-                'Dieses Bildformat wird im Web nicht unterstützt (z.B. HEIC). '
-                'Bitte JPEG/PNG verwenden.',
+                context.read<LocalizationService>().t('gallery.cropFormat'),
               ),
             ),
           );
@@ -1482,9 +1664,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   Future<void> _pickImageFrom(ImageSource source, int generation) async {
     final x = await _picker.pickImage(source: source, imageQuality: 95);
-    if (x == null) return;
+    if (x == null || !_currentLoad(generation)) return;
 
     Uint8List bytes = await x.readAsBytes();
+    if (!_currentLoad(generation)) return;
     if (kIsWeb) {
       final processed = await _prepareWebImageBytes(bytes);
       if (processed == null) return;
@@ -1501,34 +1684,35 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     int generation,
   ) async {
     final image = type == AvatarMediaType.image;
+    final loc = context.read<LocalizationService>();
     final source = await showDialog<ImageSource>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(image ? 'Bildquelle wählen' : 'Videoquelle wählen'),
-        content: Text(
+        title: Text(
           image
-              ? 'Woher sollen die Bilder kommen?'
-              : 'Woher sollen die Videos kommen?',
+              ? loc.t('avatars.details.chooseImageSourceTitle')
+              : loc.t('gallery.source.videoTitle'),
         ),
+        content: Text(loc.t('gallery.source.prompt')),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, ImageSource.camera),
             child: Text(
-              image ? 'Kamera (1 Bild)' : 'Kamera (1 Video)',
+              "${loc.t('gallery.source.camera')} (1 ${loc.t('campaignShop.${type.name}')})",
               style: const TextStyle(color: AppColors.lightBlue),
             ),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, ImageSource.gallery),
-            child: const Text(
-              'Galerie (Mehrere)',
-              style: TextStyle(color: AppColors.lightBlue),
+            child: Text(
+              loc.t('gallery.source.multiple'),
+              style: const TextStyle(color: AppColors.lightBlue),
             ),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx),
             child: Text(
-              context.read<LocalizationService>().t('buttons.cancel'),
+              loc.t('buttons.cancel'),
               style: const TextStyle(color: Colors.white54),
             ),
           ),
@@ -1660,6 +1844,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       if (result == null || result.files.isEmpty) return;
 
       for (int i = 0; i < result.files.length; i++) {
+        if (!_currentLoad(generation)) return;
         final file = result.files[i];
         final bytes = file.bytes;
         if (bytes == null) continue;
@@ -1682,20 +1867,18 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
     _isUploadingNotifier.value = true;
     _uploadProgressNotifier.value = 0;
-    _uploadStatusNotifier.value = 'Bilder werden hochgeladen...';
-
     await _processUploadQueue(images, generation);
   }
 
   /// Verarbeitet die Upload-Queue
   Future<void> _processUploadQueue(List<XFile> files, int generation) async {
+    final loc = context.read<LocalizationService>();
+    final title = loc.t('avatars.details.uploadImagesTitle');
+    _uploadStatusNotifier.value = title;
     var uploaded = 0;
     for (var i = 0; i < files.length && _currentLoad(generation); i++) {
       final source = files[i];
-      _uploadStatusNotifier.value =
-          'Lade Bild ${i + 1} von ${files.length} hoch...';
-      final tags = await _nativeImageTags(source.path, generation);
-      if (!_currentLoad(generation)) return;
+      _uploadStatusNotifier.value = '${i + 1}/${files.length} · $title';
       final ratio = await _calculateAspectRatio(File(source.path));
       final saved = await _persistGalleryFile(
         source,
@@ -1703,7 +1886,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         generation,
         fallbackName: p.basename(source.path),
         imageExtension: p.extension(source.path).toLowerCase(),
-        imageTags: tags,
         imageAspect: ratio,
         onProgress: (progress) {
           _uploadProgressNotifier.value = ((i + progress) / files.length * 100)
@@ -1717,7 +1899,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
     if (mounted && uploaded > 0 && _currentLoad(generation)) {
       ScaffoldMessenger.of(context).showSnackBar(
-        buildSuccessSnackBar('$uploaded Bilder erfolgreich hochgeladen!'),
+        buildSuccessSnackBar(
+          loc.t('gallery.imagesUploaded', params: {'count': '$uploaded'}),
+        ),
       );
     }
   }
@@ -1739,6 +1923,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     String ext,
     String originalFileName,
   ) async {
+    if (_cropPending || _galleryUid == null || !_currentLoad(_loadGeneration)) {
+      return;
+    }
     double currentAspect = _cropAspect;
     final cropController =
         cyi.CropController(); // Neuer Controller für jeden Dialog
@@ -1762,7 +1949,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           currentAspect,
           generation,
         );
-        if (saved && ctx.mounted) Navigator.pop(ctx);
+        if (saved &&
+            _currentLoad(generation) &&
+            ctx.mounted &&
+            ModalRoute.isCurrentOf(ctx) == true) {
+          Navigator.pop(ctx);
+        }
       } catch (_) {
         if (_currentLoad(generation)) _showUnavailableUpload();
       } finally {
@@ -1771,10 +1963,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       }
     }
 
-    await showDialog(
+    final route = DialogRoute<void>(
       context: context,
       barrierDismissible: false, // Nicht während Upload schließbar
       builder: (ctx) {
+        if (!_currentLoad(generation)) return const SizedBox.shrink();
+        final loc = ctx.watch<LocalizationService>();
         return StatefulBuilder(
           builder: (ctx, setLocal) => AlertDialog(
             contentPadding: EdgeInsets.zero,
@@ -1881,7 +2075,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                           aspectRatio: currentAspect,
                           withCircleUi: false,
                           onCropped: (cropResult) async {
-                            if (!ctx.mounted) return;
+                            if (!ctx.mounted ||
+                                !_currentLoad(generation) ||
+                                ModalRoute.isCurrentOf(ctx) != true) {
+                              return;
+                            }
                             if (cropResult is cyi.CropSuccess) {
                               await saveCrop(
                                 ctx,
@@ -1913,7 +2111,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                   ),
                                 ),
                                 child: Text(
-                                  'Abbrechen',
+                                  loc.t('buttons.cancel'),
                                   style: TextStyle(
                                     color: isCropping
                                         ? Colors.grey.shade600
@@ -1928,7 +2126,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                               onPressed: isCropping
                                   ? null
                                   : () {
-                                      if (isCropping) return;
+                                      if (isCropping ||
+                                          !_currentLoad(generation)) {
+                                        return;
+                                      }
                                       setLocal(() => isCropping = true);
                                       try {
                                         cropController.crop();
@@ -1960,7 +2161,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                       ],
                                     ).createShader(bounds),
                                 child: Text(
-                                  'Zuschneiden',
+                                  loc.t('avatars.details.cropImage'),
                                   style: TextStyle(
                                     color: isCropping
                                         ? Colors.white30
@@ -1979,17 +2180,17 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   if (isCropping)
                     Container(
                       color: Colors.black87,
-                      child: const Center(
+                      child: Center(
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            CircularProgressIndicator(
+                            const CircularProgressIndicator(
                               color: AppColors.lightBlue,
                             ),
-                            SizedBox(height: 16),
+                            const SizedBox(height: 16),
                             Text(
-                              'Bild wird hochgeladen...',
-                              style: TextStyle(color: Colors.white),
+                              loc.t('gallery.uploadImage'),
+                              style: const TextStyle(color: Colors.white),
                             ),
                           ],
                         ),
@@ -2002,6 +2203,16 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         );
       },
     );
+    _cropPending = true;
+    _cropRoute = route;
+    try {
+      await Navigator.of(context, rootNavigator: true).push(route);
+    } finally {
+      if (identical(_cropRoute, route)) {
+        _cropRoute = null;
+        _cropPending = false;
+      }
+    }
   }
 
   Future<bool> _uploadImage(
@@ -2016,7 +2227,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     Directory? temporary;
     try {
       late final XFile source;
-      List<String>? tags;
       if (kIsWeb) {
         source = XFile.fromData(bytes, name: name);
       } else {
@@ -2025,8 +2235,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         temporary = await dir.createTemp('gallery-crop-');
         final file = File(p.join(temporary.path, 'crop$safeExt'));
         await file.writeAsBytes(bytes, flush: true);
-        if (!_currentLoad(generation)) return false;
-        tags = await _nativeImageTags(file.path, generation);
         if (!_currentLoad(generation)) return false;
         source = XFile(file.path);
       }
@@ -2038,18 +2246,22 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         originalName: name,
         imageExtension: safeExt,
         imageAspect: ratio,
-        imageTags: tags,
         attachment: !kIsWeb,
       );
       if (!mounted || media == null || !_currentLoad(generation)) return false;
       _rememberUpload(media);
       _imageAspectRatios[media.url] = ratio;
+      final tags = media.tags;
+      final loc = context.read<LocalizationService>();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             tags != null
-                ? 'Bild hochgeladen (${tags.length} Tags erkannt)'
-                : 'Bild erfolgreich hochgeladen',
+                ? loc.t(
+                    'gallery.imageTagged',
+                    params: {'count': '${tags.length}'},
+                  )
+                : loc.t('gallery.imageUploaded'),
           ),
         ),
       );
@@ -2081,7 +2293,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     _uploadProgressNotifier.value = 0;
     _uploadStatusNotifier.value = audio
         ? loc.t('avatars.details.uploadAudioTitle')
-        : 'Videos werden hochgeladen...';
+        : loc.t('avatars.details.uploadVideosTitle');
     for (var i = 0; i < files.length && _currentLoad(generation); i++) {
       final (file, name) = files[i];
       if (file == null) {
@@ -2104,7 +2316,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               .toInt();
           if (!audio) {
             _uploadStatusNotifier.value =
-                'Video ${i + 1}/${files.length} wird hochgeladen... ${(progress * 100).toInt()}%';
+                "${i + 1}/${files.length} · ${loc.t('avatars.details.uploadVideosTitle')} ${(progress * 100).toInt()}%";
           }
         },
       );
@@ -2116,7 +2328,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     if (saved.isEmpty || !_currentLoad(generation)) return;
     if (!camera) {
       _uploadProgressNotifier.value = 100;
-      _uploadStatusNotifier.value = 'Daten werden verarbeitet...';
+      _uploadStatusNotifier.value = loc.t('creatorAd.processing');
       await _waitForUploadedThumbs(
         saved,
         generation,
@@ -2131,9 +2343,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 'avatars.details.audioUploadedMulti',
                 params: {'count': '${saved.length}'},
               )
-            : camera
-            ? 'Video erfolgreich hochgeladen'
-            : '${saved.length} Videos erfolgreich hochgeladen!',
+            : loc.t(
+                'gallery.videosUploaded',
+                params: {'count': '${saved.length}'},
+              ),
       ),
     );
   }
@@ -2352,9 +2565,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         setState(() => _playingAudioUrl = media.url);
       } catch (e) {
         if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(SnackBar(content: Text('Fehler beim Abspielen: $e')));
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                "${context.read<LocalizationService>().t('moments.playbackFailed')} $e",
+              ),
+            ),
+          );
         }
       }
     } finally {
@@ -2395,7 +2612,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final loc = context.read<LocalizationService>();
+    final loc = context.watch<LocalizationService>();
+    if (widget._uploadAvatar != null) return _uploadPicker(loc);
     final usageVisit = AvatarSectionSession.lookup(_effectiveAvatarId);
     return Scaffold(
       appBar: AppBar(
@@ -2448,7 +2666,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   ),
           ),
           IconButton(
-            tooltip: 'Globaler Preis',
+            tooltip: loc.t('gallery.globalPrices'),
             onPressed: _loading || _effectiveAvatarId.isEmpty
                 ? null
                 : _openGlobalPriceDialog,
@@ -2464,7 +2682,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             ),
           ),
           IconButton(
-            tooltip: 'Tags aktualisieren',
+            tooltip: loc.t('gallery.updateTags'),
             onPressed: _taggingGeneration == _loadGeneration
                 ? null
                 : _updateExistingImageTags,
@@ -2621,6 +2839,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               child: _isDeleteMode && _selectedMediaIds.isNotEmpty
                   ? LayoutBuilder(
                       builder: (ctx, cons) {
+                        final labels = ctx.watch<LocalizationService>();
+                        final cancel = labels.t('buttons.cancel'),
+                            remove = labels.t('common.deleteForever');
                         double measureTextWidth(String text, TextStyle style) {
                           final tp = TextPainter(
                             text: TextSpan(text: text, style: style),
@@ -2642,17 +2863,17 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         );
 
                         final double cancelWidth =
-                            measureTextWidth('Abbrechen', cancelStyle) +
+                            measureTextWidth(cancel, cancelStyle) +
                             16; // padding h=8*2
                         final double deleteWidth =
-                            measureTextWidth('Endgültig löschen', deleteStyle) +
+                            measureTextWidth(remove, deleteStyle) +
                             40; // padding h=20*2
                         final bool compact =
                             (cancelWidth + deleteWidth) > cons.maxWidth;
 
                         final Widget cancelBtn = compact
                             ? IconButton(
-                                tooltip: 'Abbrechen',
+                                tooltip: cancel,
                                 onPressed: () {
                                   setState(() {
                                     _isDeleteMode = false;
@@ -2678,7 +2899,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                       horizontal: 8,
                                     ),
                                   ),
-                                  child: Text('Abbrechen', style: cancelStyle),
+                                  child: Text(cancel, style: cancelStyle),
                                 ),
                               );
 
@@ -2704,9 +2925,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                 Color(0xFF00E5FF),
                               ],
                             ).createShader(bounds),
-                            child: const Text(
-                              'Endgültig löschen',
-                              style: TextStyle(
+                            child: Text(
+                              remove,
+                              style: const TextStyle(
                                 color: Colors.white,
                                 fontWeight: FontWeight.w600,
                               ),
@@ -2726,7 +2947,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         Center(
                           child: !_showSearch
                               ? Text(
-                                  'Verlinkbare Medien für Deine Playlists',
+                                  loc.t('gallery.playlistHint'),
                                   style: TextStyle(
                                     color: Colors.white.withValues(alpha: 0.85),
                                     fontSize: 12,
@@ -2746,7 +2967,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                     ),
                                     cursorColor: Colors.white,
                                     decoration: InputDecoration(
-                                      hintText: 'Suche nach Medien',
+                                      hintText: loc.t('gallery.searchMedia'),
                                       hintStyle: TextStyle(
                                         color: Colors.white.withValues(
                                           alpha: 0.4,
@@ -2853,13 +3074,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 child: ValueListenableBuilder<String>(
                   valueListenable: _uploadStatusNotifier,
                   builder: (ctx, uploadStatus, _) {
+                    final processing =
+                        uploadStatus == loc.t('creatorAd.processing');
                     return ValueListenableBuilder<int>(
                       valueListenable: _uploadProgressNotifier,
                       builder: (ctx, uploadProgress, _) {
                         return Column(
                           children: [
-                            // Animierter Text bei "Daten werden verarbeitet..."
-                            uploadStatus.contains('verarbeitet')
+                            processing
                                 ? TweenAnimationBuilder<double>(
                                     key: ValueKey(_animationCycle),
                                     tween: Tween(begin: 0.0, end: 1.0),
@@ -2884,8 +3106,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
                                       return Row(
                                         mainAxisSize: MainAxisSize.min,
-                                        children: uploadStatus
-                                            .split('')
+                                        children: uploadStatus.characters
+                                            .toList()
                                             .asMap()
                                             .entries
                                             .map((entry) {
@@ -2937,9 +3159,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                     onEnd: () {
                                       // Loop mit Farbwechsel
                                       if (_isUploadingNotifier.value &&
-                                          uploadStatus.contains(
-                                            'verarbeitet',
-                                          )) {
+                                          processing) {
                                         setState(() {
                                           _animationCycle++;
                                         });
@@ -2995,6 +3215,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           Expanded(
             child:
                 !_finishedTabs.contains(_selectedType) &&
+                    _pageItems.isEmpty &&
                     (_loading || _tabLoads.containsKey(_selectedType))
                 ? (_galleryUid == null
                       ? const SizedBox.shrink()
@@ -3003,10 +3224,28 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                             color: AppColors.lightBlue,
                           ),
                         ))
+                : _pageItems.isEmpty &&
+                      (_gallerySetupFailed ||
+                          _failedTabs.contains(_selectedType))
+                ? Center(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(loc.t('gallery.loadError')),
+                          TextButton.icon(
+                            onPressed: _refreshGallery,
+                            icon: const Icon(Icons.refresh),
+                            label: Text(loc.t('campaignAdmin.files.retry')),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
                 : _pageItems.isEmpty
                 ? Center(
                     child: Text(
-                      'Keine Medien gefunden',
+                      loc.t('campaignAdmin.files.noSuggestions'),
                       style: TextStyle(color: Colors.grey.shade500),
                     ),
                   )
@@ -3180,6 +3419,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 
   Future<void> _showDocumentSourceDialog(int generation) async {
+    final loc = context.read<LocalizationService>();
     final selection = await FilePicker.platform.pickFiles(
       allowMultiple: true,
       type: FileType.custom,
@@ -3193,7 +3433,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     final files = selection.files;
     _isUploadingNotifier.value = true;
     _uploadProgressNotifier.value = 0;
-    _uploadStatusNotifier.value = 'Dokumente werden hochgeladen...';
+    final uploadTitle = loc.t('gallery.uploadDocuments');
+    _uploadStatusNotifier.value = uploadTitle;
     for (var i = 0; i < files.length && _currentLoad(generation); i++) {
       final file = _pickedFile(files[i]);
       if (file == null) {
@@ -3210,7 +3451,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           _uploadProgressNotifier.value = ((i + progress) / files.length * 100)
               .toInt();
           _uploadStatusNotifier.value =
-              'Dokument ${i + 1}/${files.length} wird hochgeladen... ${(progress * 100).toInt()}%';
+              '${i + 1}/${files.length} · $uploadTitle ${(progress * 100).toInt()}%';
         },
       );
       if (media == null || !_currentLoad(generation)) continue;
@@ -3230,7 +3471,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     String? originalName,
     String? imageExtension,
     double? imageAspect,
-    List<String>? imageTags,
     void Function(double)? onProgress,
   }) async {
     if (!_currentLoad(generation)) return null;
@@ -3269,7 +3509,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     );
     final ref = FirebaseStorage.instance.ref(upload.storagePath);
     final recovery = GalleryUploadRecovery(avatarId: avatarId, ownerUid: uid);
-    final draft = AvatarMedia(
+    var draft = AvatarMedia(
       id: upload.id,
       avatarId: avatarId,
       type: type,
@@ -3284,7 +3524,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       tags: switch (type) {
         AvatarMediaType.video => const ['video'],
         AvatarMediaType.audio => ['audio', name],
-        _ => imageTags,
+        _ => null,
       },
     );
     final mime = switch (type) {
@@ -3312,8 +3552,19 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       name,
       paid: _priceFor(draft).amount > 0,
       forUpload: true,
+      offerImageAnalysis: !kIsWeb && type == AvatarMediaType.image,
     );
-    if (rights == null || !_currentLoad(generation)) return null;
+    if (rights == null || rights.uid != uid || !_currentLoad(generation)) {
+      return null;
+    }
+    // Analyze once after both decisions. Storage retries reuse these tags.
+    if (rights.allowImageAnalysis) {
+      final tags = await _nativeImageTags(source.path, generation);
+      if (!_currentLoad(generation)) return null;
+      if (tags != null) {
+        draft = AvatarMedia.fromMap({...draft.toMap(), 'tags': tags});
+      }
+    }
     String? sourceChecksum;
     bool reserved = false;
     bool transferStarted = false;
@@ -3402,9 +3653,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         if (!mounted || !_currentLoad(generation)) return null;
         if (error.message != 'document-header') rethrow;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
+          SnackBar(
             content: Text(
-              'Dateiinhalt entspricht nicht dem Typ. Upload abgebrochen.',
+              context.read<LocalizationService>().t('gallery.wrongType'),
             ),
           ),
         );
@@ -3467,17 +3718,63 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     return null;
   }
 
-  Future<void> _showUploadDialog() async {
+  Widget _uploadPicker(LocalizationService loc) => PopScope(
+    canPop: !_pickingUpload,
+    child: AlertDialog(
+      title: Text(loc.t('avatars.setup.upload')),
+      scrollable: true,
+      content: _pickingUpload
+          ? ValueListenableBuilder<String>(
+              valueListenable: _uploadStatusNotifier,
+              builder: (_, status, _) => Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (status.isNotEmpty) Text(status),
+                  const LinearProgressIndicator(),
+                ],
+              ),
+            )
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final type in AvatarMediaType.values)
+                  ListTile(
+                    title: Text(loc.t('campaignShop.${type.name}')),
+                    onTap: () async {
+                      if (_pickingUpload) return;
+                      if (_currentLoad(_loadGeneration)) {
+                        await _showUploadDialog(type: type);
+                      }
+                      if (mounted && ModalRoute.isCurrentOf(context) == true) {
+                        Navigator.pop(context, _items);
+                      }
+                    },
+                  ),
+              ],
+            ),
+      actions: [
+        if (!_pickingUpload)
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(loc.t('buttons.cancel')),
+          ),
+      ],
+    ),
+  );
+
+  Future<void> _showUploadDialog({AvatarMediaType? type}) async {
     if (_pickingUpload ||
         _isUploadingNotifier.value ||
-        _effectiveAvatarId.isEmpty)
+        _effectiveAvatarId.isEmpty) {
       return;
+    }
     final generation = _loadGeneration;
     setState(() => _pickingUpload = true);
     try {
-      switch (_selectedType) {
+      final selected = type ?? _selectedType;
+      switch (selected) {
         case AvatarMediaType.image || AvatarMediaType.video:
-          await _showMediaSourceDialog(_selectedType, generation);
+          await _showMediaSourceDialog(selected, generation);
         case AvatarMediaType.document:
           await _showDocumentSourceDialog(generation);
         case AvatarMediaType.audio:
@@ -3728,6 +4025,29 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 child: MediaPriceBadge(
                   price: _priceFor(it),
                   onPressed: () => _openMediaPricingDialog(it),
+                ),
+              ),
+            // Profile media have no price menu, but still need a declaration
+            // before they can be offered on a creator landing page.
+            if (inProfile && !_isDeleteMode)
+              Positioned(
+                left: 4,
+                bottom: 6,
+                child: IconButton(
+                  tooltip: context.read<LocalizationService>().t('music.title'),
+                  icon: const Icon(Icons.shield_outlined, size: 18),
+                  style: IconButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    backgroundColor: Colors.black87,
+                    minimumSize: const Size.square(36),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => showMediaMusicRights(
+                    context,
+                    it,
+                    _galleryUid,
+                    paid: _priceFor(it).amount > 0,
+                  ),
                 ),
               ),
             if (!_isDeleteMode || inProfile)
@@ -4095,12 +4415,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     AvatarMedia media,
     List<Playlist> playlists,
   ) async {
+    final loc = context.read<LocalizationService>();
     final generation = _loadGeneration;
     bool pending = false;
     await showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('In Playlists verwendet'),
+        title: Text(loc.t('gallery.usedInPlaylists')),
         content: SizedBox(
           width: double.maxFinite,
           child: ListView.builder(
@@ -4123,21 +4444,36 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                     final confirmed = await showDialog<bool>(
                       context: context,
                       builder: (ctx2) => AlertDialog(
-                        title: const Text('Aus Playlist entfernen?'),
+                        title: Text(
+                          ctx2.watch<LocalizationService>().t(
+                            'playlists.title',
+                          ),
+                        ),
                         content: Text(
-                          'Möchtest du dieses Medium aus "${pl.name}" entfernen?',
+                          ctx2.watch<LocalizationService>().t(
+                            'playlists.removeMedia',
+                            params: {'name': pl.name},
+                          ),
                         ),
                         actions: [
                           TextButton(
                             onPressed: () => Navigator.pop(ctx2, false),
-                            child: const Text('Abbrechen'),
+                            child: Text(
+                              ctx2.watch<LocalizationService>().t(
+                                'buttons.cancel',
+                              ),
+                            ),
                           ),
                           ElevatedButton(
                             onPressed: () => Navigator.pop(ctx2, true),
                             style: ElevatedButton.styleFrom(
                               backgroundColor: Colors.redAccent,
                             ),
-                            child: const Text('Entfernen'),
+                            child: Text(
+                              ctx2.watch<LocalizationService>().t(
+                                'avatars.details.removeTooltip',
+                              ),
+                            ),
                           ),
                         ],
                       ),
@@ -4190,7 +4526,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                       }
                       nav.pop();
                       messenger.showSnackBar(
-                        buildSuccessSnackBar('Aus Playlist entfernt'),
+                        buildSuccessSnackBar(
+                          loc.t('gallery.removedFromPlaylist'),
+                        ),
                       );
                     } catch (_) {
                       if (!mounted || !_currentLoad(generation)) return;
@@ -4213,7 +4551,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Schließen'),
+            child: Text(loc.t('campaignShop.close')),
           ),
         ],
       ),
@@ -4671,9 +5009,22 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 
   Future<void> _reopenCrop(AvatarMedia media) async {
-    if (_isProfileMedia(media)) return;
+    if (_isProfileMedia(media) ||
+        _cropPending ||
+        media.avatarId != _effectiveAvatarId) {
+      return;
+    }
     final generation = _loadGeneration;
     final avatarId = _effectiveAvatarId;
+    final owner = _galleryUid;
+    bool current() =>
+        owner != null &&
+        owner == _galleryUid &&
+        avatarId == _effectiveAvatarId &&
+        _currentLoad(generation);
+    if (!current()) return;
+    _cropPending = true;
+    final loc = context.read<LocalizationService>();
     try {
       // Quelle beschaffen: Für Dokumente das generierte Preview-Bild verwenden
       Uint8List? bytes;
@@ -4681,31 +5032,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         final format = DocumentPreviewFormat.forFile(media.fileName);
         if (format != null) bytes = await _documentImagePreview(media, format);
       } else {
-        // Bilder/Videos: Quelle je nach Plattform holen
-        if (kIsWeb) {
-          // 🔹 Web: direkt Bytes über HTTP laden (kein dart:io / temp File)
-          try {
-            final sourceUrl = media.type == AvatarMediaType.video
-                ? _effectiveMediaUrl(media)
-                : media.url;
-            final resp = await http.get(Uri.parse(sourceUrl));
-            if (resp.statusCode == 200) {
-              bytes = resp.bodyBytes;
-            }
-          } catch (e) {
-            debugPrint('❌ Web: Fehler beim Laden des Preview-Bilds: $e');
-            bytes = null;
-          }
-        } else {
-          // Mobile/Desktop: bestehender Pfad über temporäre Datei
-          final sourceUrl = media.type == AvatarMediaType.video
-              ? _effectiveMediaUrl(media)
-              : media.url;
-          final source = await _downloadToTemp(sourceUrl, suffix: '.png');
-          bytes = await source?.readAsBytes();
-        }
+        final sourceUrl = media.type == AvatarMediaType.video
+            ? _effectiveMediaUrl(media)
+            : media.url;
+        final response = await http.get(Uri.parse(sourceUrl));
+        if (response.statusCode == 200) bytes = response.bodyBytes;
       }
-
+      if (!current()) return;
       if (bytes == null || bytes.isEmpty) {
         // Fallback: Für reine Text-Dokumente (txt/md/rtf/csv) kein visuelles Cropping,
         // aber Aspect-Ratio einmalig auf 9:16 setzen, damit sie wie Portrait behandelt werden.
@@ -4723,13 +5056,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         }
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            buildErrorSnackBar('Kein Preview-Bild zum Zuschneiden verfügbar.'),
+            buildErrorSnackBar(loc.t('campaignAdmin.previewUnavailable')),
           );
         }
         return;
       }
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) return;
 
       // Bildmaße ermitteln, um Portrait/Landscape zu erkennen
       bool isPortraitImage = true;
@@ -4740,6 +5071,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         final ar = img.width / img.height;
         isPortraitImage = ar < 1.0;
         img.dispose();
+        codec.dispose();
       } catch (_) {}
 
       // Verwende das bestehende Crop-Dialog
@@ -4749,10 +5081,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           cyi.CropController(); // Neuer Controller für jeden Dialog
       bool isCropping = false;
 
-      if (!mounted) return;
-      await showDialog(
+      if (!mounted || !current()) return;
+      final route = DialogRoute<void>(
         context: context,
         builder: (ctx) {
+          if (!current()) return const SizedBox.shrink();
           return StatefulBuilder(
             builder: (ctx, setLocal) => AlertDialog(
               contentPadding: EdgeInsets.zero,
@@ -4853,6 +5186,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         aspectRatio: currentAspect,
                         withCircleUi: false,
                         onCropped: (cropResult) async {
+                          if (!current() ||
+                              !ctx.mounted ||
+                              ModalRoute.of(ctx)?.isCurrent != true) {
+                            return;
+                          }
                           if (cropResult is cyi.CropSuccess) {
                             croppedBytes = cropResult.croppedImage;
                           }
@@ -4881,7 +5219,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                 ),
                               ),
                               child: Text(
-                                'Abbrechen',
+                                loc.t('buttons.cancel'),
                                 style: TextStyle(
                                   color: Colors.grey.shade400,
                                   fontSize: 14,
@@ -4894,6 +5232,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                             onPressed: isCropping
                                 ? null
                                 : () {
+                                    if (!current() || isCropping) return;
                                     // Busy-Spinner aktivieren
                                     setLocal(() => isCropping = true);
                                     // Force crop auch wenn nicht bewegt wurde
@@ -4932,9 +5271,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                             Color(0xFF00E5FF),
                                           ],
                                         ).createShader(bounds),
-                                    child: const Text(
-                                      'Zuschneiden',
-                                      style: TextStyle(
+                                    child: Text(
+                                      loc.t('avatars.details.cropImage'),
+                                      style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w600,
                                       ),
@@ -4952,8 +5291,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         },
       );
 
+      _cropRoute = route;
+      await Navigator.of(context, rootNavigator: true).push(route);
+      if (identical(_cropRoute, route)) _cropRoute = null;
       final crop = croppedBytes;
-      if (crop == null || !_currentLoad(generation)) return;
+      if (crop == null || !current()) return;
       final db = FirebaseFirestore.instance;
       final avatarRef = db.collection('avatars').doc(avatarId);
       final folder = switch (media.type) {
@@ -4977,7 +5319,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           quality: 75,
         ),
       );
-      if (!_currentLoad(generation)) return;
+      if (!current()) return;
       final storageFolder = FirebaseStorage.instance.ref(
         'avatars/$avatarId/$folder',
       );
@@ -4995,7 +5337,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               media.originalFileName ?? media.id,
               paid: _priceFor(media).amount > 0,
             );
-      if (original != null && (rights == null || !_currentLoad(generation))) {
+      if (original != null && (rights == null || !current())) {
         return;
       }
       final job = await MediaRevision.start(
@@ -5007,6 +5349,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         rights: rights,
       );
       try {
+        if (!current()) throw StateError('Gallery changed');
         final metadata = SettableMetadata(
           contentType: 'image/jpeg',
           customMetadata: {
@@ -5023,10 +5366,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         final thumbnailUrl = await thumb.getDownloadURL();
         String? replacement;
         if (original != null) {
+          if (!current()) throw StateError('Gallery changed');
           await original.putOwnerData(image, metadata);
           replacement = await original.getDownloadURL();
         }
-        if (!_currentLoad(generation)) throw StateError('Gallery changed');
+        if (!current()) throw StateError('Gallery changed');
         final saved = await db.runTransaction<bool>((tx) async {
           final row = (await tx.get(doc)).data();
           if (row == null ||
@@ -5044,6 +5388,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             return false;
           }
           await MediaService.requireGalleryEditable(tx, avatarRef, media);
+          if (!current()) return false;
           job.publish(tx);
           tx.update(doc, {
             'thumbUrl': thumbnailUrl,
@@ -5067,7 +5412,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         unawaited(job.cancel());
         rethrow;
       }
-      if (!_currentLoad(generation)) return;
+      if (!current()) return;
       if (original != null) {
         _galleryProfile = _readGallerySettings(
           avatarId,
@@ -5076,19 +5421,20 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         );
       }
       await _loadTab(media.type, fresh: true);
-      if (!mounted || media.type == AvatarMediaType.document) return;
-      final mediaTypeName = media.type == AvatarMediaType.image
-          ? 'Bild'
-          : 'Video';
-      ScaffoldMessenger.of(context).showSnackBar(
-        buildSuccessSnackBar('$mediaTypeName erfolgreich neu zugeschnitten'),
-      );
-    } catch (e) {
-      if (mounted) {
+      if (!mounted || !current() || media.type == AvatarMediaType.document) {
+        return;
+      }
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(buildSuccessSnackBar(loc.t('avatars.details.savedTitle')));
+    } catch (_) {
+      if (mounted && current()) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(buildErrorSnackBar('Fehler beim Zuschneiden: $e'));
+        ).showSnackBar(buildErrorSnackBar(loc.t('avatars.details.saveFailed')));
       }
+    } finally {
+      if (generation == _loadGeneration) _cropPending = false;
     }
   }
 
@@ -5112,16 +5458,23 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     final currentIndex = filteredMedia.indexWhere(media.isSameItem);
     if (currentIndex < 0) return;
 
-    await showDialog(
+    final generation = _loadGeneration;
+    if (!_currentLoad(generation) || _viewerRoute != null) return;
+    final route = DialogRoute<void>(
       context: context,
-      builder: (_) => _MediaViewerDialog(
+      builder: (ctx) => _MediaViewerDialog(
         initialMedia: media,
         allMedia: filteredMedia,
         initialIndex: currentIndex,
         onCropRequest: (m) {
-          if (_isProfileMedia(m)) return;
-          Navigator.pop(context);
-          _reopenCrop(m);
+          if (!_currentLoad(generation) ||
+              _isProfileMedia(m) ||
+              !ctx.mounted ||
+              ModalRoute.isCurrentOf(ctx) != true) {
+            return;
+          }
+          Navigator.pop(ctx);
+          unawaited(_reopenCrop(m));
         },
         buildPriceBadge: (item) => ValueListenableBuilder<int>(
           valueListenable: _priceRevision,
@@ -5140,6 +5493,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         buildPreview: _buildStaticPreview,
       ),
     );
+    _viewerRoute = route;
+    try {
+      await Navigator.of(context, rootNavigator: true).push(route);
+    } finally {
+      if (identical(_viewerRoute, route)) _viewerRoute = null;
+    }
   }
 
   /// Prüft ob Medium Portrait-Format hat (Höhe > Breite)
@@ -5550,6 +5909,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       context: context,
       barrierDismissible: false,
       builder: (ctx) {
+        final loc = ctx.watch<LocalizationService>();
         return StatefulBuilder(
           builder: (context, setDialogState) {
             // Timer starten für kontinuierliche Updates (mit setDialogState)
@@ -5608,7 +5968,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                       ),
                                     ),
                                     child: Text(
-                                      'Abbrechen',
+                                      loc.t('buttons.cancel'),
                                       style: TextStyle(
                                         color: Colors.grey.shade400,
                                         fontSize: 14,
@@ -5684,7 +6044,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                           nav.pop();
                                           messenger.showSnackBar(
                                             buildSuccessSnackBar(
-                                              '${newTags.length} Tags gespeichert',
+                                              loc.t(
+                                                'gallery.tagsSaved',
+                                                params: {
+                                                  'count': '${newTags.length}',
+                                                },
+                                              ),
                                             ),
                                           );
                                         }
@@ -5711,7 +6076,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                           ],
                                         ).createShader(bounds),
                                     child: Text(
-                                      'Speichern',
+                                      loc.t('avatars.details.saveTooltip'),
                                       style: TextStyle(
                                         color: hasChanged
                                             ? Colors.white
@@ -5753,20 +6118,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                               children: [
                                 // "Audio-Tags" Text LINKS
                                 Text(
-                                  media.type == AvatarMediaType.video
-                                      ? 'Video-Tags'
-                                      : media.type == AvatarMediaType.audio
-                                      ? 'Audio-Tags'
-                                      : media.type == AvatarMediaType.document
-                                      ? 'Dokument-Tags'
-                                      : 'Bild-Tags',
+                                  "${loc.t('campaignShop.${media.type.name}')} · ${loc.t('gallery.tags')}",
                                   style: Theme.of(context).textTheme.titleLarge,
                                 ),
                                 // Vorschläge/Verwerfen Icon-Button RECHTS (wie Navi-Buttons)
                                 Tooltip(
                                   message: showingSuggestions
-                                      ? 'Verwerfen'
-                                      : 'Vorschläge',
+                                      ? loc.t('fan.reject')
+                                      : loc.t('gallery.suggestions'),
                                   child: Container(
                                     width: 36,
                                     height: 36,
@@ -5816,13 +6175,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                             ),
                             const SizedBox(height: 8),
                             CustomTextArea(
-                              label: 'Tags (durch Komma getrennt)',
+                              label: loc.t('gallery.tagLabel'),
                               controller: controller,
                               hintText: media.type == AvatarMediaType.video
-                                  ? 'z.B. interview, outdoor, talking'
+                                  ? loc.t('gallery.videoTagsHint')
                                   : media.type == AvatarMediaType.audio
-                                  ? 'z.B. musik, podcast, interview'
-                                  : 'z.B. hund, outdoor, park',
+                                  ? loc.t('gallery.audioTagsHint')
+                                  : loc.t('gallery.imageTagsHint'),
                               onChanged: (_) => setDialogState(() {}),
                               minLines: 3,
                               maxLines: 5,
@@ -6282,6 +6641,31 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         debugPrint('✅ Alle Bilder haben bereits Tags');
         return;
       }
+
+      if (!mounted) return;
+      final loc = context.read<LocalizationService>();
+      final consent = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          content: Text(
+            loc.t(
+              'gallery.analyzeExisting',
+              params: {'count': imagesWithoutTags.length.toString()},
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: Text(loc.t('buttons.cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: Text(loc.t('avatars.details.confirmApply')),
+            ),
+          ],
+        ),
+      );
+      if (consent != true || !_currentLoad(generation)) return;
 
       debugPrint(
         '🔄 Aktualisiere Tags für ${imagesWithoutTags.length} Bilder...',
@@ -7054,16 +7438,23 @@ class _VideoThumbnailSelectorDialogState
       await widget.onSave(position);
       if (mounted && ModalRoute.isCurrentOf(context) == true) {
         ScaffoldMessenger.of(context).showSnackBar(
-          buildSuccessSnackBar('Vorschaubild erfolgreich erstellt!'),
+          buildSuccessSnackBar(
+            context.read<LocalizationService>().t('gallery.posterCreated'),
+          ),
         );
         Navigator.pop(context);
       }
     } catch (e) {
       debugPrint('❌ Thumbnail-Generierung fehlgeschlagen: $e');
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(buildErrorSnackBar('Fehler: $e'));
+        ScaffoldMessenger.of(context).showSnackBar(
+          buildErrorSnackBar(
+            context.read<LocalizationService>().t(
+              'avatars.details.error',
+              params: {'msg': '$e'},
+            ),
+          ),
+        );
       }
     } finally {
       if (mounted) {
@@ -7083,6 +7474,8 @@ class _VideoThumbnailSelectorDialogState
 
   @override
   Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
+    final apply = loc.t('avatars.details.confirmApply');
     return Dialog(
       backgroundColor: const Color(0xFF1A1A1A),
       child: Container(
@@ -7108,9 +7501,9 @@ class _VideoThumbnailSelectorDialogState
                         shaderCallback: (bounds) => const LinearGradient(
                           colors: [AppColors.magenta, AppColors.lightBlue],
                         ).createShader(bounds),
-                        child: const Text(
-                          'Vorschaubild',
-                          style: TextStyle(
+                        child: Text(
+                          loc.t('avatars.setup.videoPoster'),
+                          style: const TextStyle(
                             fontSize: 18,
                             fontWeight: FontWeight.w600,
                             color: Colors.white,
@@ -7121,9 +7514,9 @@ class _VideoThumbnailSelectorDialogState
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Text(
-                            'wählen',
-                            style: TextStyle(
+                          Text(
+                            loc.t('campaignAdmin.files.select'),
+                            style: const TextStyle(
                               fontSize: 14,
                               color: Colors.white54,
                             ),
@@ -7148,7 +7541,7 @@ class _VideoThumbnailSelectorDialogState
                             child: IconButton(
                               padding: EdgeInsets.zero,
                               iconSize: 16,
-                              tooltip: 'Info',
+                              tooltip: loc.t('gallery.info'),
                               icon: const Icon(
                                 Icons.help_outline,
                                 color: Colors.white,
@@ -7195,9 +7588,15 @@ class _VideoThumbnailSelectorDialogState
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        const Text(
-                          'Spule zu dem gewünschten Bild im Video und tippe oben auf "Verwenden".',
-                          style: TextStyle(color: Colors.white, fontSize: 13),
+                        Text(
+                          loc.t(
+                            'gallery.posterHelp',
+                            params: {'action': apply},
+                          ),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                          ),
                           textAlign: TextAlign.center,
                         ),
                         const SizedBox(height: 12),
@@ -7227,9 +7626,9 @@ class _VideoThumbnailSelectorDialogState
                                   Color(0xFF00E5FF),
                                 ],
                               ).createShader(bounds),
-                              child: const Text(
-                                'Schließen',
-                                style: TextStyle(
+                              child: Text(
+                                loc.t('campaignShop.close'),
+                                style: const TextStyle(
                                   color: Colors.white,
                                   fontWeight: FontWeight.w600,
                                 ),
@@ -7386,9 +7785,9 @@ class _VideoThumbnailSelectorDialogState
                                                     Color(0xFF00E5FF),
                                                   ],
                                                 ).createShader(bounds),
-                                            child: const Text(
-                                              'Verwenden',
-                                              style: TextStyle(
+                                            child: Text(
+                                              apply,
+                                              style: const TextStyle(
                                                 color: Colors.white,
                                                 fontWeight: FontWeight.w600,
                                               ),

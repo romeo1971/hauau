@@ -92,6 +92,7 @@ class _MomentsScreenState extends State<MomentsScreen> {
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
   _directorySubscription;
   MomentArchive? _archive;
+  Route<void>? _viewer;
   int? _resumePage;
   int _request = 0;
   bool _paging = false;
@@ -117,6 +118,13 @@ class _MomentsScreenState extends State<MomentsScreen> {
   void initState() {
     super.initState();
     _authSubscription = FirebaseAuth.instance.authStateChanges().listen((user) {
+      if (user?.uid != _archive?.uid) {
+        final viewer = _viewer;
+        if (viewer != null && viewer.isActive) {
+          viewer.navigator?.removeRoute(viewer);
+        }
+        _viewer = null;
+      }
       _checkingBuyer = _checkedBuyer = _purchaseNotice = null;
       _purchasesOnly = false;
       _searchCtrl.clear();
@@ -159,7 +167,10 @@ class _MomentsScreenState extends State<MomentsScreen> {
     super.dispose();
   }
 
-  Future<void> _download(Moment moment) async {
+  Future<void> _download(Moment moment, {bool resumeOnly = false}) async {
+    bool current() =>
+        mounted && FirebaseAuth.instance.currentUser?.uid == moment.userId;
+    if (!current()) return;
     final key = moment.libraryKey;
     if (!_downloading.add(key)) return;
     setState(() {});
@@ -176,20 +187,27 @@ class _MomentsScreenState extends State<MomentsScreen> {
             mediaOrderDownloadPage(
               await _svc.originalDownloadPage(moment) ?? '',
             );
-        if (!mounted) return null;
+        if (!current()) return null;
         if (gateway != null) return gateway;
+        if (resumeOnly) {
+          message = loc.t('moments.downloadLimitReached');
+          return null;
+        }
         if (uri == null ||
             (uri.scheme != 'https' && uri.scheme != 'http') ||
             uri.host.isEmpty) {
           return null;
         }
         final remaining = await _svc.reserveDownload(moment);
+        if (!current()) return null;
         left = remaining;
         _confirmedRemaining[key] = remaining;
         return mounted ? uri : null;
       });
       if (opened) {
-        message = left == null ? '' : 'Download gestartet • verbleibend: $left';
+        message = left == null
+            ? ''
+            : loc.t('moments.downloadStarted', params: {'count': '$left'});
       }
     } on FirebaseFunctionsException catch (e) {
       if (e.code == 'failed-precondition') {
@@ -200,7 +218,7 @@ class _MomentsScreenState extends State<MomentsScreen> {
       // Keep the confirmed count if the external application could not open.
     } finally {
       _downloading.remove(key);
-      if (mounted) {
+      if (mounted && current()) {
         setState(() {});
         if (message.isNotEmpty) {
           ScaffoldMessenger.of(
@@ -255,7 +273,27 @@ class _MomentsScreenState extends State<MomentsScreen> {
     }
   }
 
-  void _onMomentsChanged() => _reset(FirebaseAuth.instance.currentUser?.uid);
+  void _onMomentsChanged() {
+    final archive = _archive;
+    if (!MomentsService.purchaseAdded ||
+        archive == null ||
+        !_current(archive)) {
+      _reset(FirebaseAuth.instance.currentUser?.uid);
+      return;
+    }
+    unawaited(_refreshPurchases(archive));
+  }
+
+  Future<void> _refreshPurchases(MomentArchive archive) async {
+    try {
+      await archive.refreshPurchases(MomentsService.addedMoment);
+      if (!_current(archive)) return;
+      _items = [for (final row in archive.rows) Moment.fromMap(row)];
+      await _showPage(_page);
+    } catch (_) {
+      if (_current(archive)) setState(() => _failed = true);
+    }
+  }
 
   void _reset(String? uid) {
     if (!mounted) return;
@@ -407,7 +445,7 @@ class _MomentsScreenState extends State<MomentsScreen> {
       if (!current()) return;
       setState(() {
         for (final id in batch) {
-          _avatarNames[id] = 'Avatar';
+          _avatarNames[id] = '';
           _avatarImageUrls[id] = null;
         }
         for (final label in response.data as List) {
@@ -480,6 +518,9 @@ class _MomentsScreenState extends State<MomentsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
+    String avatarLabel(String? name) =>
+        name == null || name.isEmpty ? loc.t('moments.avatar') : name;
     final filtered = _filteredItems;
     final visible = _visibleItems(filtered);
     return Scaffold(
@@ -505,7 +546,7 @@ class _MomentsScreenState extends State<MomentsScreen> {
           if (FirebaseAuth.instance.currentUser != null)
             IconButton(
               icon: const Icon(Icons.notifications_outlined),
-              tooltip: 'GHOST REVEAL',
+              tooltip: loc.t('ghost.reveal'),
               onPressed: () => openGhostInbox(context),
             ),
           FilterChip(
@@ -557,7 +598,7 @@ class _MomentsScreenState extends State<MomentsScreen> {
           ? Center(
               child: TextButton(
                 onPressed: () => _showPage(_page),
-                child: const Text('Erneut laden'),
+                child: Text(loc.t('campaignAdmin.files.retry')),
               ),
             )
           : _items.isEmpty && _archive?.hasMore != true
@@ -567,7 +608,7 @@ class _MomentsScreenState extends State<MomentsScreen> {
                     ? context.watch<LocalizationService>().t(
                         'campaignShop.noPurchases',
                       )
-                    : 'Noch keine Momente gespeichert',
+                    : loc.t('moments.empty'),
                 style: const TextStyle(color: Colors.white70),
               ),
             )
@@ -582,7 +623,7 @@ class _MomentsScreenState extends State<MomentsScreen> {
                       SizedBox(
                         width: 140,
                         child: PopupMenuButton<String>(
-                          tooltip: 'Avatar filtern',
+                          tooltip: loc.t('moments.filterAvatar'),
                           onSelected: (id) {
                             if (id == '/') {
                               unawaited(_showPage(_page, moreAvatars: true));
@@ -592,11 +633,14 @@ class _MomentsScreenState extends State<MomentsScreen> {
                             _filterChanged();
                           },
                           itemBuilder: (_) => [
-                            const PopupMenuItem(value: '', child: Text('Alle')),
+                            PopupMenuItem(
+                              value: '',
+                              child: Text(loc.t('access.all')),
+                            ),
                             for (final entry in _avatarNames.entries)
                               PopupMenuItem(
                                 value: entry.key,
-                                child: Text(entry.value),
+                                child: Text(avatarLabel(entry.value)),
                               ),
                             if (_archive?.hasMore == true ||
                                 _items.any(
@@ -604,9 +648,9 @@ class _MomentsScreenState extends State<MomentsScreen> {
                                       m.avatarId.isNotEmpty &&
                                       !_avatarNames.containsKey(m.avatarId),
                                 ))
-                              const PopupMenuItem(
+                              PopupMenuItem(
                                 value: '/',
-                                child: Text('Weitere Avatare laden'),
+                                child: Text(loc.t('moments.moreAvatars')),
                               ),
                           ],
                           child: ListTile(
@@ -614,8 +658,10 @@ class _MomentsScreenState extends State<MomentsScreen> {
                             contentPadding: EdgeInsets.zero,
                             title: Text(
                               _selectedAvatarId == null
-                                  ? 'Alle Avatare'
-                                  : _avatarNames[_selectedAvatarId] ?? 'Avatar',
+                                  ? loc.t('moments.allAvatars')
+                                  : avatarLabel(
+                                      _avatarNames[_selectedAvatarId],
+                                    ),
                               overflow: TextOverflow.ellipsis,
                             ),
                             trailing: const Icon(Icons.arrow_drop_down),
@@ -630,8 +676,8 @@ class _MomentsScreenState extends State<MomentsScreen> {
                           controller: _searchCtrl,
                           onChanged: (_) => _filterChanged(debounce: true),
                           style: const TextStyle(color: Colors.white),
-                          decoration: const InputDecoration(
-                            hintText: 'Suche (Name, Tags, URL)',
+                          decoration: InputDecoration(
+                            hintText: loc.t('moments.search'),
                             hintStyle: TextStyle(color: Colors.white38),
                             prefixIcon: Icon(
                               Icons.search,
@@ -665,13 +711,29 @@ class _MomentsScreenState extends State<MomentsScreen> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        _typeIcon('image', Icons.image, 'Bilder'),
+                        _typeIcon(
+                          'image',
+                          Icons.image,
+                          loc.t('campaignShop.photos'),
+                        ),
                         const SizedBox(width: 16),
-                        _typeIcon('video', Icons.videocam, 'Videos'),
+                        _typeIcon(
+                          'video',
+                          Icons.videocam,
+                          loc.t('campaignShop.video'),
+                        ),
                         const SizedBox(width: 16),
-                        _typeIcon('document', Icons.description, 'Dokumente'),
+                        _typeIcon(
+                          'document',
+                          Icons.description,
+                          loc.t('campaignShop.document'),
+                        ),
                         const SizedBox(width: 16),
-                        _typeIcon('audio', Icons.audiotrack, 'Audio'),
+                        _typeIcon(
+                          'audio',
+                          Icons.audiotrack,
+                          loc.t('campaignShop.audio'),
+                        ),
                         const SizedBox(width: 8),
                       ],
                     ),
@@ -699,8 +761,9 @@ class _MomentsScreenState extends State<MomentsScreen> {
                               const Divider(height: 1, color: Colors.white12),
                           itemBuilder: (context, i) {
                             final m = visible[i];
-                            final avatarName =
-                                _avatarNames[m.avatarId] ?? 'Avatar';
+                            final avatarName = avatarLabel(
+                              _avatarNames[m.avatarId],
+                            );
                             final dt = DateTime.fromMillisecondsSinceEpoch(
                               m.acquiredAt,
                             ).toLocal();
@@ -721,7 +784,17 @@ class _MomentsScreenState extends State<MomentsScreen> {
                                 final available =
                                     m.storedUrl.isNotEmpty ||
                                     m.originalUrl.isNotEmpty;
-                                final canDownload = remaining > 0 && available;
+                                final gateway = mediaOrderDownloadPage(
+                                  m.storedUrl.isEmpty
+                                      ? m.originalUrl
+                                      : m.storedUrl,
+                                );
+                                final resumeOnly = remaining <= 0;
+                                final canDownload =
+                                    available &&
+                                    (!resumeOnly ||
+                                        gateway != null ||
+                                        m.fromPurchaseReceipt);
                                 return ListTile(
                                   leading: CircleAvatar(
                                     radius: 18,
@@ -781,7 +854,7 @@ class _MomentsScreenState extends State<MomentsScreen> {
                                           ),
                                         ),
                                         child: Text(
-                                          'DL: ${remaining.clamp(0, 5)}',
+                                          '${remaining.clamp(0, m.maxDownloads ?? 5)} / ${m.maxDownloads ?? 5}',
                                           style: const TextStyle(
                                             color: Colors.white70,
                                             fontSize: 12,
@@ -791,24 +864,29 @@ class _MomentsScreenState extends State<MomentsScreen> {
                                       const SizedBox(width: 8),
                                       // Download Icon
                                       IconButton(
-                                        tooltip: !available
-                                            ? 'Datei noch nicht verfügbar'
-                                            : canDownload
-                                            ? 'Download'
-                                            : context
-                                                  .read<LocalizationService>()
-                                                  .t(
-                                                    'moments.downloadLimitReached',
-                                                  ),
+                                        tooltip: loc.t(
+                                          !available
+                                              ? 'gallery.bundle.unavailable'
+                                              : !canDownload
+                                              ? 'moments.downloadLimitReached'
+                                              : resumeOnly
+                                              ? 'campaignShop.retryClaim'
+                                              : 'campaignShop.downloadFile',
+                                        ),
                                         onPressed:
                                             canDownload &&
                                                 !_downloading.contains(
                                                   m.libraryKey,
                                                 )
-                                            ? () => _download(m)
+                                            ? () => _download(
+                                                m,
+                                                resumeOnly: resumeOnly,
+                                              )
                                             : null,
                                         icon: Icon(
-                                          Icons.download,
+                                          resumeOnly && canDownload
+                                              ? Icons.refresh
+                                              : Icons.download,
                                           color: canDownload
                                               ? Colors.lightBlueAccent
                                               : Colors.white24,
@@ -822,28 +900,50 @@ class _MomentsScreenState extends State<MomentsScreen> {
                                     ],
                                   ),
                                   onTap: () {
-                                    if (mediaOrderDownloadPage(m.storedUrl) !=
-                                        null) {
-                                      unawaited(_download(m));
+                                    if (gateway != null) {
+                                      unawaited(
+                                        _download(m, resumeOnly: resumeOnly),
+                                      );
                                       return;
                                     }
                                     // Fullscreen Viewer über aktuell gefilterte Liste
                                     final all = filtered
                                         .map(_withDelivery)
+                                        .where(
+                                          (item) =>
+                                              mediaOrderDownloadPage(
+                                                item.storedUrl.isEmpty
+                                                    ? item.originalUrl
+                                                    : item.storedUrl,
+                                              ) ==
+                                              null,
+                                        )
                                         .toList();
                                     final idx = all.indexWhere(
                                       (e) => e.libraryKey == m.libraryKey,
                                     );
-                                    if (idx >= 0) {
-                                      Navigator.of(context).push(
-                                        MaterialPageRoute(
-                                          builder: (_) => MomentViewer(
-                                            moments: all,
-                                            initialIndex: idx,
-                                          ),
-                                          fullscreenDialog: true,
-                                        ),
-                                      );
+                                    if (idx >= 0 &&
+                                        _viewer == null &&
+                                        FirebaseAuth
+                                                .instance
+                                                .currentUser
+                                                ?.uid ==
+                                            m.userId) {
+                                      final route = _viewer =
+                                          MaterialPageRoute<void>(
+                                            builder: (_) => MomentViewer(
+                                              moments: all,
+                                              initialIndex: idx,
+                                            ),
+                                            fullscreenDialog: true,
+                                          );
+                                      Navigator.of(
+                                        context,
+                                      ).push(route).whenComplete(() {
+                                        if (identical(_viewer, route)) {
+                                          _viewer = null;
+                                        }
+                                      });
                                     }
                                   },
                                 );

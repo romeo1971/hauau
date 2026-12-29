@@ -48,14 +48,15 @@ class BitHumanService {
   static Future<LiveAvatarGeneration> waitForAgent(
     String avatarId,
     String requestId,
-    LiveAvatarGeneration generation,
-  ) async {
-    if (generation.terminal) return generation;
+    LiveAvatarGeneration generation, {
+    required bool Function() current,
+  }) async {
+    if (generation.terminal || !current()) return generation;
     final deadline = DateTime.now().add(const Duration(minutes: 5));
     final status = FirebaseFunctions.instance.httpsCallable(
       'getPaidLiveAvatarStatus',
     );
-    while (DateTime.now().isBefore(deadline)) {
+    while (current() && DateTime.now().isBefore(deadline)) {
       final result = await status.call({
         'avatarId': avatarId,
         'requestId': requestId,
@@ -64,7 +65,7 @@ class BitHumanService {
         result.data,
         fallbackId: generation.agentId,
       );
-      if (generation.terminal) return generation;
+      if (generation.terminal || !current()) return generation;
       await Future.delayed(const Duration(seconds: 5));
     }
     return generation;

@@ -769,7 +769,7 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
     );
 
     // Wrapper mit LongPress für Icon-Änderung
-    final interactiveBubble = GestureDetector(
+    final interactiveBubble = ChatMessageActions(
       onLongPress: () => _showIconPickerForMessage(message),
       child: bubble,
     );

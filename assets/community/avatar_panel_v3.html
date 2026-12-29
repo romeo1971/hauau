@@ -593,6 +593,26 @@
       border-top: 1px solid rgba(0, 0, 0, 0.06);
       z-index: 3;
     }
+    #overlayComments .ig-author-choice {
+      display: block;
+      margin: 6px 12px 0;
+      width: calc(100% - 24px);
+      min-height: 36px;
+      font: inherit;
+      color: #242424;
+      background: #f5f5f5;
+      border: 0;
+      border-radius: 8px;
+      padding: 4px 8px;
+    }
+    #overlayComments .ig-admin-note {
+      margin: 6px 0;
+      padding-inline-start: 9px;
+      border-inline-start: 2px solid #aa2584;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font-size: 13px;
+    }
     #overlayComments .ig-quick-reactions {
       display: flex;
       align-items: center;
@@ -1368,6 +1388,7 @@ function commentsBlockHtml(entryId, composeOnly, opts) {
   var formHtml = currentUserUid && composeEnabled
     ? '<form class="feed-comment-form" data-comments-form>' +
       '<div class="ig-footer">' +
+      '<div data-author-options></div>' +
       quickReactionsHtml +
       '<div class="feed-comment-emoji-wrap">' +
       '<div class="feed-comment-emoji-all" data-comment-emoji-all>' +
@@ -1451,6 +1472,7 @@ function observeNames(block) {
   } else watch();
 }
 function commentAuthor(data) {
+  if (data.authorDeleted) return tr('commentDeletedUser');
   // Null means the profile hasn't been resolved. Only a confirmed empty
   // profile uses the anonymous label.
   return data.displayName == null ? '' : String(data.displayName).trim() || tr('commentAnonymous');
@@ -1512,12 +1534,14 @@ function renderCommentsInto(block,entryId,restore) {
       '<span class="ig-comment-meta"><span class="ig-comment-name">' + esc(name) + '</span>' +
       '<span class="ig-comment-time">' + esc(relTime(created)) + '</span></span>' +
       '<span class="ig-comment-text">' + commentTextHtml(comment) + '</span>' +
+      (d.authorDeleted && d.adminNote ? '<div class="ig-admin-note"><strong>' +
+        esc(tr('commentAdminNote')) + '</strong> · ' + esc(d.adminNote) + '</div>' : '') +
       '<div class="ig-comment-actions" aria-live="polite">' +
-      (saving ? esc(tr('commentSending')) : failed ?
+      (d.authorDeleted ? '' : saving ? esc(tr('commentSending')) : failed ?
         esc(tr('commentSendError')) + (composeEnabled ?
           '<button type="button" class="ig-comment-reply" data-retry-comment="'+esc(doc.id)+'">'+esc(tr('tryAgain'))+'</button>' : '') :
       '<button type="button" class="ig-comment-reply" data-report-comment="'+esc(doc.id)+'"'+(reporting?' disabled':'')+'>'+esc(reportText)+'</button>'+
-      (composeEnabled
+      (composeEnabled && (!d.parentCommentId || rows.has(d.parentCommentId))
         ? '<button type="button" class="ig-comment-reply" data-reply-target="' + esc(doc.id) + '" data-reply-root="' + esc(threadRootId || doc.id) + '" data-reply-name="' + esc(name) + '">' +
           esc(tr('commentReplyAction')) +
           '</button>'
@@ -1540,7 +1564,7 @@ var roots=[];
       if (!String(d.comment || '').trim() && !d.parentCommentId && d.replyToName == null) return;
       var entry = { id: doc.id, data: d };
       var parent = String(d.parentCommentId || '').trim();
-      if (parent && !(d.status && !rows.has(parent))) {
+      if (parent && (rows.has(parent) || (state.more && !d.status))) {
         if (!childrenByParent[parent]) childrenByParent[parent] = [];
         childrenByParent[parent].push(entry);
       } else {
@@ -1670,8 +1694,9 @@ function wireCommentsBlock(root) {
     var formEl = block.querySelector('[data-comments-form]');
     var statusEl = block.querySelector('[data-comments-status]');
     var listEl2 = block.querySelector('[data-comments-list]');
+    var replyState = {commentId:'',rootId:'',name:''};
     readCommentView = () => ({scroll:listEl2.scrollTop,expanded:expandedThreads(listEl2),
-      draft:formEl?.elements.comment.value,reply:replyState});
+      draft:formEl?.elements.comment.value,reply:replyState,authorAvatarId:formEl?.elements.authorAvatarId?.value});
     listEl2.addEventListener('scrollend',rememberCommentView);
     if (!formEl) {
       wireCommentListClicks(listEl2, entryId, null);
@@ -1682,12 +1707,47 @@ function wireCommentsBlock(root) {
     var emojiMore = block.querySelector('[data-comment-emoji-more]');
     var mentionChip = block.querySelector('[data-reply-mention]');
     var sendBtn = block.querySelector('[data-comments-send]');
-    var replyState = { commentId: '', rootId: '', name: '' };
+    let replyUnavailable = false;
+    let authorVersion, selectedAuthor = state.view?.authorAvatarId || state.selectedAuthor || '';
+    block.updateAuthors = () => {
+      const version = JSON.stringify([state.authorChoices,state.authorsFailed]);
+      if (version === authorVersion) return;
+      authorVersion = version;
+      const slot = block.querySelector('[data-author-options]');
+      slot.replaceChildren();
+      const choices = state.authorChoices || [];
+      if (state.authorsFailed) {
+        const retry = document.createElement('button');
+        retry.type = 'button'; retry.className = 'ig-author-choice';
+        retry.textContent = tr('tryAgain');
+        retry.onclick = async () => {
+          retry.disabled = true;
+          try { await rpc('retryAuthors'); } finally { retry.disabled = false; }
+        };
+        slot.append(retry);
+      } else if (choices.length > 1) {
+        const select = document.createElement('select');
+        select.name = 'authorAvatarId'; select.className = 'ig-author-choice';
+        select.setAttribute('aria-label',tr('commentChooseAvatar'));
+        select.add(new Option(tr('commentChooseAvatar'),''));
+        for (const item of choices) select.add(new Option(item.name,item.id));
+        select.value = choices.some(item=>item.id===selectedAuthor) ? selectedAuthor : '';
+        selectedAuthor = select.value;
+        select.onchange = () => { selectedAuthor=select.value; syncSendBtn(); rememberCommentView(); };
+        slot.append(select);
+      } else if (state.authorChoices != null) selectedAuthor = choices[0]?.id || '';
+      syncSendBtn();
+    };
     block.refreshReplyName = rows => {
       const target = rows.get(replyState.commentId);
-      if (target) setReplyTarget(target.id, commentAuthor(target.data), replyState.rootId, false);
+      if (target) {
+        setReplyTarget(target.id, commentAuthor(target.data), replyState.rootId, false);
+        replyUnavailable = target.data.authorDeleted === true;
+        syncSendBtn();
+      }
     };
     function setReplyTarget(commentId, name, rootId, focus = true) {
+      replyUnavailable = false;
       replyState.commentId = commentId || '';
       replyState.rootId = rootId || commentId || '';
       replyState.name = name || '';
@@ -1704,7 +1764,8 @@ function wireCommentsBlock(root) {
     function syncSendBtn() {
       if (!sendBtn) return;
       var v = String((formEl.elements.comment && formEl.elements.comment.value) || '').trim();
-      var hasContent = !!v || !!replyState.commentId;
+      var hasContent = (!!v || !!replyState.commentId) && !replyUnavailable && state.ready !== false &&
+        state.authorChoices !== null && (!(state.authorChoices?.length > 1) || !!selectedAuthor);
       sendBtn.classList.toggle('is-empty', !hasContent);
       sendBtn.disabled = !hasContent;
     }
@@ -1765,12 +1826,14 @@ function wireCommentsBlock(root) {
     formEl.addEventListener('submit', function (ev) {
       ev.preventDefault();
       var rawText = String((formEl.elements.comment && formEl.elements.comment.value) || '').trim();
+      if (sendBtn.disabled) return;
       if (!rawText && !replyState.commentId) {
         if (statusEl) statusEl.textContent = tr('commentRequired');
         return;
       }
       const id = Array.from(crypto.getRandomValues(new Uint8Array(20)), n => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[n%62]).join('');
-      const intent = {text:rawText,root:replyState.rootId,replyTo:replyState.commentId,requestId:id};
+      const intent = {text:rawText,root:replyState.rootId,replyTo:replyState.commentId,requestId:id,
+        ...(selectedAuthor && {authorAvatarId:selectedAuthor})};
       staged.set(id, {id,data:{displayName:state.initial,comment:rawText,createdAt:Date.now(),
         parentCommentId:intent.root,replyToName:intent.replyTo && replyState.name ? replyState.name : null,status:'sending'}});
       ta.value = '';
@@ -1989,6 +2052,7 @@ function update(next) {
     body.innerHTML=commentsBlockHtml('entry',false,{composeEnabled:state.compose});
     wireCommentsBlock(body);
   }
+  body.querySelector('[data-comments-entry-id]')?.updateAuthors?.();
   const inputAvatar = body.querySelector('[data-input-avatar]');
   if(inputAvatar) {
     const author = String(state.initial || '').trim();

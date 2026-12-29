@@ -262,9 +262,20 @@ class MediaService {
     final receipt = ref.parent.doc().id;
     await _fs.runTransaction((tx) async {
       final row = (await tx.get(ref)).data();
+      // The first edit can precede the listener's server timestamp. In that
+      // window require the exact upload declaration as well as file identity.
+      final firstEdit =
+          stamp == null &&
+          row?['mediaCreatedAt'] is Timestamp &&
+          expected.rightsReceipt == ref.id &&
+          expected.rightsAt != null &&
+          expected.rightsUid != null &&
+          row?['rightsReceipt'] == expected.rightsReceipt &&
+          row?['rightsAt'] == expected.rightsAt &&
+          row?['rightsUid'] == expected.rightsUid;
       if (row == null ||
           (rights != null && row['url'] != expected.url) ||
-          row['mediaCreatedAt'] != stamp ||
+          (!firstEdit && row['mediaCreatedAt'] != stamp) ||
           (stamp == null &&
               (row['url'] != expected.url ||
                   (row['id'] ?? ref.id) != expected.id ||
@@ -287,7 +298,7 @@ class MediaService {
             row['storagePath'] as String? ?? expected.url,
             url: expected.url,
           ),
-        if (stamp != null && editsPrice)
+        if ((stamp != null || firstEdit) && editsPrice)
           'priceEditedAt': FieldValue.serverTimestamp(),
       });
     });

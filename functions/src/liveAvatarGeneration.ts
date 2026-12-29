@@ -2,7 +2,7 @@ import { liveVoiceChat } from './chatCapabilities';
 import * as admin from 'firebase-admin';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
-import { generationRef, liveAvatarCost, ownedAvatar, refundLiveAvatar } from './serviceCredits';
+import { generationRef, liveAvatarCost, livePlaybackModel, ownedAvatar, refundLiveAvatar } from './serviceCredits';
 import { reconcileTraining, stalledDynamicsDispatch } from './avatarTraining';
 
 const options = { region: 'us-central1', secrets: ['BITHUMAN_API_SECRET'], timeoutSeconds: 120 };
@@ -62,7 +62,9 @@ function publishAvatar(tx: FirebaseFirestore.Transaction, avatar: FirebaseFirest
   const current = avatar.get('liveAvatar');
   const previous = current?.requestedAt ?? current?.createdAt;
   if (!previous?.toMillis || previous.toMillis() <= version.toMillis()) {
-    tx.update(avatar.ref, {liveAvatar:{agentId:receipt.get('agentId'), model:receipt.get('model'), createdAt:stamp(), requestedAt:version}});
+    const model = livePlaybackModel(undefined,[receipt.get('model')]);
+    if (!model) return false;
+    tx.update(avatar.ref, {liveAvatar:{agentId:receipt.get('agentId'), model, createdAt:stamp(), requestedAt:version}});
     return true;
   }
   return false;
@@ -98,6 +100,9 @@ export const createPaidLiveAvatar = onCall(options, async ({ auth, data }) => {
     }
     if (expired(receipt, Date.now()) || receipt.get('state') !== 'paid') {
       return {existing:await settleExpired(receipt, tx, Date.now(), avatar)};
+    }
+    if (!livePlaybackModel(undefined,[receipt.get('model')])) {
+      return {existing:await refundLiveAvatar(tx,receipt,'unsupported_model')};
     }
     const image = avatarAsset(data.imageUrl, avatar.id, auth.uid);
     const audio = avatarAsset(data.audioUrl, avatar.id, auth.uid);
@@ -165,6 +170,7 @@ async function finishSubmittedAvatar(payment: FirebaseFirestore.DocumentReferenc
     if (receipt.get('state') !== 'submitted' || receipt.get('agentId') !== agentId) return recorded(receipt);
     if (expired(receipt, Date.now())) return refundLiveAvatar(tx, receipt, 'confirmation_expired');
     if (status === 'failed') return refundLiveAvatar(tx, receipt, 'provider_failed');
+    if (!livePlaybackModel(undefined,[receipt.get('model')])) return refundLiveAvatar(tx,receipt,'unsupported_model');
     const avatar = await settlementAvatar(tx, receipt);
     if (!avatar) return refundLiveAvatar(tx, receipt, 'avatar_unavailable');
     const applied = publishAvatar(tx, avatar, receipt);

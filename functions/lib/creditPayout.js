@@ -63,6 +63,7 @@ async function findLegacyTransfer(stripe, plan) {
     throw refused('Historische Stripe-Auszahlungen müssen abgeglichen werden');
 }
 async function payConfirmedCredits(uid, request, feePercent, stripe) {
+    var _a, _b, _c, _d, _e, _f;
     if (!(0, mediaPricing_1.validMediaId)(request.mediaId) || !(0, mediaPricing_1.validMediaId)(request.sellerId) ||
         (request.transactionId != null && !(0, mediaPricing_1.validMediaId)(request.transactionId))) {
         throw new v1_1.https.HttpsError('invalid-argument', 'Ungültige Zahlungsreferenz');
@@ -149,16 +150,38 @@ async function payConfirmedCredits(uid, request, feePercent, stripe) {
     if (!transfer) {
         if (Date.now() - plan.startedAt >= 23 * 60 * 60 * 1000) {
             // Stripe can forget idempotency keys after 24 hours. Never resend an uncertain request beyond that window.
-            transfer = (await stripe.transfers.list({ transfer_group: key, limit: 1 })).data[0];
-            if (!transfer)
+            const matches = await stripe.transfers.list({ transfer_group: key, limit: 2 });
+            if (matches.data.length !== 1 || matches.has_more)
                 throw refused('Status der bisherigen Auszahlung muss abgeglichen werden');
+            transfer = matches.data[0];
         }
         else {
             await (0, stripeAccountOwner_1.ownedStripeAccount)(stripe, plan.destination, plan.sellerId);
+            const completed = await db.runTransaction(async (tx) => {
+                const [profile, saved] = await tx.getAll(db.collection('users').doc(plan.sellerId), ref);
+                if (saved.get('complete'))
+                    return true;
+                if (profile.get('stripeConnectAccountId') !== plan.destination ||
+                    profile.get('sellerDisconnecting') || profile.get('payoutsFrozen') || profile.get('creditsFrozen') ||
+                    profile.get('sellerDebtCents') || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, plan.sellerId))
+                    throw refused('Auszahlungskonto oder Freigabe hat sich geändert.');
+                return false;
+            }, { readOnly: true });
+            if (completed)
+                return { success: true };
             transfer = await stripe.transfers.create({ amount: plan.net, currency: 'eur', destination: plan.destination,
                 transfer_group: key, metadata: { buyerId: uid, sellerId: plan.sellerId, avatarId: plan.avatarId,
                     mediaId: plan.mediaId, transactionId: plan.transactionId } }, { idempotencyKey: key });
         }
+    }
+    if (!previousUnkeyed) {
+        const destination = typeof transfer.destination === 'string' ? transfer.destination : (_a = transfer.destination) === null || _a === void 0 ? void 0 : _a.id;
+        if (transfer.transfer_group !== key || destination !== plan.destination || transfer.currency !== 'eur' ||
+            transfer.amount !== plan.net || transfer.reversed || transfer.amount_reversed ||
+            ((_b = transfer.metadata) === null || _b === void 0 ? void 0 : _b.sellerId) !== plan.sellerId || ((_c = transfer.metadata) === null || _c === void 0 ? void 0 : _c.buyerId) !== uid ||
+            ((_d = transfer.metadata) === null || _d === void 0 ? void 0 : _d.mediaId) !== plan.mediaId || ((_e = transfer.metadata) === null || _e === void 0 ? void 0 : _e.avatarId) !== plan.avatarId ||
+            ((_f = transfer.metadata) === null || _f === void 0 ? void 0 : _f.transactionId) !== plan.transactionId)
+            throw refused('Status der bisherigen Auszahlung muss abgeglichen werden');
     }
     const transferId = transfer.id;
     await db.runTransaction(async (tx) => {

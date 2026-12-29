@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:http/http.dart' as http;
@@ -15,6 +16,36 @@ class PendingChatTurns {
   final Map<String, String> _unremoved = {};
 
   bool contains(String id) => _pending.containsValue(id);
+
+  bool _readingFinal = false;
+  bool get readingFinal => _readingFinal;
+
+  // Both backends commit the answer and count together. Only read the
+  // matching message after a lost response, never submit a sixth turn.
+  Future<String?> recoverFinal({
+    required int answers,
+    required PendingChatTurn turn,
+    required bool Function() current,
+    required Future<String?> Function(String id) read,
+  }) async {
+    if (answers != 5 || _readingFinal || !contains(turn.id) || !current()) {
+      return null;
+    }
+    _readingFinal = true;
+    try {
+      final answer = (await read('a-${turn.id}'))?.trim();
+      if (answer == null ||
+          answer.isEmpty ||
+          !current() ||
+          !contains(turn.id)) {
+        return null;
+      }
+      await turn.acknowledge();
+      return current() ? answer : null;
+    } finally {
+      _readingFinal = false;
+    }
+  }
 
   Future<PendingChatTurn?> reserve({
     required String project,
@@ -85,18 +116,35 @@ class PendingChatTurns {
   }
 }
 
+Uint8List replyAudioBytes(http.Response response) {
+  if (response.statusCode != 200) throw StateError('Speech unavailable');
+  final contentType = response.headers['content-type']?.toLowerCase();
+  final Uint8List bytes;
+  if (contentType?.startsWith('audio/') == true) {
+    bytes = response.bodyBytes;
+  } else {
+    final payload = jsonDecode(response.body);
+    if (payload is! Map || payload['audio_b64'] is! String) {
+      throw const FormatException('Missing speech audio');
+    }
+    bytes = base64Decode(payload['audio_b64'] as String);
+  }
+  if (bytes.isEmpty) throw const FormatException('Missing speech audio');
+  return bytes;
+}
+
 Future<void> playAvatarReply({
   required bool Function() enabled,
   required bool Function() current,
   required bool serverConfirmed,
   required bool deliveryUnknown,
-  required void Function() offerManualPlayback,
+  required void Function() reportUnconfirmed,
   required Future<void> Function()? stream,
   required Future<void> Function() audio,
 }) async {
   if (!current() || !enabled() || serverConfirmed) return;
   if (deliveryUnknown) {
-    offerManualPlayback();
+    reportUnconfirmed();
     return;
   }
   if (stream != null) {
@@ -104,8 +152,9 @@ Future<void> playAvatarReply({
       await stream();
       return;
     } catch (_) {
-      // The streaming request may have reached the provider before failing.
-      if (current() && enabled()) offerManualPlayback();
+      // Streaming may already have consumed this turn's one audio grant.
+      // A fresh TTS request cannot replay a partial or unconfirmed stream.
+      if (current() && enabled()) reportUnconfirmed();
       return;
     }
   }

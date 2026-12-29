@@ -39,9 +39,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.queueVideoPreview = exports.getMediaOfferPreview = exports.imageThumbnail = exports.getMediaTimelineOffers = exports.onCreditMediaStageExpired = exports.retryPurchaseConfirmations = exports.sendPurchaseConfirmation = exports.campaignMediaDownload = exports.campaignMediaCheckout = exports.closeTimelineAds = exports.timelineAdAction = exports.ghostAvatarShare = exports.ghostCreditOverview = exports.ghostCashCheckout = exports.ghostRelease = exports.ghostLabelAction = exports.expireFanVideos = exports.fanVideoAction = exports.circleAction = exports.reconcileMediaSellerTaxRefund = exports.retryMediaConnectSales = exports.settleMediaConnectSale = exports.sellerWithdrawal = exports.mediaCheckoutWebhook = exports.handleMediaPurchaseWebhook = exports.createMediaCheckoutSession = exports.copyMediaToMoments = exports.cancelMediaCheckout = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.reserveOwnerStorage = exports.manageStorageSubscription = exports.syncAvatarProfileKnowledge = exports.getMomentAvatarLabels = exports.avatarCommunity = exports.prepareOwnerAvatarList = exports.indexOwnerAvatarList = exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.artistIndex = exports.retireProfileImage = exports.processAccountErasure = exports.onHauauAccountDeleted = exports.manageAccountErasure = exports.resolveReportedAuthor = exports.moderateAvatar = exports.indexPrivateAvatarNames = exports.avatarAccess = exports.indexAvatarFavoriteMembers = exports.authorizeLiveSpeech = void 0;
-exports.getPaidLiveAvatarStatus = exports.createPaidLiveAvatar = exports.cleanupPrivateVoiceSample = exports.removePrivateVoiceSample = exports.retireAvatarVoices = exports.generateAvatarTraining = exports.spendServiceCredits = exports.normalizeCreditWallet = exports.verifyGalleryTrack = exports.manageMediaMusicRights = exports.setAvatarBundle = exports.getAvatarBundleEditor = exports.setSellerDisclosure = exports.fixVideoAspectRatios = exports.onMediaCreateSetDocumentThumb = exports.onProfileVideoSourceChanged = exports.onMediaCreateSetVideoThumb = exports.onMediaCreateSetImageThumb = exports.onMediaCreateSetAudioThumb = exports.onMediaCreateSetAvatarImage = exports.onMediaObjectDelete = exports.backfillAudioWaveforms = exports.backfillAudioThumbsAllAvatars = exports.backfillThumbsAllAvatars = exports.cleanAllAvatarsNow = exports.retryWeeklyMediaMaintenance = exports.advanceWeeklyMediaMaintenance = exports.scheduledStorageClean = exports.cleanStorageAndFixDocThumbs = exports.tts = exports.testTTS = exports.healthCheck = exports.preparedChatContext = exports.syncPreparedAnswer = exports.retryCampaignAdBookings = exports.startCampaignAdBooking = exports.paidPromotion = exports.processPromotionCampaigns = exports.manageAdConnections = exports.suggestCampaignCandidates = exports.notifyCampaignConsentChange = exports.notifyCampaignInvitationChange = exports.gravityChatAd = exports.chatAdPlacement = exports.promotionAction = exports.avatarPreparedContent = exports.generateLiveVideo = exports.backfillVideoPreviews = exports.generateVideoPreview = exports.queueReplacedVideoObject = void 0;
-exports.generateMissingVideoThumbs = exports.manageLegalDeclarations = exports.submitLegalDeclaration = exports.finishHeroMp4 = exports.trimVideo = exports.extractVideoFrameAtPosition = exports.backfillVideoDocuments = exports.backfillOriginalFileNames = exports.onTimelineAssetDelete = exports.onMediaRevisionJobWrite = exports.onGalleryUploadCancelled = exports.reconcileAbandonedGalleryUploads = exports.onMediaReplacementCleanup = exports.onMediaDeleteCleanup = exports.validateRAGSystem = exports.generateAvatarResponse = exports.processDocument = exports.talkingHeadCallback = exports.talkingHeadStatus = exports.createTalkingHeadJob = exports.llm = exports.restoreAvatarCovers = exports.prepareAccountDeletion = exports.deleteOwnedAvatar = exports.releaseStalledLiveAvatarPayments = void 0;
+exports.sendPurchaseConfirmation = exports.campaignMediaDownload = exports.campaignMediaCheckout = exports.closeTimelineAds = exports.timelineAdAction = exports.prepareAvatarShareImage = exports.avatarSharePage = exports.ghostAvatarShare = exports.ghostCreditOverview = exports.reconcileGhostCash = exports.ghostCashCheckout = exports.ghostRelease = exports.ghostLabelAction = exports.expireFanVideos = exports.fanVideoAction = exports.circleAction = exports.reconcileMediaSellerTaxRefund = exports.retryMediaConnectSales = exports.settleMediaConnectSale = exports.reconcileSellerWithdrawals = exports.sellerWithdrawal = exports.verifyMediaCheckoutReturn = exports.mediaCheckoutWebhook = exports.handleMediaPurchaseWebhook = exports.createMediaCheckoutSession = exports.copyMediaToMoments = exports.cancelMediaCheckout = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.reserveOwnerStorage = exports.manageStorageSubscription = exports.syncAvatarProfileKnowledge = exports.getMomentAvatarLabels = exports.avatarCommunity = exports.prepareOwnerAvatarList = exports.indexOwnerAvatarList = exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.artistIndex = exports.retireProfileImage = exports.processAccountErasure = exports.onHauauAccountDeleted = exports.manageAccountErasure = exports.resolveReportedAuthor = exports.moderateAvatar = exports.resumeAvatarMediaRevocation = exports.indexPrivateAvatarNames = exports.avatarAccess = exports.indexAvatarFavoriteMembers = exports.authorizeLiveSpeech = void 0;
+exports.normalizeCreditWallet = exports.verifyGalleryTrack = exports.manageMediaMusicRights = exports.setAvatarBundle = exports.getAvatarBundleEditor = exports.setSellerDisclosure = exports.fixVideoAspectRatios = exports.onMediaCreateSetDocumentThumb = exports.onProfileVideoSourceChanged = exports.onMediaCreateSetVideoThumb = exports.onMediaCreateSetImageThumb = exports.onMediaCreateSetAudioThumb = exports.onMediaCreateSetAvatarImage = exports.onMediaObjectDelete = exports.backfillAudioWaveforms = exports.backfillAudioThumbsAllAvatars = exports.backfillThumbsAllAvatars = exports.cleanAllAvatarsNow = exports.retryWeeklyMediaMaintenance = exports.advanceWeeklyMediaMaintenance = exports.scheduledStorageClean = exports.cleanStorageAndFixDocThumbs = exports.tts = exports.testTTS = exports.healthCheck = exports.preparedChatContext = exports.syncPreparedAnswer = exports.retryCampaignAdBookings = exports.startCampaignAdBooking = exports.paidPromotion = exports.processPromotionCampaigns = exports.campaignWithdrawal = exports.manageAdConnections = exports.suggestCampaignCandidates = exports.notifyCampaignConsentChange = exports.notifyCampaignInvitationChange = exports.gravityChatAd = exports.chatAdPlacement = exports.promotionAction = exports.avatarPreparedContent = exports.generateLiveVideo = exports.backfillVideoPreviews = exports.generateVideoPreview = exports.queueReplacedVideoObject = exports.queueVideoPreview = exports.getMediaOfferPreview = exports.imageThumbnail = exports.getMediaTimelineOffers = exports.onCreditMediaStageExpired = exports.retryPurchaseConfirmations = void 0;
+exports.generateMissingVideoThumbs = exports.manageLegalDeclarations = exports.submitLegalDeclaration = exports.finishHeroMp4 = exports.trimVideo = exports.extractVideoFrameAtPosition = exports.backfillVideoDocuments = exports.backfillOriginalFileNames = exports.onTimelineAssetDelete = exports.onMediaRevisionJobWrite = exports.onGalleryUploadCancelled = exports.reconcileAbandonedGalleryUploads = exports.onMediaReplacementCleanup = exports.onMediaDeleteCleanup = exports.validateRAGSystem = exports.generateAvatarResponse = exports.processDocument = exports.talkingHeadCallback = exports.talkingHeadStatus = exports.createTalkingHeadJob = exports.llm = exports.restoreAvatarCovers = exports.prepareAccountDeletion = exports.deleteOwnedAvatar = exports.releaseStalledLiveAvatarPayments = exports.getPaidLiveAvatarStatus = exports.createPaidLiveAvatar = exports.cleanupPrivateVoiceSample = exports.removePrivateVoiceSample = exports.retireAvatarVoices = exports.generateAvatarTraining = exports.spendServiceCredits = void 0;
 const chatCapabilities_1 = require("./chatCapabilities");
 /**
  * Haupt-Cloud Function für Live AI-Assistenten
@@ -58,6 +58,8 @@ const textToSpeech_1 = require("./textToSpeech");
 const vertexAI_1 = require("./vertexAI");
 const config_1 = require("./config");
 const rag_service_1 = require("./rag_service");
+const providerWork_1 = require("./providerWork");
+const pinecone_service_1 = require("./pinecone_service");
 const accountErasure_1 = require("./accountErasure");
 const avatarProfileFacts_1 = require("./avatarProfileFacts");
 const avatarHttpAccess_1 = require("./avatarHttpAccess");
@@ -84,10 +86,13 @@ Object.defineProperty(exports, "indexAvatarFavoriteMembers", { enumerable: true,
 var avatarAccess_1 = require("./avatarAccess");
 Object.defineProperty(exports, "avatarAccess", { enumerable: true, get: function () { return avatarAccess_1.avatarAccess; } });
 Object.defineProperty(exports, "indexPrivateAvatarNames", { enumerable: true, get: function () { return avatarAccess_1.indexPrivateAvatarNames; } });
+var avatarMediaRevocation_1 = require("./avatarMediaRevocation");
+Object.defineProperty(exports, "resumeAvatarMediaRevocation", { enumerable: true, get: function () { return avatarMediaRevocation_1.resumeAvatarMediaRevocation; } });
 var avatarModeration_2 = require("./avatarModeration");
 Object.defineProperty(exports, "moderateAvatar", { enumerable: true, get: function () { return avatarModeration_2.moderateAvatar; } });
 Object.defineProperty(exports, "resolveReportedAuthor", { enumerable: true, get: function () { return avatarModeration_2.resolveReportedAuthor; } });
 const accountErasure_2 = require("./accountErasure");
+const mediaMoment_1 = require("./mediaMoment");
 var accountErasure_3 = require("./accountErasure");
 Object.defineProperty(exports, "manageAccountErasure", { enumerable: true, get: function () { return accountErasure_3.manageAccountErasure; } });
 Object.defineProperty(exports, "onHauauAccountDeleted", { enumerable: true, get: function () { return accountErasure_3.onHauauAccountDeleted; } });
@@ -126,9 +131,11 @@ Object.defineProperty(exports, "copyMediaToMoments", { enumerable: true, get: fu
 Object.defineProperty(exports, "createMediaCheckoutSession", { enumerable: true, get: function () { return mediaCheckout_1.createMediaCheckoutSession; } });
 Object.defineProperty(exports, "handleMediaPurchaseWebhook", { enumerable: true, get: function () { return mediaCheckout_1.handleMediaPurchaseWebhook; } });
 Object.defineProperty(exports, "mediaCheckoutWebhook", { enumerable: true, get: function () { return mediaCheckout_1.mediaCheckoutWebhook; } });
+Object.defineProperty(exports, "verifyMediaCheckoutReturn", { enumerable: true, get: function () { return mediaCheckout_1.verifyMediaCheckoutReturn; } });
 __exportStar(require("./stripeConnect"), exports);
 var sellerWithdrawal_1 = require("./sellerWithdrawal");
 Object.defineProperty(exports, "sellerWithdrawal", { enumerable: true, get: function () { return sellerWithdrawal_1.sellerWithdrawal; } });
+Object.defineProperty(exports, "reconcileSellerWithdrawals", { enumerable: true, get: function () { return sellerWithdrawal_1.reconcileSellerWithdrawals; } });
 var mediaConnectSettlement_1 = require("./mediaConnectSettlement");
 Object.defineProperty(exports, "settleMediaConnectSale", { enumerable: true, get: function () { return mediaConnectSettlement_1.settleMediaConnectSale; } });
 Object.defineProperty(exports, "retryMediaConnectSales", { enumerable: true, get: function () { return mediaConnectSettlement_1.retryMediaConnectSales; } });
@@ -146,10 +153,15 @@ Object.defineProperty(exports, "ghostLabelAction", { enumerable: true, get: func
 Object.defineProperty(exports, "ghostRelease", { enumerable: true, get: function () { return ghostLabels_1.ghostRelease; } });
 var ghostCash_1 = require("./ghostCash");
 Object.defineProperty(exports, "ghostCashCheckout", { enumerable: true, get: function () { return ghostCash_1.ghostCashCheckout; } });
+Object.defineProperty(exports, "reconcileGhostCash", { enumerable: true, get: function () { return ghostCash_1.reconcileGhostCash; } });
 var ghostWallet_1 = require("./ghostWallet");
 Object.defineProperty(exports, "ghostCreditOverview", { enumerable: true, get: function () { return ghostWallet_1.ghostCreditOverview; } });
 var ghostAvatarShare_1 = require("./ghostAvatarShare");
 Object.defineProperty(exports, "ghostAvatarShare", { enumerable: true, get: function () { return ghostAvatarShare_1.ghostAvatarShare; } });
+var avatarSharePage_1 = require("./avatarSharePage");
+Object.defineProperty(exports, "avatarSharePage", { enumerable: true, get: function () { return avatarSharePage_1.avatarSharePage; } });
+var avatarShareImage_1 = require("./avatarShareImage");
+Object.defineProperty(exports, "prepareAvatarShareImage", { enumerable: true, get: function () { return avatarShareImage_1.prepareAvatarShareImage; } });
 var timelineAds_1 = require("./timelineAds");
 Object.defineProperty(exports, "timelineAdAction", { enumerable: true, get: function () { return timelineAds_1.timelineAdAction; } });
 Object.defineProperty(exports, "closeTimelineAds", { enumerable: true, get: function () { return timelineAds_1.closeTimelineAds; } });
@@ -308,6 +320,7 @@ Object.defineProperty(exports, "suggestCampaignCandidates", { enumerable: true, 
 var adConnections_1 = require("./adConnections");
 Object.defineProperty(exports, "manageAdConnections", { enumerable: true, get: function () { return adConnections_1.manageAdConnections; } });
 var campaignDelivery_1 = require("./campaignDelivery");
+Object.defineProperty(exports, "campaignWithdrawal", { enumerable: true, get: function () { return campaignDelivery_1.campaignWithdrawal; } });
 Object.defineProperty(exports, "processPromotionCampaigns", { enumerable: true, get: function () { return campaignDelivery_1.processPromotionCampaigns; } });
 Object.defineProperty(exports, "paidPromotion", { enumerable: true, get: function () { return campaignDelivery_1.paidPromotion; } });
 Object.defineProperty(exports, "startCampaignAdBooking", { enumerable: true, get: function () { return campaignDelivery_1.startCampaignAdBooking; } });
@@ -423,7 +436,7 @@ exports.testTTS = functions
                 }
             }
             // 2) Fallback: Google TTS
-            const ttsResponse = await (0, textToSpeech_1.generateSpeech)({ text, languageCode: 'de-DE' });
+            const ttsResponse = await (0, textToSpeech_1.generateSpeech)({ text, languageCode: 'de-DE', audioEncoding: 'MP3' });
             res.setHeader('Content-Type', 'audio/mpeg');
             res.setHeader('Content-Length', ttsResponse.audioContent.length.toString());
             res.send(ttsResponse.audioContent);
@@ -495,13 +508,11 @@ exports.cleanAllAvatarsNow = functions
 async function runBackfillThumbsForAvatar(avatarId) {
     const avatar = admin.firestore().collection('avatars').doc(avatarId);
     const rows = await (0, mediaMaintenance_1.mediaDocuments)(avatar);
-    let updated = await (0, mediaMaintenance_1.repairDocumentThumbs)(avatar, admin.storage().bucket(), rows);
+    const bucket = admin.storage().bucket();
+    let updated = await (0, mediaMaintenance_1.repairDocumentThumbs)(avatar, bucket, rows);
     for (const row of rows) {
-        const url = row.get('url');
-        if (row.ref.parent.id === 'images' && !row.get('thumbUrl') && typeof url === 'string' && url) {
-            if (await (0, mediaMaintenance_1.updateUnchanged)(row, { thumbUrl: url }))
-                updated++;
-        }
+        if (await (0, mediaMaintenance_1.repairImageThumbnail)(row, bucket))
+            updated++;
     }
     return { updatedThumbs: updated, mediaCount: rows.length };
 }
@@ -749,42 +760,7 @@ exports.onMediaCreateSetImageThumb = functions
         const collectionId = ctx.params.collectionId;
         if (collectionId !== 'images')
             return;
-        const data = snap.data();
-        if (!data)
-            return;
-        if (data.thumbUrl)
-            return;
-        const url = data.url;
-        if (!url)
-            return;
-        const bucket = admin.storage().bucket();
-        const path = (0, mediaMaintenance_1.avatarImageObject)(url, bucket.name, ctx.params.avatarId, data.storagePath);
-        if (!path)
-            return;
-        const [buf] = await bucket.file(path).download();
-        const meta = await (0, sharp_1.default)(buf).metadata();
-        const ar = (meta.width || 1) / (meta.height || 1);
-        const portrait = ar < 1.0;
-        const targetAR = portrait ? 9 / 16 : 16 / 9;
-        // zentriertes Crop auf targetAR
-        let width = meta.width || 0;
-        let height = meta.height || 0;
-        if (width <= 0 || height <= 0)
-            return;
-        let cropW = width;
-        let cropH = Math.round(width / targetAR);
-        if (cropH > height) {
-            cropH = height;
-            cropW = Math.round(cropH * targetAR);
-        }
-        const left = Math.max(0, Math.floor((width - cropW) / 2));
-        const top = Math.max(0, Math.floor((height - cropH) / 2));
-        const outBuf = await (0, sharp_1.default)(buf)
-            .extract({ left, top, width: cropW, height: cropH })
-            .resize(720)
-            .jpeg({ quality: 80 })
-            .toBuffer();
-        await (0, mediaMaintenance_1.publishImageThumbnail)(snap, admin.storage().bucket(), outBuf, targetAR);
+        await (0, mediaMaintenance_1.repairImageThumbnail)(snap, admin.storage().bucket());
     }
     catch (e) {
         console.warn('onMediaCreateSetImageThumb error');
@@ -908,7 +884,8 @@ exports.fixVideoAspectRatios = functions
                     }
                 }
             }
-            res.status(200).json({ success: true, results, total: results.length });
+            const failed = results.filter(r => r.status === 'error').length;
+            res.status(failed ? 207 : 200).json({ success: !failed, failed, results, total: results.length });
         }
         catch (e) {
             res.status(500).json({ error: 'Aspect ratio update failed' });
@@ -1150,7 +1127,7 @@ exports.processDocument = functions
     .runWith({
     timeoutSeconds: accountErasure_1.documentImportSeconds,
     memory: '1GB',
-    secrets: ['PINECONE_API_KEY', 'OPENAI_API_KEY'],
+    secrets: ['PINECONE_API_KEY', 'MISTRAL_API_KEY', 'OPENAI_API_KEY'],
 })
     .https
     .onRequest(async (req, res) => {
@@ -1161,11 +1138,32 @@ exports.processDocument = functions
                 return;
             }
             const { userId, avatarId, documentId, content, metadata } = req.body;
+            if (userId === 'global' && avatarId == null && req.body.action === 'replacePersonas') {
+                if (!await (0, avatarHttpAccess_1.authorizedMaintenance)(req, res))
+                    return;
+                const { personas } = req.body;
+                const write = () => new pinecone_service_1.PineconeService().replacePersonas(personas, accountErasure_1.documentImportSeconds);
+                if (!await (0, accountErasure_1.runAccountDocumentImport)(userId, write)) {
+                    res.sendStatus(403);
+                    return;
+                }
+                res.status(200).json({ success: true, count: personas.length });
+                return;
+            }
             if (!userId || !documentId || !content || !metadata) {
                 res.status(400).json({ error: 'userId, documentId, content und metadata sind erforderlich' });
                 return;
             }
-            if (avatarId != null ? !await (0, avatarHttpAccess_1.authorizeAvatar)(req, res, userId, avatarId) : !await (0, avatarHttpAccess_1.verifiedCaller)(req, res, userId))
+            if (userId === 'global' && avatarId == null) {
+                if (!await (0, avatarHttpAccess_1.authorizedMaintenance)(req, res))
+                    return;
+                if (metadata.type !== 'text' || !Array.isArray(metadata.tags) || !metadata.tags.includes('scope:global_base') ||
+                    typeof documentId !== 'string' || !/^[\w.-]+\.txt#\d+$/.test(documentId) || typeof content !== 'string') {
+                    res.sendStatus(400);
+                    return;
+                }
+            }
+            else if (avatarId != null ? !await (0, avatarHttpAccess_1.authorizeAvatar)(req, res, userId, avatarId) : !await (0, avatarHttpAccess_1.verifiedCaller)(req, res, userId))
                 return;
             const write = () => new rag_service_1.RAGService().processUploadedDocument(userId, documentId, content, { ...metadata, userId }, avatarId);
             if (!await (0, accountErasure_1.runAccountDocumentImport)(userId, write, avatarId)) {
@@ -1196,6 +1194,7 @@ exports.generateAvatarResponse = functions
     .https
     .onRequest(async (req, res) => {
     return corsHandler(req, res, async () => {
+        var _a;
         try {
             if (req.method !== 'POST') {
                 res.status(405).json({ error: 'Nur POST Requests erlaubt' });
@@ -1210,24 +1209,38 @@ exports.generateAvatarResponse = functions
             }
             // Visitor chat uses avatarChat, which checks the Circle and books a turn.
             const access = avatarId != null ? await (0, avatarHttpAccess_1.authorizeAvatar)(req, res, userId, avatarId) : undefined;
-            if (avatarId != null ? !access : !await (0, avatarHttpAccess_1.verifiedCaller)(req, res, userId))
+            if (avatarId != null && !access)
                 return;
-            if (avatarId == null && (await admin.firestore().doc('accountErasures/' + userId).get()).exists) {
-                res.sendStatus(403);
-                return;
+            if (avatarId == null) {
+                const caller = await (0, avatarHttpAccess_1.verifiedCaller)(req, res, userId);
+                if (!caller)
+                    return;
+                if (((_a = caller.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) === 'anonymous') {
+                    res.sendStatus(403);
+                    return;
+                }
             }
-            const ragService = new rag_service_1.RAGService();
-            const response = await ragService.generateAvatarResponse({
+            const input = JSON.stringify([avatarId, query.trim(), context, maxTokens, temperature]);
+            const response = await (0, providerWork_1.providerWork)(userId, 'rag', input, 300000, () => new rag_service_1.RAGService().generateAvatarResponse({
                 userId, avatarId,
                 avatarProfile: (0, avatarProfileFacts_1.avatarProfileFacts)(access === null || access === void 0 ? void 0 : access.avatar.data()),
                 query,
                 context,
                 maxTokens,
                 temperature,
-            });
+            }));
             res.status(200).json(response);
         }
         catch (error) {
+            const code = error === null || error === void 0 ? void 0 : error.code;
+            if (code === 'resource-exhausted') {
+                res.sendStatus(429);
+                return;
+            }
+            if (code === 'permission-denied') {
+                res.sendStatus(403);
+                return;
+            }
             res.status(500).json({ error: 'Avatar-Antwort-Generierung fehlgeschlagen' });
         }
     });
@@ -1301,11 +1314,15 @@ exports.reconcileAbandonedGalleryUploads = functions.region('us-central1')
     .runWith({ timeoutSeconds: 540 })
     .pubsub.schedule('every 24 hours')
     .onRun(async () => {
-    await Promise.all([
+    const results = await Promise.allSettled([
         (0, mediaDeletion_1.reconcileGalleryUploads)(admin.firestore(), admin.storage().bucket(), Date.now()),
         (0, accountErasure_2.reconcileProfileUploads)(Date.now()),
+        (0, mediaMoment_1.reconcileHistoricalCopies)(Date.now()),
         (0, mediaDeletion_1.reconcileMediaEdits)(admin.firestore(), admin.storage().bucket(), Date.now()),
     ]);
+    for (const result of results)
+        if (result.status === 'rejected')
+            throw result.reason;
 });
 exports.onGalleryUploadCancelled = functions.region('us-central1')
     .runWith({ failurePolicy: true, timeoutSeconds: 540 })
@@ -1372,12 +1389,14 @@ exports.backfillOriginalFileNames = functions
                     }
                 }
             }
-            res.status(200).json({
-                success: true,
+            const errors = results.filter(r => r.status === 'error');
+            res.status(errors.length ? 207 : 200).json({
+                success: errors.length === 0, failed: errors.length,
                 updated,
                 skipped,
-                total: updated + skipped,
-                results: results.slice(0, 100), // Nur erste 100 für Ausgabe
+                total: updated + skipped + errors.length,
+                results: [...errors, ...results.filter(r => r.status !== 'error')].slice(0, 100),
+                truncated: results.length > 100,
             });
         }
         catch (e) {
@@ -1478,10 +1497,11 @@ exports.generateMissingVideoThumbs = functions
                     }
                 }
             }
-            res.status(200).json({
-                success: true,
-                processed,
-                results: results.slice(0, 100),
+            const errors = results.filter(r => r.status === 'error');
+            res.status(errors.length ? 207 : 200).json({
+                success: errors.length === 0, failed: errors.length,
+                processed, total: results.length, truncated: results.length > 100,
+                results: [...errors, ...results.filter(r => r.status !== 'error')].slice(0, 100),
             });
         }
         catch (e) {

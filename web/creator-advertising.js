@@ -1,3 +1,4 @@
+import {campaignError} from './campaign-language.js';
 import {invoke,call} from './promotion-client.js';
 
 export function creatorAdvertising({id,labels,uid}){
@@ -6,7 +7,8 @@ export function creatorAdvertising({id,labels,uid}){
   const node=(tag,text)=>{const el=document.createElement(tag);if(text!=null)el.textContent=text;return el;};
   const panel=node('details'),heading=node('summary',t('title')),body=node('div'),status=node('p'),reload=node('button',t('refresh'));
   panel.className='creator-ads';status.setAttribute('role','status');reload.type='button';
-  panel.append(heading,body,status,reload);
+  const payment=node('p');payment.hidden=true;payment.setAttribute('role','status');
+  panel.append(heading,payment,body,status,reload);
   const api=(action,fields={})=>invoke('paidPromotion',{id,action,...fields});
   let loading=false,loaded=false;
   const scope='hauau.creatorAd.'+uid+'.'+id;
@@ -30,16 +32,25 @@ export function creatorAdvertising({id,labels,uid}){
       const url=new URL(result.url);
       if(url.protocol!=='https:')throw Error(t('checkoutUnavailable'));
       window.top.location.href=url.href;
-    }else await load();
+    }else{
+      if(result.sessionId){
+        const url=new URL(location.href);
+        url.searchParams.set('session_id',result.sessionId);
+        history.replaceState(history.state,'',url);
+        window.hauauOwnerShell?.locationChanged?.();
+      }
+      await load();
+    }
   }
   function draw({price,publishedRevision,booking}){
     body.replaceChildren();
     const storageKey=scope+'.'+publishedRevision+'.'+price.revision;
     if(booking){
-      const summary=node('p'),state=booking.payable?'open':booking.status==='recruiting'&&!booking.active?'expired':
-        (booking.payment==='refunded'||booking.payment==='refundPending'||booking.payment==='refundReview'?booking.payment:booking.delivery==='waiting'?booking.status:booking.delivery);
-      summary.append(node('strong',t('status')+' · '+(t(state)||t('processing'))),
-        node('br'),document.createTextNode(new Date(booking.start).toLocaleDateString()+' – '+new Date(booking.end-1).toLocaleDateString()+' · '+euro(booking.net)+' '+t('net')));
+      const summary=node('p'),state=['refunded','refundPending','refundReview'].includes(booking.payment)?booking.payment:
+        booking.payable?'open':booking.status==='recruiting'&&!booking.active?'expired':
+        booking.delivery==='waiting'?booking.status:booking.delivery;
+      summary.append(node('strong',t('status')+' · '+(payment.hidden?'':booking.id.slice(-8)+' · ')+(t(state)||t('processing'))),
+        node('br'),document.createTextNode(new Date(booking.start).toLocaleDateString(document.documentElement.lang)+' – '+new Date(booking.end-1).toLocaleDateString(document.documentElement.lang)+' · '+euro(booking.net)+' '+t('net')));
       body.append(summary);
       const split=node('ul');
       ['Facebook','Instagram','TikTok'].forEach((name,i)=>split.append(node('li',name+' · '+euro(booking.budgets[i]))));
@@ -92,19 +103,33 @@ export function creatorAdvertising({id,labels,uid}){
     if(loading)return;
     loading=true;body.inert=true;reload.disabled=true;status.textContent=t('loading');
     try{await task();if(panel.isConnected)status.textContent='';}
-    catch(error){if(panel.isConnected)status.textContent=error.message||t('checkoutUnavailable');}
+    catch(error){if(panel.isConnected)status.textContent=campaignError(error,labels,true)||t('checkoutUnavailable');}
     finally{body.inert=false;reload.disabled=false;loading=false;}
   }
   async function load(){
     const params=new URLSearchParams(location.search),session=params.get('session_id');
+    let returned;
     if(params.get('page')===id&&session){
-      await call('confirmReturn',{sessionId:session});
+      returned=await call('confirmReturn',{sessionId:session,creatorLandingId:id});
       if(!panel.isConnected)return;
-      const url=new URL(location.href);url.searchParams.delete('session_id');history.replaceState(null,'',url);
-      window.hauauOwnerShell?.locationChanged?.();
+      if(returned.sessionId!==session||!returned.offerId)throw Error(t('checkoutUnavailable'));
+      const state=returned.state;
+      const label=state==='paid'?labels['payment.success']:
+        ['refundPending','refunded','refundReview'].includes(state)?t(state):t('processing');
+      payment.textContent=t('status')+' · '+returned.offerId.slice(-8)+' · Stripe …'+session.slice(-8)+' · '+label;
+      payment.hidden=false;
     }
     const result=await api('creatorAdStatus');
-    if(panel.isConnected){draw(result);loaded=true;}
+    if(!panel.isConnected)return;
+    // Keep an old or duplicate receipt addressable when the page has another booking.
+    const url=new URL(location.href);
+    if(returned?.state==='paid'&&returned.offerId===result.booking?.id&&
+       url.searchParams.get('page')===id&&url.searchParams.get('session_id')===session){
+      url.searchParams.delete('session_id');history.replaceState(history.state,'',url);
+      window.hauauOwnerShell?.locationChanged?.();
+    }
+    if(!returned)payment.hidden=true;
+    draw(result);loaded=true;
   }
   panel.ontoggle=()=>{if(panel.open&&!loaded)locked(load);};
   reload.onclick=()=>locked(load);

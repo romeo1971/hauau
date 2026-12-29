@@ -16,11 +16,11 @@
   if (destination) {
     const url = new URL(destination);
     if (url.origin === 'https://checkout.stripe.com' && !url.username && !url.password) {
-      sessionStorage.setItem(marker, '1');
+      try { sessionStorage.setItem(marker, '1'); } catch { /* Return to the regular payment overview. */ }
       location.replace(url.href);
     }
   } else {
-    sessionStorage.removeItem(marker);
+    try { sessionStorage.removeItem(marker); } catch { /* Closing does not require storage. */ }
     window.close();
   }
   const button = document.querySelector('button');

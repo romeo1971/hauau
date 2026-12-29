@@ -18,9 +18,11 @@
 
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png?hauau=de54313421dc">
+  <link rel="apple-touch-icon" sizes="192x192" href="/icons/Icon-192.png?hauau=ced43cb817ef">
   <style>
     /* Home can paint before the external startup scripts or Flutter arrive. */
-    html.hauau-public-avatar-start:not(:has(flutter-view)), html.hauau-home-pending {
+    html.hauau-creator-reload:not(:has(flutter-view)), html.hauau-public-avatar-start:not(:has(flutter-view)), html.hauau-home-pending {
       background:linear-gradient(to bottom right,#c571e0,#ff2ec8 33%,#10dffe 66%,#b69ff1);
     }
   </style>
@@ -85,6 +87,76 @@
       try { sessionStorage.setItem(ownerTabIntentKey,JSON.stringify({...intent,at:Date.now()})); } catch (_) {}
     });
     const initialRoute = location.hash.split('?')[0];
+    // Only the active, signed-in list can hand its display to a real reload.
+    // Detail links and payment returns always establish their own current state.
+    if (initialRoute === '#/promotion.html') {
+      try {
+        const key = 'hauau.campaignForm.v1';
+        const raw = sessionStorage.getItem(key);
+        if (raw) sessionStorage.removeItem(key);
+        const saved = raw && JSON.parse(raw);
+        const query = new URLSearchParams(location.hash.split('?')[1]);
+        if (saved && navigator.onLine && performance.getEntriesByType('navigation')[0]?.type === 'reload' &&
+            saved.route === location.hash && [...query.keys()].every(k => ['ui','lang'].includes(k)) &&
+            saved.login && saved.login === startupMemberLogin() && Number.isSafeInteger(saved.departed) &&
+            saved.departed >= Math.floor(performance.timeOrigin) && saved.departed <= Date.now()) {
+          const script = document.createElement('script');
+          script.type = 'module';
+          script.setAttribute('blocking','render');
+          script.src = 'campaign-application-view.js?offers=2';
+          // A second reload can interrupt even the import of the form.
+          let leaving;
+          const depart = event => { leaving = event; };
+          const keep = () => {
+            const viewer = window.hauauAvatarViewer?.();
+            if (!navigator.onLine || saved.route !== location.hash || saved.login !== startupMemberLogin() ||
+                (viewer !== undefined && viewer !== saved.login)) return;
+            try { sessionStorage.setItem(key,JSON.stringify({...saved,departed:Date.now()})); } catch {}
+          };
+          const release = () => {
+            window.removeEventListener('beforeunload',depart);
+            window.removeEventListener('pagehide',keep);
+          };
+          window.addEventListener('beforeunload',depart);
+          window.addEventListener('pagehide',keep);
+          script.offerStart = start => {
+            release();
+            const host = document.getElementById('section-start');
+            if (host?.querySelector('header > strong') && !host.hidden && saved.route === location.hash &&
+                saved.login === startupMemberLogin()) start(saved,host);
+          };
+          script.onerror = () => {
+            if (!leaving || leaving.defaultPrevented) release();
+          };
+          script.id = 'offer-start-module';
+          document.head.append(script);
+        }
+      } catch { /* The live frame loads independently. */ }
+    }
+    // The guest page already paints its edition in a render-blocking module.
+    // Start the same renderer in the parent for a returning owner preview.
+    // No saved content is drawn until startCreatorPreview validates the handoff.
+    let creatorPaint;
+    if (initialRoute === '#/creator-landing.html' && performance.getEntriesByType('navigation')[0]?.type === 'reload') {
+      try {
+        const imports = /* creator-imports */ null;
+        const handoff = sessionStorage.getItem('hauau.creatorPreview.reload');
+        const editor = handoff?.includes('"editor":{');
+        if (imports && (editor || handoff?.includes('"items":['))) {
+          const map = document.createElement('script');
+          map.type = 'importmap';
+          map.textContent = imports;
+          const script = document.createElement('script');
+          script.type = 'module';
+          script.setAttribute('blocking','render');
+          script.src = editor ? 'creator-editor-paint.js' : 'creator-first-paint.js';
+          creatorPaint = new Promise(resolve => {
+            script.onload = script.onerror = () => resolve(window.hauauCreatorPaint);
+          });
+          document.head.append(map,script);
+        }
+      } catch (_) { /* The editor can still restore its own document. */ }
+    }
     if (initialRoute === '#/avatar-details') document.documentElement.classList.add('hauau-avatar-details-start');
     // A card can already be visible while Flutter and the later startup
     // helpers load. Start its worker now so even a quick next reload is covered.
@@ -1043,6 +1115,8 @@
         storage.href = 'https://firebasestorage.googleapis.com';
         document.head.append(storage);
       }
+    } else if (initialRoute === '#/creator-landing.html' && performance.getEntriesByType('navigation')[0]?.type === 'reload') {
+      document.documentElement.classList.add('hauau-creator-reload');
     } else if (sectionLabels[initialRoute] || ['#/media-gallery', '#/avatar-list', '#/home'].includes(initialRoute)) {
       document.documentElement.style.backgroundColor = '#000';
     }
@@ -1193,7 +1267,7 @@
   <script>
     // In Flutter's multi-surface renderer the full-size layers are in inline
     // flow. WebKit then places each following slot past the edge of the view.
-    // Stack only the layer wrappers of guest, avatar and profile video views.
+    // Stack only the layer wrappers of the affected platform views.
     window.addEventListener('flutter-first-frame', () => {
       const root = document.querySelector('flutter-view flt-glass-pane')?.shadowRoot;
       if (!root) return;
@@ -1213,10 +1287,21 @@
       flt-glass-pane:has(
         .hauau-guest-page, [data-avatar-tools], [data-avatar-rail], [data-avatar-caption], video[data-avatar],
         video[src$="#hauau-profile-video"], video[data-hauau-clip],
+        iframe[data-hauau-owner-tool][data-hauau-owner-active="true"]:is([src*="/creator-landing.html"],[src*="/promotion.html"]),
         .hauau-avatar-list[data-live], .hauau-favorite-portrait, .hauau-favorite-name,
         .hauau-start-nav[data-live] a[href="#/favorites"][aria-current]
       ) {
         --hauau-card-layer:absolute;
+      }
+      /* Only the final Creator preview may extend beyond the centered editor. */
+      @media (orientation:landscape) and (min-width:640px) and (min-height:480px) {
+        #creator-preview-start:not([data-editor]) { width:100vw!important; }
+        iframe[data-hauau-owner-active="true"][data-creator-preview] {
+          width:100vw!important; position:relative; left:50%; transform:translateX(-50%);
+        }
+        body:has(#creator-preview-start:not([data-editor]),iframe[data-hauau-owner-active="true"][data-creator-preview]) .hauau-start-nav {
+          width:min(100rem,100vw); left:50%; transform:translateX(-50%);
+        }
       }
       /* Keep the two small embedded controls painted across large viewport jumps. */
       flutter-view [data-avatar-rail], flutter-view img[data-avatar-portrait] {
@@ -1266,10 +1351,6 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="theme-color" content="#000000">
   <meta name="apple-mobile-web-app-title" content="hauau">
-  <link rel="apple-touch-icon" href="icons/Icon-192.png">
-
-  <!-- Favicon: immer aus Web-Root laden -->
-  <link rel="icon" type="image/png" href="/favicon.png"/>
 
   <style>
       html.hauau-image-scroll { overscroll-behavior-x: none; }
@@ -1285,6 +1366,18 @@
       #section-start header svg { width:24px; justify-self:center; }
       #section-start header a, #section-start header button { display:grid; place-items:center; height:48px; color:inherit; }
       #section-start header button { cursor:pointer; border:0; background:none; }
+      #section-start main:has(#offer-start) { height:calc(100% - 64px - env(safe-area-inset-bottom,0px)); overflow:auto; }
+      #section-start main:has(#offer-start) header { position:sticky; top:0; z-index:1; background:black; }
+      #section-start #offer-start { padding:0 16px 16px; line-height:1.48; }
+      #offer-start section { box-sizing:border-box; margin:16px 0; padding:16px; border:1px solid #262626; border-radius:16px; background:#0a0a0a; }
+      #offer-start a, #offer-start button { color:#8ab4f8; }
+      #offer-start h2 { font-size:20px; margin:1.3rem 0 .83em; }
+      #offer-start label { display:grid; gap:4px; margin:7.2px 0; color:#d5d1dc; }
+      #offer-start :is(button,select) { font:inherit; border-radius:10px; padding:.55rem .75rem; border:1px solid #444; background:#151515; cursor:pointer; }
+      #offer-start select { color:white; max-width:100%; min-width:0; }
+      #offer-start button:disabled { opacity:.5; }
+      #offer-start footer { display:flex; gap:16px; margin-top:24px; font-size:.82rem; }
+      #section-start #creator-start-progress { display:block; width:calc(100% - 32px); height:4px; margin:0 auto; accent-color:#ff2ec8; }
       [data-favorite-rows] { box-sizing:border-box; padding:16px; max-height:calc(100% - 120px - env(safe-area-inset-bottom,0px)); overflow-y:auto; }
       [data-favorite-rows]:has(.hauau-favorite-pager) { --pager-size:48px; max-height:calc(100% - 120px - var(--pager-size) - env(safe-area-inset-bottom,0px)); }
       .hauau-favorite-pager { position:absolute; bottom:calc(64px + env(safe-area-inset-bottom,0px)); left:50%; transform:translateX(-50%); height:var(--pager-size); display:flex; align-items:center; font-size:14px; }
@@ -1876,6 +1969,7 @@
       }
     });
     function mountSectionHeader(host, route) {
+      if (route === '#/creator-landing.html' && document.getElementById('creator-preview-start')) return;
       const section = sectionLabels[route];
       if (!section || host.querySelector('header > strong')?.dataset.label === section[0]) return;
       const main = document.createElement('main');
@@ -1885,6 +1979,13 @@
       const title = main.querySelector('strong');
       title.dataset.label = section[0];
       title.textContent = section[1];
+      if (route === '#/creator-landing.html') {
+        title.id = 'creator-start-heading';
+        const progress = document.createElement('progress');
+        progress.id = 'creator-start-progress';
+        progress.setAttribute('aria-labelledby', title.id);
+        main.append(progress);
+      }
       host.replaceChildren(main);
       host.onclick = event => {
         const control = event.target.closest('[data-start-profile-back], [data-section-menu]');
@@ -1892,6 +1993,116 @@
         event.preventDefault();
         document.documentElement.dataset.hauauNextTab = control.hasAttribute('data-section-menu') ? 'menu' : control.hash.slice(1);
       };
+    }
+    // Only bridge a direct reload of this tab's editor or open preview.
+    function startCreatorPreview(navigation = performance.getEntriesByType('navigation')[0]?.type, paint = creatorPaint) {
+      try {
+        const key = 'hauau.creatorPreview.reload';
+        const raw = sessionStorage.getItem(key);
+        if (!raw) return;
+        sessionStorage.removeItem(key);
+        if (!navigator.onLine || navigation !== 'reload') return;
+        const saved = JSON.parse(raw), login = startupMemberLogin();
+        // Scope the handoff to this navigation. An unrelated release or a slow
+        // response must not switch a compatible preview back to the editor.
+        const departed = saved.departed ?? saved.at;
+        if (!login || login !== saved.login || saved.route !== location.hash ||
+            !saved.route.startsWith('#/creator-landing.html?') || !Number.isSafeInteger(saved.revision) ||
+            !Number.isSafeInteger(departed) || departed < Math.floor(performance.timeOrigin) || departed > Date.now() ||
+            saved.format !== 1 && !(saved.format == null && /^release-\d+$/.test(saved.build) && saved.colorLabels)) return;
+        const id = new URLSearchParams(location.hash.split('?')[1]).get('page');
+        const owner = JSON.parse(login), scope = 'hauau.creatorDraft.' + owner.project + '.' + owner.uid + '.';
+        const view = JSON.parse(sessionStorage.getItem(scope + 'view'));
+        const revisionKey = scope + id + '.confirmedRevision';
+        const confirmed = localStorage.getItem(revisionKey);
+        const editor = saved.format === 1 && saved.editor && !view?.preview;
+        if (!id || id !== view?.id || saved.revision !== (editor ? view.revision : view.preview?.revision) ||
+            JSON.parse(confirmed)?.revision > saved.revision) return;
+        const frame = document.createElement('iframe');
+        frame.id = 'creator-preview-start';
+        frame.title = saved.title;
+        frame.creatorStart = {...saved, view:editor ? view : view.preview};
+        if (editor) frame.setAttribute('data-editor','');
+        frame.setAttribute('data-hauau-owner-tool','');
+        const editorVersion = document.querySelector('meta[name="hauau-creator-version"]')?.content;
+        const editorUrl = '/creator-landing.html' + (editorVersion ? '?_creatorEntry=' + editorVersion : '');
+        if (!paint) frame.src = editorUrl;
+        frame.style.cssText = 'visibility:hidden;position:fixed;inset:0 0 auto;z-index:12;margin:auto;border:0;width:min(100%,430px);height:calc(100% - 64px - env(safe-area-inset-bottom,0px))';
+        const stop = () => frame.finish();
+        // An immediate second reload belongs to the still-visible step.
+        const keep = () => {
+          if (frame.isConnected && !frame.dismissed && location.hash === saved.route && startupMemberLogin() === login) {
+            try {
+              frame.capture?.();
+              sessionStorage.setItem(scope + 'view', JSON.stringify(view));
+              sessionStorage.setItem(key, JSON.stringify({...saved, departed:Date.now()}));
+            } catch { /* The full editor can always load independently. */ }
+          }
+        };
+        frame.dismiss = () => {
+          frame.dismissed = true;
+          delete view.preview;
+          try { sessionStorage.setItem(scope + 'view', JSON.stringify(view)); } catch {}
+          stop();
+        };
+        const changed = event => {
+          // A queued notification may repeat the exact commit read at startup.
+          if (event.key === revisionKey && confirmed && event.newValue === confirmed) return;
+          if (!event.key || event.key === revisionKey || event.key === 'hauau.fileFaq.changed' ||
+              (event.key === 'hauau.profile.login.' + owner.project && startupMemberLogin() !== login)) stop();
+        };
+        // A second reload can cancel the live frame's requests before pagehide.
+        // The visible frame still owns the handoff until then. Access changes,
+        // dismissal and successful replacement always retire it immediately.
+        let departure;
+        const leaving = event => { departure = event; };
+        frame.finish = ({loadFailed = false} = {}) => {
+          if (loadFailed && departure && !departure.defaultPrevented) return;
+          removeEventListener('beforeunload', leaving);
+          removeEventListener('offline', stop);
+          removeEventListener('pagehide', keep);
+          removeEventListener('hashchange', stop);
+          removeEventListener('storage', changed);
+          delete frame.creatorStart;
+          delete frame.capture;
+          delete frame.dismiss;
+          frame.finish = () => {};
+          frame.remove();
+        };
+        addEventListener('beforeunload', leaving);
+        addEventListener('offline', stop, {once:true});
+        addEventListener('pagehide', keep, {once:true});
+        addEventListener('storage', changed);
+        addEventListener('hashchange', stop, {once:true});
+        document.body.append(frame);
+        if (paint) paint.then(shell => {
+          if (!frame.isConnected || !frame.creatorStart) return;
+          if (!shell || (editor ? !shell.mountCreatorEditor : !shell.paintStart)) { frame.src = editorUrl; return; }
+          try {
+            const doc = frame.contentDocument;
+            doc.documentElement.classList.add('owner-page','owner-embedded');
+            doc.documentElement.lang = (editor ? saved.editor : view.preview).locale || 'de';
+            const style = doc.createElement('style');
+            style.textContent = shell.css;
+            doc.head.append(style);
+            // Both fragments are static build output. Saved strings are
+            // rendered by the same module as in the authenticated frame.
+            if (editor) {
+              doc.body.innerHTML = shell.editor;
+              doc.body.classList.add('owner-ready');
+              doc.querySelector('.owner-menu-toggle').onclick = () => {
+                document.documentElement.dataset.hauauNextTab = 'menu';
+              };
+              shell.mountCreatorEditor(frame.contentWindow).catch(() => frame.finish({loadFailed:true}));
+              return;
+            }
+            doc.body.classList.add('preview-start');
+            doc.body.innerHTML = shell.dialog;
+            shell.paintStart(frame);
+          } catch (_) { frame.finish({loadFailed:true}); }
+        });
+        return true;
+      } catch (_) { return false; }
     }
     (() => {
       if (holdInitialFeed) return;
@@ -1931,7 +2142,7 @@
           }
         };
       } else if (host.id === 'section-start') {
-        mountSectionHeader(host, initialRoute);
+        if (initialRoute !== '#/creator-landing.html' || !startCreatorPreview()) mountSectionHeader(host, initialRoute);
       } else {
         host.className = 'hauau-avatar-list';
         host.append(document.querySelector('#avatar-list-view').content.cloneNode(true));

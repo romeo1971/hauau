@@ -61,6 +61,7 @@ import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/widgets/first_avatar_intro.dart';
 import 'package:sunriza26/widgets/custom_text_field.dart';
 import 'package:sunriza26/widgets/password_gate.dart';
+import 'package:sunriza26/web/web_helpers.dart' show OwnerToolFrame;
 
 class _SignedOutAuth extends Fake implements FirebaseAuth {
   final changes = StreamController<User?>.broadcast();
@@ -1839,6 +1840,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       final profile = tester.state(find.byType(UserProfileScreen));
+      expect(find.text('ghost.adminView'), findsNothing);
       expect(find.byKey(const ValueKey('editAddress')), findsNothing);
       expect(find.byKey(const ValueKey('country')), findsNothing);
       expect(find.byKey(const ValueKey('phoneNational')), findsNothing);
@@ -1888,6 +1890,12 @@ void main() {
       expect(backend.avatarQueries, 1);
       expect(find.byType(ExploreScreen), findsOneWidget);
       expect(find.byType(FirstAvatarIntro), findsNothing);
+      await tester.tap(find.text('avatars.title'));
+      await tester.pumpAndSettle();
+      expect(find.byType(FirstAvatarIntro), findsOneWidget);
+      expect(find.text('ghost.adminView'), findsNothing);
+      await tester.tap(find.text('navigation.home'));
+      await tester.pumpAndSettle();
       expect(find.byType(UserProfileScreen), findsNothing);
       expect(
         tester.state(find.byType(UserProfileScreen, skipOffstage: false)),
@@ -2014,52 +2022,110 @@ void main() {
     },
   );
 
+  Future<void> openAdminUserView(
+    WidgetTester tester, {
+    bool profile = false,
+  }) async {
+    setupFirebaseCoreMocks();
+    await Firebase.initializeApp();
+    auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+    final adminAuth = _AdminAuth(
+      _NewAdmin('struppilog@gmail.com', uid: 'new-profile-owner'),
+    );
+    addTearDown(adminAuth.changes.close);
+    store.FirebaseFirestorePlatform.instance = homeBackend;
+    SharedPreferences.setMockInitialValues({});
+    final strings = _DelayedTranslations()..complete();
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          Provider<AuthService>(create: (_) => AuthService()),
+          ChangeNotifierProvider<LocalizationService>.value(value: strings),
+          ChangeNotifierProvider<LanguageService>(
+            create: (_) => _SelectedLanguage(),
+          ),
+        ],
+        child: MaterialApp(
+          theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+          home: profile
+              ? HomeNavigationScreen.profile(
+                  auth: adminAuth,
+                  checkAdminRole: () async => true,
+                )
+              : HomeNavigationScreen(
+                  auth: adminAuth,
+                  checkAdminRole: () async => true,
+                ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.admin_panel_settings), findsOneWidget);
+    await tester.tap(find.text('ghost.userView'));
+    await tester.pumpAndSettle();
+    homeBackend.updates.add(null);
+    await tester.pumpAndSettle();
+  }
+
   testWidgets(
     'verified admin enters the regular avatar flow and returns through its drawer',
     (tester) async {
-      setupFirebaseCoreMocks();
-      await Firebase.initializeApp();
-      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
-      final adminAuth = _AdminAuth(
-        _NewAdmin('struppilog@gmail.com', uid: 'new-profile-owner'),
-      );
-      addTearDown(adminAuth.changes.close);
-      store.FirebaseFirestorePlatform.instance = homeBackend;
-      SharedPreferences.setMockInitialValues({});
-      final strings = _DelayedTranslations()..complete();
-      await tester.pumpWidget(
-        MultiProvider(
-          providers: [
-            Provider<AuthService>(create: (_) => AuthService()),
-            ChangeNotifierProvider<LocalizationService>.value(value: strings),
-            ChangeNotifierProvider<LanguageService>(
-              create: (_) => _SelectedLanguage(),
-            ),
-          ],
-          child: MaterialApp(
-            theme: ThemeData(extensions: [AppGradients.defaultDark()]),
-            home: HomeNavigationScreen.profile(
-              auth: adminAuth,
-              checkAdminRole: () async => true,
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byIcon(Icons.admin_panel_settings), findsOneWidget);
-      await tester.tap(find.text('ghost.userView'));
-      await tester.pumpAndSettle();
+      await openAdminUserView(tester, profile: true);
       expect(find.byType(UserProfileScreen), findsOneWidget);
-      homeBackend.updates.add(null);
-      await tester.pump();
       await tester.tap(find.text('navigation.home'));
       await tester.pumpAndSettle();
       await tester.tap(find.byIcon(Icons.menu).first);
       await tester.pumpAndSettle();
-      expect(find.text('ghost.adminView'), findsOneWidget);
-      await tester.tap(find.text('ghost.adminView'));
+      final adminLink = find.descendant(
+        of: find.byType(AppDrawer),
+        matching: find.text('ghost.adminView'),
+      );
+      expect(adminLink, findsOneWidget);
+      await tester.tap(adminLink);
       await tester.pumpAndSettle();
       expect(find.byIcon(Icons.admin_panel_settings), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'admin footer keeps Home mounted through first-avatar intro and returns to administration',
+    (tester) async {
+      await openAdminUserView(tester);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      Finder tab(String label) => find.descendant(
+        of: find.byType(HomeTabBar),
+        matching: find.text(label),
+      );
+      final feed = tester.state(find.byType(ExploreScreen));
+      for (final width in [430.0, 320.0]) {
+        await tester.binding.setSurfaceSize(Size(width, 780));
+        await tester.pumpAndSettle();
+        await tester.tap(tab('avatars.title'));
+        await tester.pumpAndSettle();
+        expect(find.byType(FirstAvatarIntro), findsOneWidget);
+        expect(
+          find.byIcon(Icons.admin_panel_settings).hitTestable(),
+          findsOneWidget,
+        );
+        for (final label in [
+          'navigation.home',
+          'avatars.title',
+          'navigation.favorites',
+          'navigation.moments',
+          'ghost.adminView',
+        ]) {
+          expect(tab(label).hitTestable(), findsOneWidget);
+        }
+        await tester.tap(tab('navigation.home'));
+        await tester.pumpAndSettle();
+        expect(tester.state(find.byType(ExploreScreen)), same(feed));
+      }
+      await tester.tap(tab('avatars.title'));
+      await tester.pumpAndSettle();
+      await tester.tap(tab('ghost.adminView'));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.admin_panel_settings), findsOneWidget);
+      expect(find.byType(HomeTabBar), findsNothing);
     },
   );
 
@@ -2313,6 +2379,88 @@ void main() {
     expect(handoff, isTrue);
   });
 
+  testWidgets(
+    'landing FAQ keeps its frame visible and returns to the same draft',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      final oldAuth = auth_platform.FirebaseAuthPlatform.instance;
+      final oldStore = store.FirebaseFirestorePlatform.instance;
+      final oldFunctions = FirebaseFunctionsPlatform.instance;
+      final oldLogin = _HomeUser.login;
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+      store.FirebaseFirestorePlatform.instance = _HomeData();
+      FirebaseFunctionsPlatform.instance = _FavoriteFunctions(const [])
+        ..answers['avatarPreparedContent'] = {'items': [], 'hasOwnVoice': true};
+      addTearDown(() {
+        auth_platform.FirebaseAuthPlatform.instance = oldAuth;
+        store.FirebaseFirestorePlatform.instance = oldStore;
+        FirebaseFunctionsPlatform.instance = oldFunctions;
+        _HomeUser.login = oldLogin;
+      });
+      SharedPreferences.setMockInitialValues({});
+      final draft = Uri.parse('/creator-landing.html?lang=de&page=sample');
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            Provider<AuthService>(create: (_) => AuthService()),
+            ChangeNotifierProvider<LocalizationService>(
+              create: (_) => _DelayedTranslations()..complete(),
+            ),
+            ChangeNotifierProvider<LanguageService>(
+              create: (_) => _SelectedLanguage(),
+            ),
+          ],
+          child: MaterialApp(
+            theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+            home: HomeNavigationScreen(
+              initialOwnerPage: draft,
+              checkAdminRole: () async => false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final frame = find.byType(OwnerToolFrame);
+      OwnerToolFrame current() => tester.widget<OwnerToolFrame>(frame);
+      final original = tester.element(frame);
+      for (final name in ['photo.heic', 'second.jpeg']) {
+        expect(current().active && current().interactive, isTrue);
+        final closed = current().onFileFaq({
+          'uid': 'new-profile-owner',
+          'avatarId': 'a',
+          'name': name,
+          'documentId': name,
+          'mediaId': name,
+          'mediaType': 'image',
+          'version': '1',
+        });
+        await tester.pumpAndSettle();
+        expect(find.text(name), findsOneWidget);
+        expect(find.byType(EditableText), findsNWidgets(2));
+        expect(
+          current().active,
+          isTrue,
+          reason:
+              'Keep the landing frame and WebKit positioning while the sheet covers it',
+        );
+        expect(current().interactive, isFalse);
+        if (name == 'photo.heic') {
+          await tester.tap(find.byType(CloseButton));
+        } else {
+          await tester.binding.handlePopRoute();
+        }
+        await tester.pumpAndSettle();
+        await closed;
+        expect(find.byType(BottomSheet), findsNothing);
+        expect(tester.element(frame), same(original));
+        expect(current().page, draft);
+        expect(current().active && current().interactive, isTrue);
+      }
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets('five Home tab rounds keep the same Firestore subscriptions', (
     tester,
   ) async {
@@ -2423,6 +2571,7 @@ void main() {
     }
 
     await open();
+    expect(find.text('ghost.adminView'), findsNothing);
     final expected = Map.of(initial);
     int? warmed;
     for (var round = 1; round <= 5; round++) {

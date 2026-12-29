@@ -14,8 +14,10 @@ const config_1 = require("./config");
  * Optimiert für Live-Streaming und Vertex AI Integration
  */
 async function generateSpeech(request) {
+    var _a;
     const config = await (0, config_1.getConfig)();
     const client = new text_to_speech_1.TextToSpeechClient();
+    const audioEncoding = (_a = request.audioEncoding) !== null && _a !== void 0 ? _a : 'LINEAR16';
     try {
         const buildReq = (useCustom) => ({
             input: { text: request.text },
@@ -31,7 +33,7 @@ async function generateSpeech(request) {
                 },
             audioConfig: {
                 // Für Lipsync/Vertex: LINEAR16 (PCM, 24 kHz)
-                audioEncoding: 'LINEAR16',
+                audioEncoding,
                 sampleRateHertz: 24000,
                 speakingRate: 1.0,
                 pitch: 0.0,
@@ -41,11 +43,15 @@ async function generateSpeech(request) {
         const tryCustom = !!config.customVoiceName && !config.customVoiceName.includes('default-voice');
         let response;
         try {
-            [response] = await client.synthesizeSpeech(buildReq(tryCustom));
+            // The SDK treats synthesis as idempotent. A lost response can still be billed.
+            [response] = await client.synthesizeSpeech(buildReq(tryCustom), { retry: null });
         }
         catch (e) {
-            console.warn('Custom Voice fehlgeschlagen, wechsle auf Standardstimme');
-            [response] = await client.synthesizeSpeech(buildReq(false));
+            const code = e === null || e === void 0 ? void 0 : e.code;
+            if (!tryCustom || typeof code !== 'number' || ![3, 5, 7, 400, 403, 404, 422].includes(code))
+                throw e;
+            console.warn('Custom Voice abgelehnt, wechsle auf Standardstimme');
+            [response] = await client.synthesizeSpeech(buildReq(false), { retry: null });
         }
         if (!response.audioContent) {
             throw new Error('Kein Audio-Content von Text-to-Speech API erhalten');
@@ -55,7 +61,7 @@ async function generateSpeech(request) {
         return {
             audioContent: audioBuffer,
             audioConfig: {
-                audioEncoding: 'LINEAR16',
+                audioEncoding,
                 sampleRateHertz: 24000,
             },
         };

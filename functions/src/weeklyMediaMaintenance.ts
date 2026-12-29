@@ -1,20 +1,27 @@
 import * as admin from 'firebase-admin';
 import * as functions from 'firebase-functions/v1';
 import {applyAudioThumbnail} from './audioWaveform';
-import {mediaDocuments, repairDocumentThumbs, updateUnchanged} from './mediaMaintenance';
+import {mediaDocuments, repairDocumentThumbs, repairImageThumbnail} from './mediaMaintenance';
 
 const statePath = 'maintenanceJobs/weeklyMedia';
 const region = functions.region('us-central1');
 
 async function repairAvatar(avatar: FirebaseFirestore.DocumentReference) {
   const rows = await mediaDocuments(avatar);
-  await repairDocumentThumbs(avatar, admin.storage().bucket(), rows);
+  const bucket=admin.storage().bucket();
+  await repairDocumentThumbs(avatar,bucket,rows);
+  let failure:unknown;
   for (const row of rows) {
+    if(row.ref.parent.id==='images'){
+      try{await repairImageThumbnail(row,bucket);}
+      catch(error){failure=error;}
+      continue;
+    }
     const url = row.get('url');
     if (typeof url !== 'string' || !url || row.get('thumbUrl')) continue;
-    if (row.ref.parent.id === 'images') await updateUnchanged(row, {thumbUrl: url});
     if (row.ref.parent.id === 'audios') await applyAudioThumbnail(row, url, 16 / 9);
   }
+  if(failure)throw failure;
 }
 
 // The run document is also the durable page cursor. A retried event can advance

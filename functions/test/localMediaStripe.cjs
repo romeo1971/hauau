@@ -17,6 +17,7 @@ function localMediaStripe() {
         const id = 'cs_local_' + randomUUID();
         const price = params.line_items[0].price_data;
         const row = {id, url:'https://checkout.invalid/' + id, metadata:params.metadata,livemode:false,mode:params.mode,
+          ...(params.metadata?.type==='hauau_promotion'&&{client_reference_id:params.client_reference_id,success_url:params.success_url}),
           captureMethod:params.payment_intent_data?.capture_method??'automatic',challenge:params.payment_method_options?.card?.request_three_d_secure,
           customer_creation:params.customer_creation,customer:params.customer_creation==='always'?'cus_'+id:null,
           total_details:{amount_discount:0,amount_shipping:0,amount_tax:0},

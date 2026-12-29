@@ -386,6 +386,21 @@ class ChatTurnTest(unittest.TestCase):
             self.assertEqual(self.turn().begin(), "current")
             self.assertEqual(self.db.rows[first.member.path]["answers"], 1)
 
+    def test_erasing_owner_blocks_claim_and_late_bonus(self):
+        guard = "creditPackageOrders/owner"
+        self.db.rows[guard] = {"deletionUntil": 9999999999999}
+        with self.assertRaises(HttpError):
+            self.turn().begin()
+        self.db.rows[guard]["deletionUntil"] = 1
+        turn = self.turn()
+        self.db.rows[turn.member.path]["answers"] = 4
+        turn.begin()
+        self.db.rows["accountErasures/owner"] = {"phase": "avatars"}
+        with self.assertRaises(HttpError):
+            turn.finish("late")
+        self.assertNotIn(turn.reply.path, self.db.rows)
+        self.assertNotIn("ghostWallets/tester/avatars/test", self.db.rows)
+
     def test_fifth_answer_pays_once_and_sixth_is_blocked(self):
         for i in range(5):
             key = f"synthetic-turn-{i:04}"
@@ -502,6 +517,32 @@ class ChatTurnTest(unittest.TestCase):
 
 
 class AvatarProfileAnswerTest(unittest.TestCase):
+    @staticmethod
+    def language_defs(source):
+        return [node for node in source.body if getattr(node, "name", "") == "_chat_language"
+                or isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "_CHAT_LANGUAGES"]
+
+    def test_chat_language_is_an_app_locale_before_the_first_prompt(self):
+        source = ast.parse((ROOT / "backend/app/main.py").read_text())
+        request = next(n for n in source.body if getattr(n, "name", "") == "ChatRequest")
+        validate = next(n for n in request.body if getattr(n, "name", "") == "check_chat_types")
+        validate.decorator_list = []
+        scope = {"HTTPException":HttpError}
+        exec(compile(ast.Module(body=[*self.language_defs(source), validate], type_ignores=[]), "language", "exec"), scope)
+        params = {"message":"hello", "circle_id":"circle", "revision":"one"}
+        check = scope["check_chat_types"]
+        self.assertEqual(check(None, params), params)
+        tags = {path.stem for path in (ROOT / "assets/lang").glob("*.json") if path.name != "lang.template.json"}
+        self.assertEqual(set(scope["_CHAT_LANGUAGES"].values()), tags)
+        for tag in tags:
+            data = check(None, dict(params, target_language=tag.lower()))
+            self.assertEqual(data["target_language"], tag)
+        for value in ("en\nextra", "en-US", "zz", "x" * 10000, "", "dе", [], 1):
+            with self.assertRaises(HttpError) as error:
+                check(None, dict(params, target_language=value))
+            self.assertEqual(error.exception.status_code, 400)
+            self.assertEqual(str(error.exception), "Unsupported chat language")
+
     def test_only_live_owner_search_can_return_chat_excerpts(self):
         from backend.app.memory_sources import visible_matches
         db = Store()
@@ -606,12 +647,13 @@ class AvatarProfileAnswerTest(unittest.TestCase):
                                   top_k=5, target_language="de", request_audio=False)
         hits = []
         prompts = []
+        classification = {"lang":"de", "is_mixed":False}
         def query(req):
             self.assertEqual((req.user_id, req.avatar_id), (payload.user_id, "avatar"))
             return SimpleNamespace(results=hits, partial=not hits)
         def complete(*, messages, **kwargs):
             if kwargs["max_tokens"] == 60:
-                answer = '{"lang":"de","is_mixed":false}'
+                answer = json.dumps(classification)
             else:
                 prompts.append(messages)
                 answer = "Antwort"
@@ -624,7 +666,7 @@ class AvatarProfileAnswerTest(unittest.TestCase):
                  "_read_avatar_name": Mock(return_value="Alter Profilname"),
                  "_read_known_user_name": lambda *args: 'Gast "Rollenwechsel"', "_submit_chat_work": Mock(), "logger": Mock(),
                  "_rewrite_avatar_pronouns": lambda answer, names: answer, "ThreadPoolExecutor": ThreadPoolExecutor}
-        exec(compile(ast.Module(body=[require_question,generator], type_ignores=[]), "chat-generator", "exec"), scope)
+        exec(compile(ast.Module(body=[*self.language_defs(source),require_question,generator], type_ignores=[]), "chat-generator", "exec"), scope)
         with patch.dict(os.environ, {"LIVE_VOICE_CHAT": "0", "STORE_CHAT_IN_PINECONE": "0"}):
             ask = lambda: scope["_generate_chat_answer"](payload, request, None, None)
             ask()
@@ -665,6 +707,12 @@ class AvatarProfileAnswerTest(unittest.TestCase):
             ask()
             self.assertEqual(json.loads(prompts[-1][1]["content"])["avatarName"], "")
         scope["_read_avatar_name"].assert_called_once_with("owner", "avatar")
+        payload.target_language = "zh-Hant"
+        for detected in ("zz", "en\nextra", "zh"):
+            classification["lang"] = detected
+            ask()
+            self.assertIn("Sprache 'zh-Hant'", prompts[-1][0]["content"])
+        self.assertNotIn("extra", str(scope["logger"].info.call_args_list))
         scope["HTTPException"] = HttpError
         before = len(prompts)
         removed = SimpleNamespace(question=Ref(Store(), "missing"), context={})

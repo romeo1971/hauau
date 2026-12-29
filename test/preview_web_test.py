@@ -97,6 +97,17 @@ class PreviewTest(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_landing_entry_revalidates_even_inside_the_editor(self):
+        for page in ("creator-landing.html", "promotion.html"):
+            (self.root / page).write_text("current")
+            path = "/" + page + "?page=test"
+            status, headers, body = self.request(path)
+            self.assertEqual((status, body), (200, b"current"))
+            self.assertEqual(headers["Cache-Control"], "no-cache")
+            status, headers, body = self.request(path, **{"If-Modified-Since": headers["Last-Modified"]})
+            self.assertEqual((status, body), (304, b""))
+            self.assertEqual(headers["Cache-Control"], "no-cache")
+
     def test_hash_and_rebuild(self):
         data = b"console.log('test');" * 1000
         script = self.root / "main.dart.js"

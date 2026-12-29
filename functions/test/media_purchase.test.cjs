@@ -29,14 +29,18 @@ test('money parity and inherited, free, zero and dormant individual prices', () 
 test('Stripe return keeps an embedded checkout in place and separates cancel from success', () => {
   const html = require('node:fs').readFileSync(require('node:path').join(__dirname, '../../web/stripe_success.html'), 'utf8');
   const script = /<script>([\s\S]*?)<\/script>/.exec(html)[1];
-  const run = (embedded, search, previous) => {
+  const run = (embedded, search, previous, blocked = false) => {
     const events = [], stored = [];
     const location = {origin:'https://local.invalid', search, replace: route => events.push(route)};
     const window = {location};
     window.parent = embedded ? {postMessage: (...args) => events.push(args)} : window;
     require('node:vm').runInNewContext(script, {window, URLSearchParams,
       sessionStorage:{getItem: key => key === 'stripe_media_return:cs_test' ? previous : null,
-        setItem: (...args) => stored.push(args)}, document:{querySelector: () => ({})}});
+        setItem: (key, value) => {
+          if (blocked) throw Error('Storage unavailable');
+          stored.push([key, value]);
+          if (key === 'stripe_media_return:cs_test') previous = value;
+        }}, document:{querySelector: () => ({})}});
     return {events, stored};
   };
   assert.deepEqual(run(true,'?session_id=cs_test').events, [['stripe-success:cs_test','https://local.invalid']]);
@@ -44,6 +48,8 @@ test('Stripe return keeps an embedded checkout in place and separates cancel fro
   assert.deepEqual(run(false,'?cancelled=true'), {events:['/#/home'], stored:[]});
   assert.deepEqual(run(false,'?session_id=cs_test'), {events:['/#/home'], stored:[['stripe_media_return:cs_test','pending']]});
   assert.deepEqual(run(false,'?session_id=cs_test','done'), {events:['/#/home'], stored:[]});
+  assert.deepEqual(run(false,'?session_id=cs_test',null,true),
+    {events:['/#/media/checkout?session_id=cs_test'], stored:[]});
 });
 
 test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {skip: !process.env.FIRESTORE_EMULATOR_HOST||!process.env.FIREBASE_STORAGE_EMULATOR_HOST}, async () => {

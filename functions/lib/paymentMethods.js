@@ -76,6 +76,8 @@ exports.createSetupIntent = functions.https.onCall(async (data, context) => {
 exports.createCardSetupCheckout = functions.https.onCall(async (data, context) => {
     if (!context.auth)
         throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
+    if ((data === null || data === void 0 ? void 0 : data.expectedUserId) !== undefined && data.expectedUserId !== context.auth.uid)
+        throw new functions.https.HttpsError('aborted', 'Anmeldung hat sich geändert.');
     const stripe = getStripe();
     const customer = await (0, stripeAccountOwner_1.customerForUser)(stripe, context.auth.uid, true);
     const base = process.env.APP_URL || `https://${(0, config_1.activeProjectId)()}.web.app`;

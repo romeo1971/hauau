@@ -37,11 +37,14 @@ exports.walletOperations = void 0;
 exports.grantCreditGift = grantCreditGift;
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
+const mediaPricing_1 = require("./mediaPricing");
 const marketWallet_1 = require("./marketWallet");
+const campaignCatalog_1 = require("./campaignCatalog");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const centWallet_1 = require("./centWallet");
 const premiumGift_1 = require("./premiumGift");
 exports.walletOperations = ['gift', 'premium', 'debit', 'freeze', 'unfreeze', 'holdPayout', 'releasePayout'];
-// Called after principal authorization, or directly with project operator IAM.
+// The recipient lookup can outlive the authorization at the callable boundary.
 async function grantCreditGift(db, auth, issuer, input) {
     var _a;
     const { id, credits } = input;
@@ -66,6 +69,8 @@ async function grantCreditGift(db, auth, issuer, input) {
     const gift = db.collection('adminCreditGifts').doc(id);
     const replay = (doc) => {
         var _a, _b;
+        if (input.recipientKey && input.recipientKey !== (0, mediaPricing_1.mediaKey)([doc.get('userId'), email]))
+            throw new https_1.HttpsError('failed-precondition', 'recipient-changed');
         if (doc.get('issuer') !== issuer || doc.get('email') !== email || doc.get('credits') !== credits || ((_a = doc.get('action')) !== null && _a !== void 0 ? _a : 'gift') !== action || ((_b = doc.get('reason')) !== null && _b !== void 0 ? _b : '') !== reason || premiumGift_1.premiumGiftUnits.some(key => doc.get(key) !== input[key])) {
             throw new https_1.HttpsError('already-exists', 'Diese Buchungsnummer ist bereits vergeben.');
         }
@@ -80,13 +85,24 @@ async function grantCreditGift(db, auth, issuer, input) {
         }
         throw error;
     });
+    if (input.recipientKey !== undefined && input.recipientKey !== (0, mediaPricing_1.mediaKey)([recipient.uid, email])) {
+        throw new https_1.HttpsError('failed-precondition', 'recipient-changed');
+    }
     if (recipient.disabled && (action === 'gift' || premium))
         throw new https_1.HttpsError('failed-precondition', 'Das Empfängerkonto ist gesperrt.');
     const profile = db.collection('users').doc(recipient.uid);
     return db.runTransaction(async (tx) => {
         const [prior, account] = await tx.getAll(gift, profile);
+        const active = await (0, stripeAccountOwner_1.activeAccountOwners)(db, [issuer, recipient.uid], tx);
+        if (!active.has(issuer) || await (0, campaignCatalog_1.campaignRole)(issuer, tx) !== 'principal') {
+            throw new https_1.HttpsError('permission-denied', 'principal-required');
+        }
         if (prior.exists)
             return replay(prior);
+        // A pending erasure may still need an existing hold released.
+        if (action !== 'unfreeze' && action !== 'releasePayout' && !active.has(recipient.uid)) {
+            throw new https_1.HttpsError('failed-precondition', 'Das Empfängerkonto wird gelöscht.');
+        }
         if (!account.exists)
             throw new https_1.HttpsError('failed-precondition', 'Das hauau-Profil des Empfängers fehlt.');
         const createdAt = admin.firestore.FieldValue.serverTimestamp();

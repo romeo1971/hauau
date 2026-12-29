@@ -3,7 +3,7 @@ import {FieldPath} from 'firebase-admin/firestore';
 import {onDocumentWritten} from 'firebase-functions/v2/firestore';
 import {onObjectFinalized} from 'firebase-functions/v2/storage';
 import {onSchedule} from 'firebase-functions/v2/scheduler';
-import {mediaKey, readMediaOffer, validMediaId} from './mediaPricing';
+import {identityUrl, mediaKey, readMediaOffer, validMediaId} from './mediaPricing';
 import {sourcePath} from './mediaMoment';
 import {sourceVersion} from './campaignSeats';
 import {preparedOfferPreview, UnsupportedPreviewSource} from './mediaOfferPreview';
@@ -30,7 +30,7 @@ async function registerVideo(video: FirebaseFirestore.DocumentReference) {
       if (previous.exists) tx.delete(work);
       return;
     }
-    const version = sourceVersion({key, sellerId, mediaUrl: url, sourceCreatedAt: media.createTime});
+    const version = sourceVersion({key, sellerId, mediaUrl: identityUrl(media.data()!), sourceCreatedAt: media.createTime});
     if (previous.get('format') === 2 && previous.get('version') === version && previous.get('mediaId') === mediaId) return;
     const sourceKey = mediaKey([path]);
     const generation = previous.get('sourceKey') === sourceKey ? previous.get('generation') : undefined;

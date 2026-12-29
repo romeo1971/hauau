@@ -20,6 +20,9 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/services/media_purchase_service.dart';
+import 'package:sunriza26/services/moments_service.dart';
+import 'package:sunriza26/services/circle_service.dart';
+import 'package:sunriza26/screens/circles_screen.dart';
 import 'package:sunriza26/services/timeline_cart.dart';
 import 'package:sunriza26/models/media_models.dart';
 import 'package:sunriza26/widgets/timeline_items_sheet.dart';
@@ -64,6 +67,7 @@ class _Auth extends FirebaseAuthPlatform {
 class _WalletStore extends FirebaseFirestorePlatform {
   final updates = StreamController<Map<String, dynamic>>.broadcast();
   final checkoutEvents = <String, List<Map<String, dynamic>>>{};
+  Stream<DocumentSnapshotPlatform>? membership;
   @override
   FirebaseFirestorePlatform delegateFor({
     required FirebaseApp app,
@@ -91,6 +95,10 @@ class _Wallet extends DocumentReferencePlatform {
     required ListenSource listenSource,
   }) {
     final store = firestore as _WalletStore;
+    if (path.contains('/members/') && store.membership != null) {
+      expect(includeMetadataChanges, isTrue);
+      return store.membership!;
+    }
     final events = store.checkoutEvents[path];
     if (events == null) expect(path, 'users/checkout-buyer');
     final updates = events == null
@@ -118,6 +126,7 @@ class _Offers extends FirebaseFunctionsPlatform {
   final purchases = <String>[];
   final orders = <Map<String, dynamic>>[];
   bool declineNextBasket = false;
+  Future<CircleRow> Function(Map)? circle;
   @override
   FirebaseFunctionsPlatform delegateFor({
     FirebaseApp? app,
@@ -139,7 +148,18 @@ class _TimelineCall extends HttpsCallablePlatform {
   final _Offers backend;
   @override
   Future<dynamic> call([dynamic parameters]) async {
+    if (name == 'ghostCreditOverview') return {'status': 'ready'};
+    if (name == 'circleAction') return backend.circle!(parameters);
+    if (name == 'purchaseMediaWithCredits' &&
+        parameters['paymentMethod'] == 'ghost') {
+      expect(parameters['expectedBuyerId'], 'checkout-buyer');
+      return {'ok': true, 'momentCreated': false, 'momentId': 'circle-moment'};
+    }
     final artist = parameters['avatarId'];
+    if (name == 'verifyMediaCheckoutReturn') {
+      expect(parameters['expectedBuyerId'], 'checkout-buyer');
+      return {'owned': parameters['sessionId'] == 'cs_declined'};
+    }
     if (name == 'getMediaOfferPreview') {
       backend.previewReads++;
       if (backend.preview != null) return backend.preview!.future;
@@ -438,6 +458,225 @@ void main() {
       'MaterialIcons',
     )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   });
+
+  testWidgets('a cached or pending membership cannot replace a live draft', (
+    tester,
+  ) async {
+    auth.currentUser = _Buyer();
+    const path = 'avatars/A/circles/first/members/checkout-buyer';
+    final events = StreamController<DocumentSnapshotPlatform>();
+    wallets.membership = events.stream;
+    addTearDown(() {
+      wallets.membership = null;
+      return events.close();
+    });
+    void emit(String version, {bool cache = false, bool pending = false}) {
+      events.add(
+        DocumentSnapshotPlatform(
+          wallets,
+          path,
+          {'revision': version},
+          InternalSnapshotMetadata(
+            hasPendingWrites: pending,
+            isFromCache: cache,
+          ),
+        ),
+      );
+    }
+
+    final membership = CircleService(
+      'A',
+    ).memberRevisions('first', 'checkout-buyer');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StreamBuilder<String?>(
+            stream: membership,
+            builder: (_, state) =>
+                state.data == 'v1' ? const TextField() : const SizedBox(),
+          ),
+        ),
+      ),
+    );
+    emit('v1', cache: true);
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsNothing);
+    emit('v1');
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'draft');
+    emit('v0', cache: true);
+    emit('v0', pending: true);
+    await tester.pumpAndSettle();
+    expect(find.text('draft'), findsOneWidget);
+    emit('v2');
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsNothing);
+  });
+
+  testWidgets(
+    'Circle delivery and detail retries keep other timelines and the list cursor',
+    (tester) async {
+      auth.currentUser = _Buyer();
+      final pages = <String?>[];
+      var details = 0;
+      final lateDetail = Completer<CircleRow>();
+      const first = {
+        'id': 'first',
+        'title': 'First',
+        'revision': 'v1',
+        'total': 1,
+      };
+      final receipts = <String?>[];
+      void receive() => receipts.add(MomentsService.addedMoment);
+      MomentsService.refreshTicker.addListener(receive);
+      wallets.checkoutEvents['ghostWallets/checkout-buyer/avatars/A'] = [
+        {'balance': 12},
+      ];
+      wallets.checkoutEvents['avatars/A/circles/first/members/checkout-buyer'] =
+          [
+            {'revision': 'v1'},
+          ];
+      addTearDown(() {
+        backend.circle = null;
+        wallets.checkoutEvents.clear();
+        MomentsService.refreshTicker.removeListener(receive);
+      });
+      backend.circle = (args) async {
+        switch (args['action']) {
+          case 'list':
+            pages.add(args['after']);
+            return args['after'] == null
+                ? {
+                    'items': [first],
+                    'after': 'first',
+                  }
+                : {
+                    'items': [
+                      {...first, 'id': 'second', 'title': 'Second'},
+                    ],
+                  };
+          case 'open':
+            return {
+              'index': 0,
+              'next': 0,
+              'total': 1,
+              'position': 0,
+              'type': 'document',
+              'title': 'Sheet',
+              'caption': '',
+              'version': 'v1',
+              'revision': 'v1',
+              'redeemPoints': 5,
+              'documentId': 'item',
+              'mediaId': 'doc',
+              'url': 'https://example.invalid/sheet.pdf',
+              'validForMs': 90000,
+            };
+          case 'detail':
+            expect(args['circleId'], 'first');
+            expect(args['revision'], 'v1');
+            switch (++details) {
+              case 1:
+                throw FirebaseFunctionsException(
+                  code: 'unavailable',
+                  message: 'offline',
+                );
+              case 2:
+                return {...first, 'title': 'Updated'};
+              case 3:
+                return lateDetail.future;
+              default:
+                throw FirebaseFunctionsException(
+                  code: 'permission-denied',
+                  message: 'revoked',
+                );
+            }
+          default:
+            throw StateError('Unexpected action');
+        }
+      };
+      final seller = AvatarTimelineView('A', now: tester.binding.clock.now);
+      final other = AvatarTimelineView('Paged', now: tester.binding.clock.now);
+      final before = seller.load();
+      await before;
+      final firstPage = other.load();
+      final cursor = (await firstPage).next!;
+      final secondPage = other.more(cursor);
+      await secondPage;
+      other.paid = seller.paid = true;
+      other.type = seller.type = AvatarMediaType.audio;
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: const MaterialApp(home: CirclesScreen(avatarId: 'A')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('First'));
+      await tester.pumpAndSettle();
+      expect(find.text('1/1 · Sheet'), findsOneWidget);
+      await tester.tap(find.textContaining(loc.t('circles.redeem')));
+      await tester.pumpAndSettle();
+      expect(receipts, ['circle-moment']);
+      expect(find.text(loc.t('navigation.moments')), findsOneWidget);
+      expect(other.load(), same(firstPage));
+      expect(other.more(cursor), same(secondPage));
+      final refreshed = seller.load();
+      expect(refreshed, isNot(same(before)));
+      await refreshed;
+      expect(backend.reads, ['A', 'Paged', 'Paged', 'A']);
+      for (final view in [seller, other]) {
+        expect(view.paid, isTrue);
+        expect(view.type, AvatarMediaType.audio);
+      }
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('First'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.refresh));
+      await tester.pumpAndSettle();
+      expect(pages, [null]);
+      expect(find.text('Updated'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.expand_more));
+      await tester.pumpAndSettle();
+      expect(pages, [null, 'first']);
+      for (var i = 0; i < 2; i++) {
+        await tester.tap(find.text('Updated'));
+        await tester.pumpAndSettle();
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+      }
+      lateDetail.complete({...first, 'title': 'Outdated'});
+      await tester.pumpAndSettle();
+      expect(details, 4);
+      expect(find.text('Updated'), findsNothing);
+      expect(find.text('Outdated'), findsNothing);
+      expect(find.text('Second'), findsOneWidget);
+      expect(pages, [null, 'first']);
+    },
+  );
+
+  test(
+    'many unrelated purchases leave fresh pages reusable until a global change',
+    () async {
+      final view = AvatarTimelineView(
+        'B',
+        now: () => DateTime.utc(2026, 12, 1),
+      );
+      final original = view.load();
+      await original;
+      for (var i = 0; i < 80; i++) {
+        MomentsService.notifyPurchase('moment-$i', avatarId: 'other-$i');
+      }
+      expect(view.load(), same(original));
+      MomentsService.refreshTicker.value++;
+      final refreshed = view.load();
+      expect(refreshed, isNot(same(original)));
+      await refreshed;
+      MomentsService.notifyPurchase('later', avatarId: 'A');
+      expect(view.load(), same(refreshed));
+      expect(backend.reads, ['B', 'B']);
+    },
+  );
 
   test('a free preview-only song cannot be selected for checkout', () {
     final media = AvatarMedia(
@@ -799,6 +1038,8 @@ void main() {
     'a signed card checkout resolves the verified decline without waiting for a purchased file',
     () async {
       const uid = 'checkout-buyer', session = 'cs_declined';
+      auth.currentUser = _Buyer();
+      addTearDown(() => auth.currentUser = null);
       const decline = {
         'stripeSessionId': session,
         'userId': uid,
@@ -814,6 +1055,7 @@ void main() {
       ];
       addTearDown(() => wallets.checkoutEvents.remove(path));
       final service = MediaPurchaseService();
+      expect(await service.stripeReceipts(uid, 'cs_unrelated').isEmpty, isTrue);
       expect(await service.stripeReceipts(uid, session).single, decline);
       await expectLater(
         service.stripeReceipt(uid, session),
@@ -825,6 +1067,29 @@ void main() {
           ),
         ),
       );
+      final pending = {
+        ...decline,
+        'type': 'media_purchase_duplicate',
+        'status': 'duplicate_refund_pending',
+      };
+      for (final status in ['duplicate_refunded', 'duplicate_review']) {
+        final terminal = {...pending, 'status': status};
+        wallets.checkoutEvents[path] = [pending, pending, terminal];
+        final observed = <Map<String, dynamic>>[];
+        expect(
+          await service
+              .stripeReceipts(uid, session, onPendingRefund: observed.add)
+              .single,
+          terminal,
+        );
+        expect(observed, [pending, pending]);
+        expect(
+          await service
+              .stripeReceipts(uid, session, includePendingRefund: true)
+              .single,
+          pending,
+        );
+      }
     },
   );
 

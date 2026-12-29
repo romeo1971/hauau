@@ -280,6 +280,10 @@ async function checkHandoff() {
   });
   render(-1);
   check(nav.parentNode === document.body && visible(), 'Footer visible while startup still covers Flutter');
+  if(location.hash==='#/creator-landing.html'){
+    check(document.querySelector('#section-start progress')?.getBoundingClientRect().height>0,
+      'Landing editor shows loading progress before the frame is available');
+  }
   document.querySelector('#section-start, #home-start, #avatar-list-start').remove();
   await Promise.resolve();
   check(nav.parentNode === slot && visible() && document.querySelectorAll('nav').length === 1, 'One adopted footer');
@@ -303,6 +307,21 @@ async function checkHandoff() {
   check(!nav.isConnected && !visible(), 'Login or chat removes footer');
   render(2);
   check(slot.firstElementChild === nav && links[2] === nav.children[2], 'Same footer on return');
+  if(['#/creator-landing.html','#/promotion.html'].includes(location.hash)){
+    // On a direct entry there is no Home media element to stack Flutter's
+    // full-size canvas behind the platform view.
+    const view=document.createElement('flutter-view'),pane=document.createElement('flt-glass-pane');
+    const shadow=pane.attachShadow({mode:'open'});
+    shadow.innerHTML='<flt-scene><flt-canvas-container><canvas></canvas></flt-canvas-container><slot></slot></flt-scene>';
+    view.append(pane);document.body.append(view);
+    window.dispatchEvent(new Event('flutter-first-frame'));
+    const frame=document.createElement('iframe'),layer=shadow.querySelector('flt-canvas-container');
+    frame.dataset.hauauOwnerTool='';frame.dataset.hauauOwnerActive='true';
+    frame.src=location.hash.slice(1)+'?ui=app&lang=de';pane.append(frame);
+    check(getComputedStyle(layer).position==='absolute','Active owner page displaced by Flutter canvas');
+    frame.dataset.hauauOwnerActive='false';
+    check(getComputedStyle(layer).position!=='absolute','Hidden owner page changed the other tabs');
+  }
   document.title = 'PASS';
 }
 

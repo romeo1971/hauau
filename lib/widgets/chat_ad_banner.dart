@@ -166,6 +166,7 @@ class _ChatAdBannerState extends State<ChatAdBanner>
     final ad = _creative, ticket = _ticket;
     if (ad == null || ticket == null) return const SizedBox.shrink();
     final brand = ad['brand'] as String?;
+    final clickUrl = ad['clickUrl'] as String?;
     final showCopy =
         brand != null &&
         ad['description'] != ad['headline'] &&
@@ -195,10 +196,12 @@ class _ChatAdBannerState extends State<ChatAdBanner>
               ad['cta'],
             ].whereType<String>().where((s) => s.isNotEmpty).join(' · '),
             child: InkWell(
-              onTap: () => launchUrl(
-                Uri.parse(ad['clickUrl'] as String),
-                mode: LaunchMode.externalApplication,
-              ),
+              onTap: clickUrl == null
+                  ? null
+                  : () => launchUrl(
+                      Uri.parse(clickUrl),
+                      mode: LaunchMode.externalApplication,
+                    ),
               child: Padding(
                 padding: EdgeInsets.symmetric(
                   horizontal: 12,
@@ -239,11 +242,12 @@ class _ChatAdBannerState extends State<ChatAdBanner>
                         ],
                       ),
                     ),
-                    const Icon(
-                      Icons.open_in_new,
-                      size: 13,
-                      color: Color(0xff8ab4f8),
-                    ),
+                    if (clickUrl != null)
+                      const Icon(
+                        Icons.open_in_new,
+                        size: 13,
+                        color: Color(0xff8ab4f8),
+                      ),
                   ],
                 ),
               ),

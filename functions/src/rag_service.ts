@@ -39,6 +39,11 @@ export class RAGService {
     metadata: DocumentMetadata,
     avatarId?: string
   ): Promise<void> {
+    if (userId === 'global' && avatarId == null) {
+      await this.pineconeService.storeDocumentWithIndex(process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data',
+        documentId, content, {...metadata, description: content}, 'global');
+      return;
+    }
     await this.pineconeService.storeDocument(documentId, content, metadata, avatarId ? userId + '_' + avatarId : userId);
   }
 
@@ -69,7 +74,10 @@ export class RAGService {
         this.pineconeService.searchChatContext(request.query, request.userId, request.avatarId, () => { partialMemory = true; }),
         complete(depthPrompt, request.query, 4, 0, AbortSignal.timeout(3500)).catch(() => undefined),
       ]);
-      const assembleContext = (docs: {metadata?: DocumentMetadata}[], personal: boolean) => {
+      const evidence: number[] = [];
+      const labels = new Map<string,string>();
+      const safeLabel = (label:string) => label.length > 255 || /[\\/:?#%\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(label) ? '' : label.trim();
+      const assembleContext = (docs: {metadata?: DocumentMetadata,score?:number}[], personal: boolean) => {
         let ctx = '';
         let len = 0;
         for (const doc of docs) {
@@ -83,6 +91,28 @@ export class RAGService {
           const remaining = maxCtx - len - 3;
           if (remaining <= 0) break;
           const excerpt = text.slice(0, remaining);
+          if (typeof meta.source_id === 'string' && meta.source_id) {
+            // Only name a file in its own user's search. Never return storage paths,
+            // identifiers, global file metadata or headings supplied inside this file.
+            const name = meta.file_name ?? (meta.originalFileName === 'memory_insert' ? '' : meta.originalFileName);
+            const owner = meta.user_id ?? meta.userId;
+            if (personal && (!owner || owner === request.userId) && typeof name === 'string' &&
+                (!meta.avatar_id || meta.avatar_id === request.avatarId)) {
+              const label = safeLabel(name.replace(/^import_[A-Za-z0-9]{20}_/, ''));
+              const key = 'file:' + meta.source_id;
+              if (label && !labels.has(key)) {
+                let display = label;
+                for (let n=2; [...labels.values()].includes(display); n++) display = label + ' (' + n + ')';
+                labels.set(key, display);
+              }
+            }
+          } else {
+            for (const raw of this.extractSources(excerpt)) {
+              const label = safeLabel(raw);
+              if (label) labels.set('legacy:' + label, label);
+            }
+          }
+          if (typeof doc.score==='number' && Number.isFinite(doc.score)) evidence.push(doc.score);
           ctx += `- ${excerpt}\n`;
           len += excerpt.length + 3;
         }
@@ -114,11 +144,10 @@ export class RAGService {
         || '';
       if (!response) throw new Error('No avatar answer');
 
-      // Quellen aus Kontext extrahieren
-      const sources = this.extractSources(context);
+      const sources = [...new Set(labels.values())];
 
-      // Confidence basierend auf Kontext-Länge berechnen
-      const confidence = this.calculateConfidence(context, sources.length);
+      // Similarity of the best included result, not a probability that the answer is true.
+      const confidence = Math.min(1,Math.max(0,...evidence));
 
       return {
         response,
@@ -153,7 +182,8 @@ REGELN:
     const sources: string[] = [];
     const lines = context.split('\n');
 
-    for (const line of lines) {
+    for (const raw of lines) {
+      const line = raw.trimStart().replace(/^-\s+/, '');
       if (line.startsWith('[IMAGE]') || line.startsWith('[VIDEO]') || 
           line.startsWith('[TEXT]') || line.startsWith('[AUDIO]')) {
         const source = line.replace(/^\[.*?\]\s*/, '');
@@ -168,21 +198,7 @@ REGELN:
       }
     }
 
-    return sources;
-  }
-
-  /// Berechnet Confidence-Score
-  private calculateConfidence(context: string, sourceCount: number): number {
-    // Basis-Confidence basierend auf Kontext-Länge
-    let confidence = Math.min(context.length / 1000, 1.0);
-    
-    // Bonus für mehr Quellen
-    confidence += Math.min(sourceCount * 0.1, 0.3);
-    // Bonus, wenn Live-Snippet enthalten ist
-    if (context.includes('[LIVE]')) confidence += 0.1;
-    
-    // Mindest-Confidence
-    return Math.max(confidence, 0.1);
+    return [...new Set(sources)];
   }
 
 

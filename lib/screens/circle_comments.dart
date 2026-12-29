@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
 import '../services/circle_service.dart';
 import '../services/comment_writes.dart';
+import '../services/comment_authors.dart';
 import '../services/comment_names.dart';
 import '../services/account_profile_documents.dart';
 import '../services/owner_start_session.dart';
@@ -19,6 +20,7 @@ class CircleDiscussion {
   final Map<String, dynamic> scope;
   final OwnerLogin? login;
   final writes = CommentWrites();
+  final authors = CommentAuthors();
   TextEditingValue draft = TextEditingValue.empty;
   Future<HttpsCallableResult>? firstPage;
   bool active = true;
@@ -41,6 +43,7 @@ class CircleComments extends StatefulWidget {
 class _CircleCommentsState extends State<CircleComments> {
   late final discussion = widget.discussion;
   late final writes = discussion.writes;
+  late final authors = discussion.authors;
   late final text = TextEditingController.fromValue(discussion.draft);
   final scroll = ScrollController();
   final rows = <Map>[];
@@ -197,20 +200,26 @@ class _CircleCommentsState extends State<CircleComments> {
     final id = row['id'] as String;
     queueName(id, tile);
     final label = names[id];
+    final retired =
+        row['authorDeleted'] == true || label?['authorDeleted'] == true;
     final profiles = AccountProfileDocuments.instance;
     String? name(String key, String own) =>
         label?[own] == true && profiles.confirmed(login!.uid) != null
         ? profiles.commentName(login!.uid)
         : label?[key] as String?;
-    final reply = name('replyToName', 'mentionsMe');
+    final reply = label?['replyToDeleted'] == true
+        ? loc.t('feed.deletedUser')
+        : name('replyToName', 'mentionsMe');
     final mention = row['parentCommentId'] == null || reply == null
         ? ''
         : '@${reply.isEmpty ? loc.t('feed.member') : reply} ';
     return commentTile(
       loc,
       id,
-      name('displayName', 'mine'),
+      retired ? loc.t('feed.deletedUser') : name('displayName', 'mine'),
       mention + (row['text'] ?? ''),
+      retired: retired,
+      adminNote: row['adminNote'] as String?,
     );
   }
 
@@ -226,10 +235,11 @@ class _CircleCommentsState extends State<CircleComments> {
 
   void post() {
     final value = text.text.trim();
-    if (value.isEmpty || !current) return;
+    if (value.isEmpty || !current || !authors.ready) return;
     final item = LocalComment(
       id: FirebaseFirestore.instance.collection('avatars').doc().id,
       text: value,
+      authorAvatarId: authors.selected,
       name: AccountProfileDocuments.instance.commentName(login!.uid),
     );
     text.clear();
@@ -241,9 +251,11 @@ class _CircleCommentsState extends State<CircleComments> {
     LocalizationService loc,
     String id,
     String? name,
-    String value, [
+    String value, {
     LocalComment? local,
-  ]) {
+    bool retired = false,
+    String? adminNote,
+  }) {
     final report = writes.reports[id];
     final status = local?.status;
     final failed = status == CommentStatus.failed;
@@ -258,15 +270,22 @@ class _CircleCommentsState extends State<CircleComments> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(value),
-          if (failed || report == CommentStatus.failed)
+          if (retired && adminNote != null)
+            Text(
+              "${loc.t('feed.adminNote')} · $adminNote",
+              style: Theme.of(context).textTheme.labelMedium,
+            ),
+          if (!retired && (failed || report == CommentStatus.failed))
             Text(loc.t('avatars.details.saveFailed'))
-          else if (reporting || status == CommentStatus.sending)
+          else if (!retired && (reporting || status == CommentStatus.sending))
             Text(loc.t('feed.sending'))
-          else if (reported)
+          else if (!retired && reported)
             Text(loc.t('access.reportSent')),
         ],
       ),
-      trailing: failed
+      trailing: retired
+          ? null
+          : failed
           ? IconButton(
               tooltip: loc.t('campaignShop.retryTranslation'),
               onPressed: () => send(local!),
@@ -296,6 +315,11 @@ class _CircleCommentsState extends State<CircleComments> {
     );
   }
 
+  Future<void> loadAuthors() async {
+    await authors.load(discussion.scope);
+    if (current) setState(() {});
+  }
+
   void changed() {
     if (current) setState(() {});
   }
@@ -308,6 +332,7 @@ class _CircleCommentsState extends State<CircleComments> {
       return;
     }
     writes.addListener(changed);
+    unawaited(loadAuthors());
     subscriptions.add(
       AccountProfileDocuments.instance
           .watch(login!.uid)
@@ -369,7 +394,7 @@ class _CircleCommentsState extends State<CircleComments> {
                       item.id,
                       AccountProfileDocuments.instance.commentName(login!.uid),
                       item.text,
-                      item,
+                      local: item,
                     ),
                   for (final r in rows)
                     Builder(
@@ -386,6 +411,28 @@ class _CircleCommentsState extends State<CircleComments> {
                 ],
               ),
             ),
+            if (authors.failed)
+              TextButton(
+                onPressed: loadAuthors,
+                child: Text(loc.t('campaignShop.retryTranslation')),
+              )
+            else if ((authors.items?.length ?? 0) > 1)
+              DropdownButton<String>(
+                isExpanded: true,
+                value: authors.selected,
+                hint: Text(loc.t('feed.chooseAvatar')),
+                items: [
+                  for (final option in authors.items!)
+                    DropdownMenuItem(
+                      value: option['id'],
+                      child: Text(
+                        option['name']!,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+                onChanged: (id) => setState(() => authors.selected = id),
+              ),
             Row(
               children: [
                 Expanded(
@@ -398,7 +445,9 @@ class _CircleCommentsState extends State<CircleComments> {
                 ValueListenableBuilder(
                   valueListenable: text,
                   builder: (_, value, _) => IconButton(
-                    onPressed: value.text.trim().isEmpty ? null : post,
+                    onPressed: value.text.trim().isEmpty || !authors.ready
+                        ? null
+                        : post,
                     icon: const Icon(Icons.send),
                   ),
                 ),

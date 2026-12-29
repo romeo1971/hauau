@@ -13,6 +13,56 @@ import '../web/web_helpers.dart' as web_helpers;
 typedef PublicAvatarPage = ({List<AvatarData> items, String? next});
 typedef FavoriteLabel = ({bool published, String name});
 
+class PublicAvatarRevision {
+  PublicAvatarRevision(Map<String, dynamic>? marker)
+    : edition = (exists: marker != null, revision: _stamp(marker?['revision'])),
+      previous = _stamp(marker?['previousRevision']),
+      group =
+          marker?['revision'] is Timestamp &&
+              marker?['revision'] == marker?['profileRevision'] &&
+              marker?['profileGroup'] is int
+          ? marker!['profileGroup'] as int
+          : null;
+
+  final ({bool exists, String? revision}) edition;
+  final String? previous;
+  final int? group;
+
+  static String? _stamp(Object? time) =>
+      time is Timestamp ? '${time.seconds}:${time.nanoseconds}' : null;
+
+  // Match profileGroup in publicAvatarDirectory.ts. A collision simply
+  // rechecks both profiles. A gap or a global revision always rechecks.
+  bool affects(PublicAvatarRevision? seen, Iterable<String> ids) {
+    if (seen == null) return true;
+    if (edition == seen.edition) return false;
+    final target = group;
+    if (target == null ||
+        target < 0 ||
+        target > 255 ||
+        previous == null ||
+        previous != seen.edition.revision) {
+      return true;
+    }
+    return ids.any(
+      (id) => id.codeUnits.fold<int>(0, (n, c) => (31 * n + c) & 255) == target,
+    );
+  }
+
+  Map<String, AvatarData> unchangedFavorites(
+    PublicAvatarRevision? seen,
+    Iterable<AvatarData> rows,
+    List<String> requested,
+  ) => {
+    if (edition.revision != null && seen != null)
+      for (final row in rows)
+        if (row.isPublic == true &&
+            requested.contains(row.id) &&
+            !affects(seen, [row.id]))
+          row.id: row,
+  };
+}
+
 class PrivateChatUnavailable implements Exception {
   const PrivateChatUnavailable();
 }
@@ -374,7 +424,7 @@ class PublicAvatarService {
         auth.currentUser?.uid == user.uid &&
         auth.currentUser?.metadata.lastSignInTime == login;
     return PublicAvatarPages(
-      _privateRevisions,
+      () => _privateRevisions(id),
       (_) async {
         if (!_validId(id) || !sameLogin()) {
           return (items: <AvatarData>[], next: null);
@@ -489,7 +539,19 @@ class PublicAvatarService {
       .distinct()
       .map((revision) => revision.$1);
 
-  static Stream<bool> _privateRevisions() => Stream.multi((sink) {
+  static Stream<PublicAvatarRevision> _profileChanges(Iterable<String> ids) {
+    PublicAvatarRevision? seen;
+    return favoriteRevisions.where((event) {
+      final changed = event.affects(seen, ids);
+      seen = event;
+      return changed;
+    });
+  }
+
+  static Stream<bool> _profileRevisions(String id) =>
+      _profileChanges([id]).map((event) => event.edition.exists);
+
+  static Stream<bool> _privateRevisions(String id) => Stream.multi((sink) {
     StreamSubscription<bool>? revisions;
     var generation = 0;
     final connectivity = web_helpers.browserConnectivity.distinct().listen((
@@ -501,7 +563,7 @@ class PublicAvatarService {
         sink.addError(const PrivateChatOffline());
         return;
       }
-      revisions = _revisions().listen(
+      revisions = _profileRevisions(id).listen(
         (value) {
           if (generation == current) sink.add(value);
         },
@@ -526,6 +588,8 @@ class PublicAvatarService {
         ? db.collection('avatars').doc().id
         : null;
     var browser = false;
+    Stream<bool> serverRevisions() =>
+        !memberHome && id != null ? _profileRevisions(id) : _revisions();
     Stream<bool> changes() async* {
       final stream = web_helpers.watchGuestFeed(
         db.app.options.projectId,
@@ -539,7 +603,7 @@ class PublicAvatarService {
         // directory event before loading, even when the SDK is reconnecting.
         yield* Stream<bool>.error(_DirectoryHandoff());
         var waiting = true;
-        yield* _revisions()
+        yield* serverRevisions()
             .map((value) {
               waiting = false;
               return value;
@@ -555,7 +619,7 @@ class PublicAvatarService {
             );
         return;
       }
-      yield* _revisions();
+      yield* serverRevisions();
     }
 
     AvatarData card(Map<String, dynamic> row) {
@@ -618,7 +682,7 @@ class PublicAvatarService {
     PublicDirectoryEmptyHint? emptyHint,
   }) => PublicAvatarPages(
     search == null
-        ? _revisions
+        ? (id == null ? _revisions : () => _profileRevisions(id))
         : () => Future<void>.delayed(
             const Duration(milliseconds: 250),
           ).asStream().asyncExpand((_) => _revisions()),
@@ -668,21 +732,13 @@ class PublicAvatarService {
     );
   }
 
-  static Stream<({bool exists, String? revision})> get favoriteRevisions =>
+  static Stream<PublicAvatarRevision> get favoriteRevisions =>
       Stream.multi((sink) {
         // Flutter can mount the returning list before disposing its old
         // listener. Each subscriber needs the current snapshot in that frame.
         final subscription = _changes
-            .map((doc) {
-              final stamp = doc.data()?['revision'];
-              return (
-                exists: doc.exists,
-                revision: stamp is Timestamp
-                    ? '${stamp.seconds}:${stamp.nanoseconds}'
-                    : null,
-              );
-            })
-            .distinct()
+            .map((doc) => PublicAvatarRevision(doc.data()))
+            .distinct((a, b) => a.edition == b.edition)
             .listen(
               sink.addSync,
               onError: sink.addErrorSync,
@@ -695,6 +751,8 @@ class PublicAvatarService {
     Iterable<String> ids, {
     ({bool exists, String? revision})? directory,
     bool Function()? stillCurrent,
+    Map<String, AvatarData> unchanged = const {},
+    String? priorRevision,
   }) {
     final owner = currentOwnerLogin();
     final session = owner == null
@@ -707,7 +765,24 @@ class PublicAvatarService {
       final cached = session.favoriteProfiles(version);
       if (restoredRevision == version) return cached;
       restoredRevision = version;
-      final missing = ids.where((id) => !cached.containsKey(id)).toList();
+      final retained = <String, dynamic>{};
+      if (priorRevision != null &&
+          priorRevision != version &&
+          unchanged.isNotEmpty) {
+        final previous = session.favoriteProfiles(priorRevision);
+        for (final id in unchanged.keys) {
+          final row = previous[id];
+          if (!cached.containsKey(id) &&
+              row is Map &&
+              row['id'] == id &&
+              row['isPublic'] == true) {
+            retained[id] = row;
+          }
+        }
+      }
+      final missing = ids
+          .where((id) => !cached.containsKey(id) && !unchanged.containsKey(id))
+          .toList();
       final found = web_helpers.favoriteFeedRows(
         session.owner.project,
         session.owner.uid,
@@ -715,16 +790,19 @@ class PublicAvatarService {
         version,
         missing,
       );
-      if (found.isNotEmpty) session.rememberFavoriteProfiles(version, found);
-      return {...cached, ...found};
+      retained.addAll(found);
+      if (retained.isNotEmpty && (stillCurrent?.call() ?? true)) {
+        session.rememberFavoriteProfiles(version, retained);
+      }
+      return {...cached, ...retained};
     }
 
     return PublicAvatarPages(
       () => directory != null
           ? Stream.value(directory.exists)
-          : favoriteRevisions.map((entry) {
-              revision = entry.revision;
-              return entry.exists;
+          : _profileChanges(ids).map((entry) {
+              revision = entry.edition.revision;
+              return entry.edition.exists;
             }),
       (_) async {
         final version = revision;
@@ -743,7 +821,7 @@ class PublicAvatarService {
               ..remove('privateChatUntilMs');
           }
           return row;
-        });
+        }, unchanged: unchanged);
         if (currentOwnerLogin() != owner) {
           return (items: <AvatarData>[], next: null);
         }
@@ -756,13 +834,17 @@ class PublicAvatarService {
         return (items: items, next: null);
       },
       startupPage: () {
-        if (revision == null || session == null || !session.isCurrent) {
+        if (revision == null ||
+            currentOwnerLogin() != owner ||
+            (stillCurrent?.call() == false)) {
           return null;
         }
         final cached = cachedRows(revision!);
         final rows = <AvatarData>[
           for (final id in orderedFavoriteIds(ids))
-            if (cached[id] case final Map<String, dynamic> row
+            if (unchanged[id] case final row?)
+              row
+            else if (cached[id] case final Map<String, dynamic> row
                 when row['id'] == id && row['isPublic'] == true)
               AvatarData.fromMap(row),
         ];
@@ -849,14 +931,21 @@ class PublicAvatarService {
 
   static Future<List<AvatarData>> favoriteProfiles(
     Iterable<String> favorites,
-    Future<Map<String, dynamic>?> Function(String id) lookup,
-  ) async {
+    Future<Map<String, dynamic>?> Function(String id) lookup, {
+    Map<String, AvatarData> unchanged = const {},
+  }) async {
     final ids = orderedFavoriteIds(favorites);
-    final rows = await Future.wait(ids.map(lookup));
-    return rows
-        .whereType<Map<String, dynamic>>()
-        .map(AvatarData.fromMap)
-        .toList();
+    final rows = await Future.wait(
+      ids.map((id) async {
+        if (unchanged[id] case final row?
+            when row.id == id && row.isPublic == true) {
+          return row;
+        }
+        final data = await lookup(id);
+        return data == null ? null : AvatarData.fromMap(data);
+      }),
+    );
+    return rows.whereType<AvatarData>().toList();
   }
 
   static bool _validId(String id) =>
@@ -991,7 +1080,7 @@ class PublicAvatarService {
       throw const PrivateChatUnavailable();
     }
     yield* watchPublicProfile(
-      _revisions(),
+      _profileRevisions(id),
       () async =>
           (await _readPage(id: id, playback: playback)).items.firstOrNull,
       playback: playback,
@@ -1030,7 +1119,13 @@ class PublicAvatarService {
           visible = row != null;
           sink.addSync(row);
         } catch (error, stack) {
-          if (requested == version) sink.addErrorSync(error, stack);
+          if (requested != version) continue;
+          expiry.cancel();
+          if (visible) {
+            visible = false;
+            sink.addSync(null);
+          }
+          sink.addErrorSync(error, stack);
         }
       }
       reading = false;
@@ -1048,7 +1143,17 @@ class PublicAvatarService {
       unawaited(refresh());
     };
     final subscription = revisions.listen(
-      (_) => invalidate(),
+      (_) {
+        // A directory-wide revision may belong to another avatar. Keep the
+        // current playback grant and its original deadline during the check.
+        if (!playback || !visible) {
+          invalidate();
+          return;
+        }
+        ++version;
+        needsRead = true;
+        unawaited(refresh());
+      },
       onError: (Object error, StackTrace stack) {
         expiry.cancel();
         ++version;

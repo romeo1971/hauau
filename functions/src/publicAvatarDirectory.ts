@@ -405,6 +405,14 @@ async function releaseDynamics(before:FirebaseFirestore.DocumentSnapshot,after:F
   }
 }
 
+// The directory marker is publicly readable. Group public profile edits
+// without publishing an avatar id or any details about private profiles.
+function profileGroup(id:string) {
+  let group=0;
+  for(let i=0;i<id.length;i++)group=(31*group+id.charCodeAt(i))&255;
+  return group;
+}
+
 export const notifyPublicAvatarChange = onDocumentWritten({
   document: 'avatars/{avatarId}', region, retry: true,
 }, async event => {
@@ -430,11 +438,18 @@ export const notifyPublicAvatarChange = onDocumentWritten({
   if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged || guestCandidateChanged || nameChanged) {
     const db = admin.firestore();
     const changes = db.doc('publicAvatarDirectory/changes');
-    const revision = {revision:FieldValue.serverTimestamp()};
+    const group = before && after && event.data?.before.get('userId')===event.data?.after.get('userId')
+      ? profileGroup(id) : null;
     await db.runTransaction(async tx => {
-      const stamp = (await tx.get(changes)).get('revision');
+      const current = await tx.get(changes);
+      const stamp = current.get('revision');
+      // Other writers can merge a new global revision into the same marker.
+      // Only a group stamped in this exact commit is specific to one profile.
+      const scoped = stamp && current.get('profileRevision') && stamp.isEqual(current.get('profileRevision'));
+      const revision = {revision:FieldValue.serverTimestamp(),
+        ...(stamp && group!==null && {previousRevision:stamp,profileGroup:group,profileRevision:FieldValue.serverTimestamp()})};
       const update = event.data?.after.updateTime;
-      const covered = update && stamp && (stamp.seconds>update.seconds ||
+      const covered = update && stamp && (!scoped || group===current.get('profileGroup')) && (stamp.seconds>update.seconds ||
         (stamp.seconds===update.seconds && stamp.nanoseconds>=update.nanoseconds));
       if (!nameChanged) {
         if (!covered) tx.set(changes,revision);

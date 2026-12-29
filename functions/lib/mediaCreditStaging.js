@@ -36,6 +36,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.onCreditMediaStageExpired = void 0;
 exports.reserveCreditStage = reserveCreditStage;
 exports.requireCreditStage = requireCreditStage;
+exports.queueDeclinedCartCleanup = queueDeclinedCartCleanup;
 exports.cleanupExpiredCreditStage = cleanupExpiredCreditStage;
 const node_crypto_1 = require("node:crypto");
 const firestore_1 = require("firebase-admin/firestore");
@@ -56,8 +57,21 @@ async function requireCreditStage(tx, receipt, key) {
         throw new functions.https.HttpsError('failed-precondition', 'Credit purchase preparation expired');
     }
 }
+// A rejected cart can have several originals, shared across repeated slots.
+// The immediate cleanup runs after commit. This durable fallback also covers
+// a lost response, storage outage or a concurrent copy finishing afterwards.
+function queueDeclinedCartCleanup(tx, cart, keys) {
+    const expiresAt = firestore_1.Timestamp.fromMillis(Date.now() + 60 * 60000);
+    for (const key of keys) {
+        tx.set(cart.firestore.collection(collection).doc(key), { receipt: cart, declinedCart: true, expiresAt });
+    }
+}
 async function cleanupExpiredCreditStage(stage) {
     const receipt = await stage.get('receipt').get();
+    if (stage.get('declinedCart') && receipt.exists &&
+        (receipt.get('method') !== 'credits' || receipt.get('state') !== 'expired' ||
+            receipt.get('reason') !== 'credit_sale_unavailable'))
+        return;
     if (receipt.get('stagedOrderKey') !== stage.id)
         await (0, mediaMoment_1.releaseCheckoutFiles)(stage.id);
 }

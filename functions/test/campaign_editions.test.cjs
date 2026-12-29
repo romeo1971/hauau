@@ -1,6 +1,6 @@
 const {test,before,after}=require('node:test');
 const assert=require('node:assert/strict');
-const {randomUUID}=require('node:crypto');
+const {createHash,randomUUID}=require('node:crypto');
 const admin=require('firebase-admin');
 const {createOffer,consent,design,isLandingLive}=require('../lib/campaignOffers');
 const {mediaKey}=require('../lib/mediaPricing');
@@ -18,6 +18,456 @@ after(()=>admin.app().delete());
 
 const {notifyCampaignInvitationChange,notifyCampaignConsentChange}=require('../lib/campaignInvitationChanges');
 const campaignChange=(before,after)=>notifyCampaignInvitationChange.run({id:randomUUID(),data:{before,after},params:{campaignId:after.id}});
+
+test('legacy landing translations never contact a provider or write missing texts',async t=>{
+  const {translateLanding}=require('../lib/campaignTranslation');
+  const scope=db.collection('ownerCampaigns').doc(),inputs=['Existing','Missing'];
+  const fetch=t.mock.method(global,'fetch',async()=>{throw Error('Unexpected translation request');});
+  const stored=scope.collection('landingTranslations');
+  await stored.doc('fr-'+createHash('sha256').update(inputs[0]).digest('hex')).set({text:'Existant'});
+  await assert.rejects(translateLanding(scope,'fr',inputs,new Set(inputs)),/Translation unavailable/);
+  assert.deepEqual(await translateLanding(scope,'fr',[inputs[0]],new Set(inputs)),{translations:['Existant']});
+  assert.equal((await stored.get()).size,1);
+  assert.equal(fetch.mock.callCount(),0);
+});
+
+test('expiry proceeds during a refund outage and interrupted refunds rotate back after later payments',async t=>{
+  const {reconcileOffers}=require('../lib/campaignDelivery');
+  const payments=require('../lib/campaignPayments'),cursor=db.doc('maintenanceJobs/promotionRefunds');
+  const ref=db.collection('ownerCampaigns').doc(),prefix='!refund-'+randomUUID();
+  const rows=[0,1,2,3].map(n=>db.doc('promotionPayments/'+prefix+n));
+  await Promise.all(rows.map((row,n)=>row.set({state:'refundPending',intent:'pi_'+n,refundId:'re_'+n,gross:123,sponsor:true})));
+  await ref.set({status:'invited',deadline:Date.now()-1,owners:[]});
+  t.after(()=>Promise.all([ref,...rows,cursor].map(row=>row.delete())));
+  let now=Date.now(),failed=false;
+  const timer=t.mock.method(Date,'now',()=>now);
+  const attempts=[];
+  t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',()=>({refunds:{retrieve:async id=>{
+    const n=Number(id.slice(3));
+    attempts.push(n);
+    if(n===0&&!failed){
+      failed=true;
+      await new Promise((resolve,reject)=>{
+        const timeout=setTimeout(()=>{unsubscribe();reject(Error('expiry blocked'));},5000);
+        const unsubscribe=ref.onSnapshot(snapshot=>{
+          if(snapshot.get('status')==='closed'){clearTimeout(timeout);unsubscribe();resolve();}
+        },reject);
+      });
+      now+=181000;
+      throw Error('offline');
+    }
+    return {id,status:'succeeded',amount:123,payment_intent:'pi_'+n,metadata:{hauauOrder:rows[n].path}};
+  }}}));
+  await reconcileOffers();
+  timer.mock.restore();
+  assert.equal((await ref.get()).get('status'),'closed');
+  assert.equal((await cursor.get()).get('id'),rows[1].id);
+  assert.equal((await rows[0].get()).get('state'),'refundPending');
+  assert.equal((await rows[1].get()).get('state'),'refunded');
+  await payments.reconcilePromotionRefunds();
+  assert.deepEqual(attempts.slice(2,4).sort(),[2,3]);
+  assert.equal(attempts.at(-1),0);
+  assert.equal((await cursor.get()).exists,false);
+  for(const row of rows)assert.equal((await row.get()).get('state'),'refunded');
+});
+
+test('only an unanswered fixed invitation gives its FIFO successor a full day at the exact deadline',async t=>{
+  const {initialSeat,seatsOf,writeSeats}=require('../lib/campaignSeats');
+  const {promotionCheckout,advanceCampaign}=require('../lib/campaignPayments');
+  const {ownerInvitation}=require('../lib/campaignOffers');
+  const stripe=require('./localMediaStripe.cjs').localMediaStripe();
+  t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',stripe.client);
+  t.mock.method(require('../lib/config'),'activeProjectId',()=>'hauau-dev');
+  t.mock.method(require('../lib/campaignOffers'),'currentItems',async()=>[]);
+  const day=86400000,deadline=Date.now()+60000,start=deadline+day;
+  let now=deadline-1000;
+  t.mock.method(Date,'now',()=>now);
+  for(const change of ['none','accept','withdraw','erase']){
+    now=deadline-1000;
+    const ref=db.collection('ownerCampaigns').doc(),owners=[randomUUID(),randomUUID(),randomUUID()];
+    const [fixed,first,second]=owners;
+    const candidates=owners.map((ownerId,n)=>({ownerId,owner:'Test',name:'Test',positions:n?[]:[1]}));
+    await ref.set({page:{title:'Test'},items:[],confirmed:[],signature:'approval',owners,status:'recruiting',paid:true,
+      positioned:true,seatLimit:1,start,deadline,end:start+day,seats:owners.map(initialSeat),candidates,ownerBudget:25000,ownerFee:1900});
+    await db.runTransaction(async tx=>{
+      const c=await tx.get(ref),rows=seatsOf(c);
+      for(const n of [1,2]){
+        rows[n].state='waiting';rows[n].sequence=n;
+        tx.create(ref.collection('consents').doc(owners[n]),{uid:owners[n],signature:'approval'});
+      }
+      writeSeats(tx,c,rows,now,new Set(owners));
+    });
+    const order=db.doc('promotionPayments/'+mediaKey(['owner',ref.id,first]));
+    assert.equal(ownerInvitation(await ref.get(),first).seat.state,'waiting');
+    await assert.rejects(promotionCheckout(first,ref.id,false),/reservierter Platz/);
+    assert.equal((await order.get()).exists,false);
+    if(change==='withdraw')await consent(first,ref.id,'approval','decline');
+    if(change==='accept')await db.runTransaction(async tx=>{
+      const c=await tx.get(ref),rows=seatsOf(c);
+      rows[0].state='waiting';rows[0].sequence=3;
+      writeSeats(tx,c,rows,now,new Set(owners));
+    });
+    if(change==='erase')await db.doc('accountErasures/'+first).set({phase:'done'});
+    now=deadline;
+    const atDeadline=await ref.get();
+    if(change==='none'){
+      assert.deepEqual(ownerInvitation(atDeadline,first).seat,{state:'reserved',until:start,nextRound:false});
+      assert.equal(ownerInvitation(atDeadline,second).seat.state,'waiting');
+      await assert.rejects(promotionCheckout(second,ref.id,false),/reservierter Platz/);
+      now+=10000;
+      await promotionCheckout(first,ref.id,false);
+      assert.equal((await order.get()).get('seatUntil'),start);
+    }else if(change==='erase')await assert.rejects(promotionCheckout(first,ref.id,false),/Booking unavailable/);
+    else await assert.rejects(promotionCheckout(first,ref.id,false),/reservierter Platz/);
+    await advanceCampaign(ref,deadline+15000);
+    const assigned=(await ref.get()).get('seats').filter(row=>row.state==='reserved');
+    assert.deepEqual(assigned.map(row=>[row.uid,row.positions,row.until]),change==='erase'?[]:
+      [[change==='accept'?fixed:change==='withdraw'?second:first,[1],change==='accept'?start-1000:start]]);
+  }
+});
+
+function localSponsorStorage(t){
+  t.mock.method(admin.storage(),'bucket',()=>({name:admin.app().options.storageBucket,
+    file:()=>({getMetadata:async()=>[{generation:'1',size:'15'}]})}));
+}
+async function publishChat(avatar){
+  const uid=avatar.id,document=avatar.collection('documents').doc(),circle=avatar.collection('circles').doc();
+  const url='gs://'+admin.app().options.storageBucket+'/avatars/'+uid+'/documents/'+document.id+'.txt';
+  await document.set({...localSaleRights(uid),id:document.id,url,price:1,originalFileName:'sample.txt'});
+  await declareFixtureMusicRights({sellerId:uid,avatarId:uid,documentId:document.id,mediaType:'document',expectedUrl:url},{kind:'noMusic'});
+  await require('../lib/circles').circleAction.run({auth:{uid,token:{firebase:{sign_in_provider:'password'}}},
+    data:{avatarId:uid,circleId:circle.id,action:'publish',title:'Chat',edit:0,rightsTerms:'circle-post-rights-v1',
+      posts:[{documentId:document.id,type:'document',title:'Sample',points:5,caption:''}]}});
+  return {circle,document};
+}
+
+test('only the accepted sponsor sees active, in either payment order and after a delayed refund',async t=>{
+  localSponsorStorage(t);
+  const stripe=require('./localMediaStripe.cjs').localMediaStripe();
+  t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',()=>stripe.adapter);
+  t.mock.method(require('../lib/config'),'activeProjectId',()=>'hauau-dev');
+  stripe.adapter.refunds.list=async()=>({data:[...stripe.refunds.values()]});
+  const create=stripe.adapter.refunds.create;
+  stripe.adapter.refunds.create=async(data,options)=>{
+    await create(data,options);
+    const saved=stripe.refunds.get(options.idempotencyKey);
+    saved.status='pending';return {...saved};
+  };
+  for(const first of [0,1]){
+    const id=randomUUID(),people=[randomUUID(),randomUUID()],second=1-first;
+    const avatar=db.collection('avatars').doc(),offer=db.doc('chatSponsorships/'+id);
+    await avatar.set({userId:avatar.id,isPublic:false});
+    await db.doc('ownerStorage/'+avatar.id).set({plan:'month',paidUntil:Date.now()+86400000});
+    await offer.set({avatarId:avatar.id,amount:1000,partner:'Demo',limit:100,count:0,status:'offered'});
+    const run=(uid,action,params={})=>promotionAction.run({auth:{uid},data:{action,id,...params}});
+    await assert.rejects(run(people[0],'sponsorCheckout'),/unavailable/);
+    await avatar.update({isPublic:true});
+    await assert.rejects(run(people[0],'sponsorCheckout'),/unavailable/);
+    await publishChat(avatar);
+    const sessions=await Promise.all(people.map(async uid=>{
+      const {url}=await run(uid,'sponsorCheckout');
+      const localId=url.split('/').pop(),sid=localId.replaceAll('-','');
+      stripe.sessions.set(sid,{...stripe.pay(localId),id:sid,mode:'payment',client_reference_id:uid,
+        success_url:'https://hauau-dev.web.app/promotion.html?sponsor='+id,amount_subtotal:1000,automatic_tax:{status:'complete'}});
+      return sid;
+    }));
+    const confirm=(i,sid=sessions[i])=>run(people[i],'confirmReturn',{sponsor:id,sessionId:sid});
+    const details=i=>run(people[i],'sponsorDetails');
+    const foreign='cs_foreign_'+first;
+    stripe.sessions.set(foreign,{...stripe.sessions.get(sessions[first]),id:foreign,success_url:'https://hauau-prod.web.app/promotion.html'});
+    await assert.rejects(confirm(first,foreign));
+    assert.equal((await details(first)).status,'offered');
+    assert.equal((await confirm(first)).state,'paid');
+    assert.equal((await confirm(second)).state,'refundPending');
+    assert.equal((await details(first)).status,'active');
+    assert.equal((await details(second)).paymentState,'refundPending');
+    assert.equal((await details(second)).status,'unavailable');
+    assert.equal((await run(randomUUID(),'sponsorDetails')).count,undefined);
+    await assert.rejects(confirm(second,sessions[first]));
+    await assert.rejects(run(people[first],'confirmReturn',{sponsor:randomUUID(),sessionId:sessions[first]}));
+    const intent=stripe.sessions.get(sessions[second]).payment_intent;
+    stripe.refunds.get('promotion-refund-'+intent).status='succeeded';
+    assert.equal((await confirm(second)).state,'refunded');
+    assert.equal((await details(second)).paymentState,'refunded');
+    const duplicate='cs_extra_'+first;
+    stripe.sessions.set(duplicate,{...stripe.sessions.get(sessions[first]),id:duplicate,payment_intent:'pi_extra_'+first});
+    assert.equal((await confirm(first,duplicate)).state,'refundPending');
+    stripe.refunds.get('promotion-refund-pi_extra_'+first).status='failed';
+    assert.equal((await confirm(first,duplicate)).state,'refundReview');
+    assert.equal((await confirm(first)).state,'paid');
+    assert.equal((await details(first)).status,'active');
+    await offer.update({count:first});
+    await avatar.set({deletionReceipt:'removed'});
+    const payments=require('../lib/campaignPayments');
+    if(first)await payments.retireChatSponsors(avatar.id);
+    else await payments.checkActiveSponsors();
+    await payments.retireChatSponsors(avatar.id);
+    assert.equal((await details(first)).paymentState,first?'refundReview':'refundPending');
+    assert.equal((await offer.get()).get('count'),first);
+    assert.equal((await details(first)).status,'unavailable');
+  }
+  assert.equal(stripe.refunds.size,4);
+  await require('../lib/campaignPayments').reconcilePromotionRefunds();
+  await require('../lib/campaignPayments').reconcilePromotionRefunds();
+  assert.equal(stripe.refunds.size,5,'only the booking with zero impressions gets a full refund');
+});
+
+test('sponsorship paid after the target turned private refunds the original intent only once',async t=>{
+  localSponsorStorage(t);
+  const stripe=require('./localMediaStripe.cjs').localMediaStripe();
+  t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',stripe.client);
+  t.mock.method(require('../lib/config'),'activeProjectId',()=>'hauau-dev');
+  stripe.adapter.refunds.list=async()=>({data:[...stripe.refunds.values()]});
+  const uid=randomUUID(),id=randomUUID(),avatar=db.collection('avatars').doc();
+  await avatar.set({userId:avatar.id,isPublic:true});
+  await db.doc('ownerStorage/'+avatar.id).set({plan:'month',paidUntil:Date.now()+86400000});
+  const offer=db.doc('chatSponsorships/'+id);
+  await publishChat(avatar);
+  await offer.set({avatarId:avatar.id,amount:1000,partner:'Demo',limit:100,count:0,status:'offered'});
+  const {url}=await promotionAction.run({auth:{uid},data:{action:'sponsorCheckout',id}});
+  await avatar.update({isPublic:false});
+  const session={...stripe.pay(url.split('/').pop()),client_reference_id:uid,amount_subtotal:1000,automatic_tax:{status:'complete'}};
+  await settlePromotion(session);await settlePromotion(session);
+  assert.equal((await offer.get()).get('buyer'),undefined);
+  assert.equal(stripe.refunds.size,1);
+  assert.equal([...stripe.refunds.values()][0].payment_intent,session.payment_intent);
+  assert.equal((await db.doc('promotionPayments/'+mediaKey(['sponsor',id,uid])).get()).get('state'),'refunded');
+});
+
+test('sponsor rechecks the Circle, actual chat member and payer erasure at every financial boundary',async t=>{
+  localSponsorStorage(t);
+  const payments=require('../lib/campaignPayments'),stripe=require('./localMediaStripe.cjs').localMediaStripe();
+  t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',stripe.client);
+  t.mock.method(require('../lib/config'),'activeProjectId',()=>'hauau-dev');
+  stripe.adapter.refunds.list=async()=>({data:[...stripe.refunds.values()]});
+  const avatar=db.collection('avatars').doc(),avatarId=avatar.id,adminUid=randomUUID(),fan=randomUUID();
+  const announce=async id=>payments.sponsorOffer(adminUid,{id,avatarId,partner:'Demo'});
+  await avatar.set({userId:avatarId,isPublic:true});
+  await db.doc('ownerStorage/'+avatarId).set({plan:'month',paidUntil:Date.now()+86400000});
+  await assert.rejects(announce(randomUUID()),/public chat/);
+  const {circle,document}=await publishChat(avatar);
+  const ownerJob=db.doc('accountErasures/'+avatarId);
+  await ownerJob.set({phase:'authentication'});
+  await assert.rejects(announce(randomUUID()),/public chat/);
+  await ownerJob.delete();
+  for(const mode of ['circle','erasure','reservation','valid']){
+    const id=randomUUID(),uid=randomUUID(),offer=db.doc('chatSponsorships/'+id);
+    await announce(id);
+    const order=db.doc('promotionPayments/'+mediaKey(['sponsor',id,uid]));
+    const {url}=await payments.promotionCheckout(uid,id,true);
+    const session={...stripe.pay(url.split('/').pop()),client_reference_id:uid,amount_subtotal:(await offer.get()).get('amount'),automatic_tax:{status:'complete'}};
+    if(mode==='circle')await circle.update({active:false});
+    if(mode==='erasure')await db.doc('accountErasures/'+uid).set({phase:'done'});
+    if(mode==='reservation')await db.doc('creditPackageOrders/'+uid).set({deletionUntil:Date.now()+60000});
+    await settlePromotion(session);await settlePromotion(session);
+    if(mode!=='valid'){
+      assert.equal((await order.get()).get('state'),'refunded');
+      assert.equal((await offer.get()).get('buyer'),undefined);
+      await assert.rejects(payments.promotionCheckout(uid,id,true),/unavailable/);
+      await circle.update({active:true});
+      continue;
+    }
+    assert.equal((await order.get()).get('state'),'paid');
+    const show=()=>payments.chatSponsor(fan,{avatarId,action:'sponsor'});
+    assert.deepEqual(await show(),{});
+    const revision=(await circle.get()).get('revision');
+    await db.doc('avatarUserChats/'+fan+'_'+avatarId).set({circleId:circle.id,userId:fan,avatarId});
+    const member=circle.collection('members').doc(fan);
+    await member.set({revision,next:0});assert.deepEqual(await show(),{});
+    await member.update({next:1});
+    const presentation=await show();assert.equal(presentation.id,id);
+    const count=()=>payments.chatSponsor(fan,{...presentation,avatarId,action:'impression'});
+    await db.doc('chatSponsorVisits/'+mediaKey([fan,avatarId])).update({started:Date.now()-2000});
+    await circle.update({active:false});await count();
+    assert.equal((await offer.get()).get('count'),0);
+    assert.equal((await payments.sponsorDetails(uid,id)).status,'paused');
+    await circle.update({active:true});await count();await count();
+    assert.equal((await offer.get()).get('count'),1);
+    await document.update({saleSuspended:true});await payments.retireChatSponsors(avatarId);
+    assert.equal((await offer.get()).get('chatPaused'),true);
+    await document.update({saleSuspended:false});await payments.retireChatSponsors(avatarId);
+    assert.equal((await offer.get()).get('chatPaused'),false);
+    assert.equal((await payments.sponsorDetails(uid,id)).status,'active');
+    await avatar.set({deletionReceipt:'removed'});await payments.retireChatSponsors(avatarId);
+    assert.equal((await order.get()).get('state'),'refundReview');
+  }
+  assert.equal(stripe.refunds.size,3);
+});
+
+test('seat reconciliation never expires a checkout from the other project',async t=>{
+  const {advanceCampaign}=require('../lib/campaignPayments');
+  const stripe=require('./localMediaStripe.cjs').localMediaStripe();
+  t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',stripe.client);
+  let project;
+  t.mock.method(require('../lib/config'),'activeProjectId',()=>project);
+  for(project of ['hauau-dev','hauau-prod'])for(const shared of [false,true]){
+    const uid=randomUUID(),ref=db.collection('ownerCampaigns').doc(),now=Date.now();
+    const order=db.doc('promotionPayments/'+mediaKey(['owner',ref.id,uid]));
+    const otherProject=project==='hauau-prod'?'hauau-dev':'hauau-prod';
+    const base=shared?'https://same.invalid':'https://'+project+'.web.app',other=shared?base:'https://'+otherProject+'.web.app';
+    await ref.set({page:{title:'Test'},items:[],confirmed:[],owners:[uid],signature:'approval',status:'recruiting',paid:true,
+      start:now+172800000,seatLimit:1,seats:[{uid,state:'reserved',sequence:1,until:now-1,nextRound:true}],
+      candidates:[{name:'Test',owner:'Test',ownerId:uid}]});
+    const created=Math.floor(now/1000)-2000;
+    const make=(origin,checkoutProject)=>{
+      const id='cs_'+randomUUID();
+      stripe.sessions.set(id,{id,created,success_url:origin+'/promotion.html',client_reference_id:uid,status:'open',
+        metadata:{orderId:order.id,type:'hauau_promotion',attempt:'0',...(shared&&{checkoutProject})}});
+      return id;
+    };
+    const foreign=make(other,otherProject),local=make(base,project);
+    await order.set({uid,offerId:ref.id,attempt:0,started:created,state:'open',returnBase:base,sessionId:foreign,
+      ...(shared&&{checkoutProject:project})});
+    await assert.rejects(advanceCampaign(ref,now),/Payment unavailable/);
+    assert.equal((await ref.get()).get('seats')[0].state,'reserved');
+    await order.update({sessionId:admin.firestore.FieldValue.delete()});
+    if(shared){
+      await order.update({checkoutProject:admin.firestore.FieldValue.delete()});
+      delete stripe.sessions.get(foreign).metadata.checkoutProject;
+      await assert.rejects(advanceCampaign(ref,now),/Payment unavailable/);
+      const latePayment=()=>settlePromotion({...stripe.sessions.get(foreign),payment_status:'paid',payment_intent:'pi_foreign'});
+      await assert.rejects(latePayment(),/Payment unavailable/);
+      assert.equal(stripe.sessions.get(foreign).status,'open');
+      stripe.sessions.get(foreign).metadata.checkoutProject=otherProject;
+      await order.update({checkoutProject:project});
+      await assert.rejects(latePayment(),/Payment unavailable/);
+      assert.equal((await order.get()).get('state'),'open');
+    }
+    await advanceCampaign(ref,now);
+    assert.equal(stripe.sessions.get(foreign).status,'open');
+    assert.equal(stripe.sessions.get(local).status,'expired');
+  }
+});
+
+test('erased applicants never regain invitation messages through seating, delayed campaign or consent signals',async()=>{
+  const uid=randomUUID(),other=randomUUID(),ref=db.collection('ownerCampaigns').doc(),before=await ref.get();
+  const inbox=db.doc('users/'+uid+'/campaignInvitations/'+ref.id);
+  await db.doc('accountErasures/'+uid).set({phase:'done'});
+  const owner={uid,state:'waiting',sequence:1,until:0,nextRound:true};
+  await ref.set({page:{title:'Test'},items:[],confirmed:[],owners:[uid,other],signature:'approval',status:'invited',paid:true});
+  const legacy=await ref.get();
+  await campaignChange(before,legacy);
+  const consent=ref.collection('consents').doc(uid),old=await consent.get();
+  await consent.set({signature:'approval'});
+  await notifyCampaignConsentChange.run({id:randomUUID(),data:{before:old,after:await consent.get()},params:{campaignId:ref.id,uid}});
+  assert.equal((await inbox.get()).exists,false);
+  await ref.update({status:'recruiting',start:Date.now()+172800000,seatLimit:1,seats:[owner,{...owner,uid:other,sequence:2}],
+    candidates:[uid,other].map(ownerId=>({name:'Test',owner:'Test',ownerId}))});
+  await require('../lib/campaignPayments').advanceCampaign(ref);
+  const updated=await ref.get();
+  assert.deepEqual(updated.get('seats').map(s=>s.state),['expired','reserved']);
+  await campaignChange(legacy,updated);
+  assert.equal((await inbox.get()).exists,false);
+  assert.equal((await db.doc('users/'+other+'/campaignInvitations/'+ref.id).get()).get('state'),'reserved');
+});
+
+test('editorial return separates the original, duplicate, expired and refunded owner receipts',async t=>{
+  const stripe=require('./localMediaStripe.cjs').localMediaStripe();
+  t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',()=>stripe.adapter);
+  t.mock.method(require('../lib/config'),'activeProjectId',()=>'hauau-dev');
+  stripe.adapter.refunds.list=async()=>({data:[...stripe.refunds.values()]});
+  const {expireOffer}=require('../lib/campaignPayments');
+  const uid=randomUUID(),id=randomUUID(),ref=db.doc('ownerCampaigns/'+id);
+  const order=db.doc('promotionPayments/'+mediaKey(['owner',id,uid]));
+  const seed={uid,sponsor:false,offerId:id,budget:25000,fee:1900,state:'open'};
+  await ref.set({signature:'terms',page:{title:'Test'},items:[],paid:true,owners:[uid],
+    confirmed:[],status:'invited',deadline:Date.now()+60000});
+  await ref.collection('consents').doc(uid).set({signature:'terms'});
+  await order.set(seed);
+  function session(owner=uid,payment=order){
+    const sid='cs_test_'+randomUUID().replaceAll('-','');
+    stripe.sessions.set(sid,{id:sid,mode:'payment',currency:'eur',client_reference_id:owner,
+      payment_status:'paid',payment_intent:'pi_'+sid,amount_subtotal:26900,amount_total:32011,automatic_tax:{status:'complete'},
+      metadata:{type:'hauau_promotion',orderId:payment.id},success_url:'https://hauau-dev.web.app/promotion.html?offer='+id});
+    return sid;
+  }
+  const confirm=(sessionId,offer=id,who=uid)=>promotionAction.run({auth:{uid:who},data:{action:'confirmReturn',offer,sessionId}});
+  const card=async(cardCopy=false)=>(await promotionAction.run({auth:{uid},data:{action:'invitations',id,cardCopy}})).items[0];
+  const original=session(),duplicate=session();
+  await assert.rejects(confirm(original,randomUUID()));
+  await assert.rejects(confirm(original,id,randomUUID()));
+  assert.equal((await order.get()).get('state'),'open');
+  assert.deepEqual(await confirm(original),{offerId:id,sessionId:original,state:'paid'});
+  assert.deepEqual(await confirm(duplicate),{offerId:id,sessionId:duplicate,state:'refunded',duplicate:true});
+  assert.equal((await confirm(duplicate)).state,'refunded');
+  assert.equal((await card()).paymentState,'paid');
+  assert.equal(stripe.refunds.size,1);
+  const second=randomUUID(),secondOrder=db.doc('promotionPayments/'+mediaKey(['owner',id,second]));
+  await secondOrder.set({...seed,uid:second});
+  await ref.update({owners:[uid,second]});
+  await ref.collection('consents').doc(second).set({signature:'terms'});
+  const secondSession=session(second,secondOrder);
+  assert.equal((await confirm(secondSession,id,second)).state,'paid');
+  await ref.update({deadline:Date.now()-1});
+  const list=stripe.adapter.refunds.list;
+  stripe.adapter.refunds.list=async()=>{throw Error('offline');};
+  await assert.rejects(expireOffer(ref),/offline/);
+  assert.equal((await card(true)).paymentState,'refundPending');
+  assert.equal((await secondOrder.get()).get('state'),'refundPending');
+  assert.equal((await confirm(original)).state,'refundPending');
+  stripe.adapter.refunds.list=list;
+  await expireOffer(ref);
+  assert.equal((await confirm(original)).state,'refunded');
+  assert.equal((await confirm(secondSession,id,second)).state,'refunded');
+  assert.equal((await card()).paymentState,'refunded');
+  assert.equal((await card(true)).paymentState,'refunded');
+  assert.ok((await db.doc('users/'+uid+'/campaignInvitations/'+id).get()).get('paymentChange'));
+  const late=randomUUID(),lateOrder=db.doc('promotionPayments/'+mediaKey(['owner',id,late]));
+  await lateOrder.set({...seed,uid:late});
+  await ref.update({owners:[uid,second,late]});
+  await db.doc('accountErasures/'+late).set({phase:'complete'});
+  assert.equal((await confirm(session(late,lateOrder),id,late)).state,'refunded');
+  assert.equal((await db.doc('users/'+late+'/campaignInvitations/'+id).get()).exists,false);
+  assert.equal(stripe.refunds.size,4);
+});
+
+test('dashboard cursors traverse creator-only pages, tied dates and independent sponsor pages',async t=>{
+  const uid=randomUUID();
+  t.mock.method(catalog,'campaignRole',async()=> 'principal');
+  const group=db.collection('ownerCampaigns'),pilots=db.collection('chatSponsorships');
+  const refs=[],batch=db.batch(),future=admin.firestore.Timestamp.fromMillis(4200000000000);
+  function seed(ref,data){refs.push(ref);batch.create(ref,data);return ref.id;}
+  t.after(async()=>{const cleanup=db.batch();for(const ref of refs)cleanup.delete(ref);await cleanup.commit();});
+  for(let i=0;i<100;i++)seed(group.doc(),{createdAt:future,pageKind:'creator'});
+  const id=seed(group.doc(),{createdAt:admin.firestore.Timestamp.fromMillis(4100000000000),status:'closed',
+    page:{title:'Old'},items:[],confirmed:[],owners:[uid],
+    deliveryError:'internal diagnostic',metaError:'provider diagnostic'});
+  const sponsorIds=Array.from({length:101},()=>seed(pilots.doc(),{createdAt:future,partner:'Demo',status:'offered',count:0}));
+  await batch.commit();
+  const dashboard=(params={})=>promotionAction.run({auth:{uid},data:{action:'dashboard',...params}});
+  const first=await dashboard();assert.deepEqual(first.campaigns,[]);assert.equal(first.sponsors.length,100);
+  assert.ok(first.next.campaigns&&first.next.sponsors);
+  const second=await dashboard({after:first.next});
+  assert.equal(second.campaigns[0].id,id);
+  assert.deepEqual(second.campaigns[0].errors,['attention','reviewBilling']);
+  assert.deepEqual([...first.sponsors,second.sponsors[0]].map(s=>s.id).sort(),sponsorIds.sort());
+  const only=await dashboard({after:{...first.next,sponsors:null}});
+  assert.deepEqual(only.sponsors,[]);
+  assert.equal((await dashboard({id})).campaigns[0].id,id);
+  await assert.rejects(dashboard({after:{campaigns:randomUUID()}}));
+});
+
+test('candidate ranking keeps names, IDs, free text and media URLs local',async t=>{
+  const suggest=require('../lib/campaignDiscovery').suggestCampaignCandidates;
+  t.mock.method(catalog,'campaignRole',async()=> 'principal');
+  const avatar=db.collection('avatars').doc(),ownerId=randomUUID(),sentinel=randomUUID();
+  await avatar.set({userId:ownerId,isPublic:true,name:sentinel});
+  t.after(()=>avatar.delete());
+  t.mock.method(catalog,'catalogPage',async query=>{
+    assert.equal(query.publicOnly,true);
+    return {items:[{avatarId:avatar.id,ownerId,documentId:randomUUID(),mediaType:'audio',name:sentinel,
+      tags:['jazz','Drum & Bass','R&B','Filmmusik','Afrobeats','Schlager','Punk','Metal',sentinel],category:sentinel,url:'https://example.invalid/'+sentinel}],next:null};
+  });
+  t.mock.method(global,'fetch',async(url,options)=>{
+    assert.equal(url,'https://api.openai.com/v1/chat/completions');
+    for(const text of [sentinel,avatar.id,ownerId])assert.equal(options.body.includes(text),false);
+    const {messages}=JSON.parse(options.body);
+    assert.deepEqual(JSON.parse(messages[1].content),{style:'jazz',records:[{artist:0,n:0,styles:['jazz','schlager','drumandbass','metal','punk','afrobeat','rnb','soundtrack'],type:'audio'}]});
+    return {ok:true,json:async()=>({choices:[{message:{content:JSON.stringify({ranking:[0]})}}]})};
+  });
+  const result=await suggest.run({auth:{uid:randomUUID()},data:{genre:'jazz',kind:'audio',exclude:[]}});
+  assert.equal(result.items[0].name,sentinel);
+});
 
 test('legacy campaign and consent changes invalidate just the authorized owner views, including a missing inbox',async()=>{
   const first=randomUUID(),second=randomUUID(),other=randomUUID();
@@ -100,15 +550,37 @@ test('legacy campaign and consent changes invalidate just the authorized owner v
 
 test('every genre has three validated editions and old custom templates remain usable',async()=>{
   const {genres,presets}=await import('../../web/campaign-templates.js');
-  assert.equal(new Set(presets.map(p=>p.id)).size,18);
+  const {campaignGenres,randomPreset}=require('../lib/campaignSeats');
+  assert.deepEqual(genres.map(g=>g.id),campaignGenres);
+  assert.equal(campaignGenres.length,28);
+  assert.equal(new Set(presets.map(p=>p.id)).size,3*campaignGenres.length);
+  assert.throws(()=>randomPreset('unknown'));
+  assert.throws(()=>design({...presets[0].page,preset:'unknown-sleeve'}));
   for(const genre of genres){
     const entries=presets.filter(p=>p.genre===genre);
     assert.equal(new Set(entries.map(p=>p.format)).size,3);
+    const generated=randomPreset(genre.id);
+    assert.ok(entries.some(p=>p.id===generated));
     for(const p of entries)assert.deepEqual(design(p.page),p.page);
   }
   const legacy={title:'Custom',description:'',color:'#626262',layout:'editorial'};
   assert.deepEqual(design(legacy),legacy);
   assert.throws(()=>design({...legacy,preset:'missing'}));
+});
+
+test('two admins cannot overwrite a template from a stale tab, a lost response replays once',async t=>{
+  t.mock.method(catalog,'campaignRole',async uid=>uid.startsWith('editor')?'admin':'none');
+  const id=randomUUID(),ref=db.collection('campaignTemplates').doc(id);
+  const change=(uid,revision,title)=>promotionAction.run({auth:{uid},data:{action:'saveTemplate',id,revision,
+    page:{title,description:'Test',color:'#ee3388',layout:'grid'}}});
+  await ref.create({page:{title:'legacy'}});
+  const first=await change('editor1',0,'First');
+  assert.equal(first.revision,1);
+  assert.deepEqual(await change('editor1',0,'First'),first);
+  await assert.rejects(change('editor2',0,'Second'),{code:'aborted'});
+  assert.equal((await ref.get()).get('page.title'),'First');
+  assert.equal((await change('editor2',1,'Second')).revision,2);
+  await assert.rejects(change('editor1',0,'First'),{code:'aborted'});
 });
 
 test('master copy saves once per revision and rejects a stale change',async t=>{
@@ -289,16 +761,47 @@ test('curation, actual recipients, 24-hour FIFO replacement, paid lineup and reu
   const application=await submit();assert.deepEqual(await submit(),application);
   await assert.rejects(act('applications',owners[0]));
   assert.ok((await act('applications',adminId)).items.some(i=>i.requestId===application.id));
+  const guard=db.doc('creditPackageOrders/'+owners[0]);
+  await guard.set({deletionUntil:Date.now()+60000});
+  await assert.rejects(submit(),{code:'permission-denied'});
+  assert.equal((await act('applications',adminId)).items.some(i=>i.requestId===application.id),false);
+  assert.equal((await savedMedia(adminId)).items.length,0);
+  await assert.rejects(createOffer(adminId,input),/Owner nicht mehr verfügbar/);
+  await guard.delete();
+  await assert.rejects(act('applyForCampaign',owners[0],{genre:'jazz',item:{...items[0],version:'outdated'}}),{code:'aborted'});
   await assert.rejects(act('withdrawApplication',owners[1],{id:application.id}));
   await act('withdrawApplication',owners[0],{id:application.id});
   assert.equal((await act('myApplications',owners[0])).items[0].state,'withdrawn');
   input.items[0]={...items[0],requestId:application.id};
   await assert.rejects(createOffer(adminId,input),/nicht mehr offen/);
-  await submit();
+  const renewed=await submit();
+  assert.notEqual(renewed.id,application.id);
+  await assert.rejects(act('withdrawApplication',owners[0],{id:application.id}),{code:'aborted'});
+  await assert.rejects(createOffer(adminId,input),/nicht mehr offen/);
+  assert.deepEqual(await submit(),renewed);
+  input.items[0].requestId=renewed.id;
   await createOffer(adminId,input);await createOffer(adminId,input);
   assert.equal((await act('myApplications',owners[0])).items[0].campaignId,id);
+  const audioGroup=Object.keys(require('../lib/mediaPricing').mediaFolders).indexOf('audio');
+  for(const [action,params,fields] of [
+    ['myAvatars',{},['avatarId','owner']],
+    ['myApplications',{},['requestId','genre','state','at','campaignId','name','owner','version']],
+    ['myCampaignMedia',{avatarId:avatarIds[0],cursor:{group:audioGroup}},['avatarId','mediaId','documentId','mediaType','name','version','history']]
+  ]){
+    const full=await act(action,owners[0],params);
+    assert.equal(full.items.length,1);
+    assert.equal(full.items[0].ownerId,owners[0]);
+    const form=await act(action,owners[0],{...params,formCopy:true});
+    assert.deepEqual(form.items,full.items.map(row=>Object.fromEntries(fields.map(key=>[key,row[key]]))));
+    assert.deepEqual(form.next,full.next);
+    assert.equal(form.revision,createHash('sha256').update(JSON.stringify(form.items)).digest('hex'));
+    const known={...params,formCopy:true,knownRevision:form.revision};
+    assert.deepEqual(await act(action,owners[0],known),{...form,items:null});
+    assert.deepEqual(await act(action,owners[0],{...known,knownRevision:'0'.repeat(64)}),form);
+    if(action==='myCampaignMedia')await assert.rejects(act(action,owners[1],known),/Eigener Avatar/);
+  }
   assert.equal((await submit()).state,'invited');
-  assert.equal((await act('applications',adminId)).items.some(i=>i.requestId===application.id),false);
+  assert.equal((await act('applications',adminId)).items.some(i=>i.requestId===renewed.id),false);
   assert.equal((await ref.get()).get('owners').length,6);assert.equal((await savedMedia(adminId)).items.length,0);
   await inviteMore(adminId,{id,items:items.slice(6)});await inviteMore(adminId,{id,items:items.slice(6)});
   assert.equal((await ref.get()).get('owners').length,10);
@@ -384,6 +887,11 @@ test('curation, actual recipients, 24-hour FIFO replacement, paid lineup and reu
   assert.equal(pool.length,7);assert.ok(pool.some(i=>i.ownerId===owners[4]&&i.interested));assert.equal(pool.some(i=>i.ownerId===owners[9]),false);
   const chosen=pool.find(i=>i.ownerId===owners[4]);
   const again={...input,id:randomUUID(),seatLimit:1,items:[chosen],metaBudget:12500};
+  const removing=db.doc('accountErasures/'+owners[4]);
+  await removing.set({phase:'authentication'});
+  assert.equal((await availablePool('all')).items.some(i=>i.ownerId===owners[4]),false);
+  await assert.rejects(createOffer(adminId,again),/Owner nicht mehr verfügbar/);
+  await removing.delete();
   await createOffer(adminId,again);await createOffer(adminId,again);
   await assert.rejects(createOffer(adminId,{...again,id:randomUUID()}));
   assert.equal((await db.doc('ownerCampaigns/'+again.id).get()).get('seats')[0].state,'invited');
@@ -392,7 +900,13 @@ test('curation, actual recipients, 24-hour FIFO replacement, paid lineup and reu
     assert.equal(url,'https://api.openai.com/v1/chat/completions');
     const {messages}=JSON.parse(options.body);
     const {records}=JSON.parse(messages[1].content);
-    assert.ok(records.length>0);assert.ok(records.every(r=>!r.ownerId&&!r.email));
+    assert.ok(records.length>0);
+    for(const row of records){
+      assert.deepEqual(Object.keys(row).sort(),['artist','n','styles','type']);
+      assert.ok(Number.isInteger(row.artist)&&Number.isInteger(row.n));
+      assert.ok(['audio','video','image','document'].includes(row.type));
+      assert.ok(row.styles.every(style=>require('../lib/campaignSeats').campaignGenres.includes(style)));
+    }
     return {ok:true,json:async()=>({choices:[{message:{content:JSON.stringify({ranking:records.map(r=>r.n)})}}]})};
   });
   try{
@@ -405,11 +919,17 @@ test('curation, actual recipients, 24-hour FIFO replacement, paid lineup and reu
   const live=await act('landing');assert.equal(live.items.length,2);assert.ok(live.items.every(i=>i.sellerReady&&!i.ownerId));
   await ref.update({end:Date.now()-1});await job.update({nextAttemptAt:Date.now()});
   await runAdJob(job,()=>assert.fail('Testanzeigen dürfen nicht geschaltet werden'));
+  const finished=await ref.get();
+  assert.equal(finished.get('published'),false);
+  assert.equal(finished.get('status'),'finished');
+  const archived=await participation(finished.get('candidates'));
+  assert.deepEqual(archived.filter(i=>i.history.some(h=>h.title==='Jazzrunde')).map(i=>i.ownerId),owners.slice(2,4));
   await assert.rejects(clip(adminId),/keine Videoanzeige/);
   if(storageHost)assert.equal((await admin.storage().bucket().getFiles({prefix:'campaignAdRenditions/'+id+'/'}))[0].length,0);
 });
 
 test('one invitation and one per-slot checkout cover repeated files in their exact positions',async t=>{
+  t.mock.method(require('../lib/config'),'activeProjectId',()=>'hauau-dev');
   const {paidPromotion}=require('../lib/campaignDelivery');
   const {promotionCheckout}=require('../lib/campaignPayments');
   const {localMediaSeller,localMediaStripe}=require('./localMediaStripe.cjs');
@@ -587,28 +1107,17 @@ test('campaign interview shows up to five approved answers and plays the stored 
   await assert.rejects(act('campaignAnswerAudio',null,{...audio,answerId:'foreign'}));
   const receipt=campaign.collection('consents').doc(uid);
   const translation={language:'fr',texts:['Product?','Product answer']};
-  const originalFetch=global.fetch;
-  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'demo-hauau-campaigns');
-  t.mock.method(admin.app().options.credential,'getAccessToken',async()=>({access_token:'local-test',expires_in:60}));
-  let calls=0;
-  const targets=[];
-  t.mock.method(global,'fetch',async(url,options)=>{
-    if(!String(url).startsWith('https://translation.googleapis.com/'))return originalFetch(url,options);
-    const translated=JSON.parse(options.body);targets.push(translated.targetLanguageCode);
-    assert.deepEqual(translated.contents,translation.texts);calls++;
-    return {ok:true,json:async()=>({translations:[{translatedText:'Produit ?'},{translatedText:'Réponse'}]})};
-  });
-  assert.deepEqual((await act('landingTranslation',null,translation)).translations,['Produit ?','Réponse']);
-  await act('landingTranslation',null,translation);assert.equal(calls,1);
+  const known=['Produit ?','Réponse'];
+  await Promise.all(translation.texts.map((text,i)=>campaign.collection('landingTranslations')
+    .doc('fr-'+createHash('sha256').update(text).digest('hex')).set({text:known[i]})));
+  assert.deepEqual((await act('landingTranslation',null,translation)).translations,known);
   await assert.rejects(act('landingTranslation',null,{language:'fr',texts:['Private']}));
   await receipt.update({includeQuestions:false});
-  await assert.rejects(act('landingTranslation',null,translation));assert.equal(calls,1);
+  await assert.rejects(act('landingTranslation',null,translation),/landing page has changed/);
   assert.deepEqual((await act('landing')).items[0].questions,[]);
   await assert.rejects(act('campaignAnswerAudio',null,audio));
   await receipt.update({includeQuestions:true});
-  for(const [language,expected] of [['zh-Hant','zh-TW'],['zh-Hans','zh-CN'],['ta','ta'],['he','iw']]){
-    await act('landingTranslation',null,{...translation,language});assert.equal(targets.at(-1),expected);
-  }
+
   await answers.doc('product').update({answer:'Edited',revision:2});
   assert.ok(!(await act('landing')).items[0].questions.some(q=>q.id==='product'));
   await assert.rejects(act('campaignAnswerAudio',null,audio));

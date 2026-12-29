@@ -1,14 +1,17 @@
 import * as admin from 'firebase-admin';
 import {HttpsError} from 'firebase-functions/v2/https';
+import {mediaKey} from './mediaPricing';
 import {debitWallet} from './marketWallet';
+import {campaignRole} from './campaignCatalog';
+import {activeAccountOwners} from './stripeAccountOwner';
 import {walletAmount, walletChanges} from './centWallet';
 import {premiumGiftFields, premiumGiftPeriod, premiumGiftUnits} from './premiumGift';
 
 export const walletOperations=['gift','premium','debit','freeze','unfreeze','holdPayout','releasePayout'];
 
-// Called after principal authorization, or directly with project operator IAM.
+// The recipient lookup can outlive the authorization at the callable boundary.
 export async function grantCreditGift(db: FirebaseFirestore.Firestore, auth: admin.auth.Auth, issuer: string, input: {
-  id: unknown; email: unknown; credits: unknown; action?:unknown; reason?:unknown; months?:unknown; weeks?:unknown; days?:unknown;
+  id: unknown; email: unknown; recipientKey?:unknown; credits: unknown; action?:unknown; reason?:unknown; months?:unknown; weeks?:unknown; days?:unknown;
 }) {
   const {id, credits} = input;
   const action=input.action??'gift';
@@ -32,6 +35,7 @@ export async function grantCreditGift(db: FirebaseFirestore.Firestore, auth: adm
 
   const gift = db.collection('adminCreditGifts').doc(id);
   const replay = (doc: FirebaseFirestore.DocumentSnapshot) => {
+    if (input.recipientKey && input.recipientKey!==mediaKey([doc.get('userId'),email])) throw new HttpsError('failed-precondition','recipient-changed');
     if (doc.get('issuer') !== issuer || doc.get('email') !== email || doc.get('credits') !== credits || (doc.get('action')??'gift')!==action || (doc.get('reason')??'')!==reason || premiumGiftUnits.some(key => doc.get(key) !== input[key])) {
       throw new HttpsError('already-exists', 'Diese Buchungsnummer ist bereits vergeben.');
     }
@@ -45,11 +49,22 @@ export async function grantCreditGift(db: FirebaseFirestore.Firestore, auth: adm
     }
     throw error;
   });
+  if(input.recipientKey!==undefined&&input.recipientKey!==mediaKey([recipient.uid,email])){
+    throw new HttpsError('failed-precondition','recipient-changed');
+  }
   if (recipient.disabled && (action==='gift' || premium)) throw new HttpsError('failed-precondition', 'Das Empfängerkonto ist gesperrt.');
   const profile = db.collection('users').doc(recipient.uid);
   return db.runTransaction(async tx => {
     const [prior, account] = await tx.getAll(gift, profile);
+    const active = await activeAccountOwners(db,[issuer,recipient.uid],tx);
+    if (!active.has(issuer) || await campaignRole(issuer,tx)!=='principal') {
+      throw new HttpsError('permission-denied','principal-required');
+    }
     if (prior.exists) return replay(prior);
+    // A pending erasure may still need an existing hold released.
+    if (action!=='unfreeze' && action!=='releasePayout' && !active.has(recipient.uid)) {
+      throw new HttpsError('failed-precondition', 'Das Empfängerkonto wird gelöscht.');
+    }
     if (!account.exists) throw new HttpsError('failed-precondition', 'Das hauau-Profil des Empfängers fehlt.');
     const createdAt = admin.firestore.FieldValue.serverTimestamp();
     if (premium && typeof count === 'number') {

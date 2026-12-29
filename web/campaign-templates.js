@@ -2,14 +2,25 @@ import {paintLook,sceneFor,sceneUrl,analyzeScene,defaultLead,defaultAccent} from
 import {themePreset} from './campaign-themes.js';
 
 // A saved campaign keeps its edition and custom copy for the lifetime of its offer.
-export const genres = [
-  {id:'pop', name:'Pop', photo:0, ink:'#431029', paper:'#fff1e8', accent:'#ff659f', editions:['Pop Panorama','Pink Room','Studio Diary']},
-  {id:'hiphop', name:'Hip-Hop', photo:1, ink:'#321c14', paper:'#f9e5c7', accent:'#ff9a4e', editions:['Block Party','After Hours','Beat Journal']},
-  {id:'electronic', name:'Elektronik', photo:2, ink:'#062a34', paper:'#dff7f4', accent:'#68f0cd', editions:['Signal Field','Night Circuit','Patch Notes']},
-  {id:'rock', name:'Indie & Rock', photo:3, ink:'#29252b', paper:'#f3eddf', accent:'#f08045', editions:['Amplifier','Backstage','Tour Diary']},
-  {id:'jazz', name:'Jazz & Soul', photo:4, ink:'#392319', paper:'#f7ead3', accent:'#eeb659', editions:['Blue Hour','Late Session','Liner Notes']},
-  {id:'classical', name:'Klassik', photo:5, ink:'#302724', paper:'#f7f1e6', accent:'#d9ac75', editions:['Kammermusik','Abendkonzert','Salon Edition']},
+const styles = [
+  {id:'pop', photo:0, ink:'#431029', paper:'#fff1e8', accent:'#ff659f', editions:['Pop Panorama','Pink Room','Studio Diary']},
+  {id:'hiphop', photo:1, ink:'#321c14', paper:'#f9e5c7', accent:'#ff9a4e', editions:['Block Party','After Hours','Beat Journal']},
+  {id:'electronic', photo:2, ink:'#062a34', paper:'#dff7f4', accent:'#68f0cd', editions:['Signal Field','Night Circuit','Patch Notes']},
+  {id:'rock', photo:3, ink:'#29252b', paper:'#f3eddf', accent:'#f08045', editions:['Amplifier','Backstage','Tour Diary']},
+  {id:'jazz', photo:4, ink:'#392319', paper:'#f7ead3', accent:'#eeb659', editions:['Blue Hour','Late Session','Liner Notes']},
+  {id:'classical', photo:5, ink:'#302724', paper:'#f7f1e6', accent:'#d9ac75', editions:['Kammermusik','Abendkonzert','Salon Edition']},
 ];
+// Additional styles reuse existing artwork, but keep their own stable preset IDs.
+const families={
+  schlager:'pop',disco:'pop',dance:'electronic',house:'electronic',techno:'electronic',trance:'electronic',
+  drumandbass:'electronic',metal:'rock',punk:'rock',blues:'jazz',country:'rock',reggae:'jazz',
+  reggaeton:'hiphop',latin:'pop',afrobeat:'hiphop',rnb:'jazz',funk:'jazz',gospel:'jazz',folk:'rock',
+  ambient:'classical',soundtrack:'classical',other:'pop'
+};
+export const genres=[...styles,...Object.entries(families).map(([id,family])=>({
+  ...styles.find(style=>style.id===family),id,family
+}))];
+export const genreName=(id,labels)=>labels['genre.'+id]||id;
 const formats=['sleeve','poster','notes'];
 export const presets=genres.flatMap(genre=>genre.editions.map((name,index)=>({
   id:genre.id+'-'+formats[index], name, genre, format:formats[index],
@@ -71,12 +82,14 @@ const answerPlayback=new WeakMap();
 
 function answerPlayer(row,panel,entry,loadAudio,t){
   const play=element('button','shop-listen'),icon=element('span','shop-listen-icon');
-  play.type='button';icon.setAttribute('aria-hidden','true');play.append(icon);row.append(play);
+  const label=element('span','shop-listen-label');
+  play.type='button';icon.setAttribute('aria-hidden','true');play.append(icon,label);row.append(play);
   let player,pending,expires=0,failed=false;
   function update(){
     const playing=!!player&&!player.paused&&!player.ended;
     const action=failed?t('retryAudio','Aufnahme erneut laden'):playing?t('pauseOriginal','Originalaufnahme pausieren'):t('listenOriginal','Originalaufnahme anhören');
     const question=panel.querySelector('summary strong').textContent;
+    label.textContent=play.disabled?t('audioLoading','Audio lädt …'):failed?action:playing?t('audioPause','Pause'):t('audioPlay','Audio anhören');
     play.dataset.playing=String(playing);play.title=action;play.setAttribute('aria-label',action+' · '+question);
     player?.setAttribute('aria-label',question);
   }
@@ -87,7 +100,7 @@ function answerPlayer(row,panel,entry,loadAudio,t){
     if(player&&!player.paused){player.pause();update();return;}
     if(player&&Date.now()>=expires){player.remove();player=null;}
     edition.querySelectorAll('audio,video').forEach(other=>{if(other!==player)other.pause();});
-    panel.open=true;failed=false;play.disabled=true;play.setAttribute('aria-busy','true');
+    panel.open=true;failed=false;play.disabled=true;play.setAttribute('aria-busy','true');update();
     try{
       if(!player){
         const recording=await loadAudio(entry);
@@ -153,9 +166,10 @@ export function renderQuestions(host,entries=[],loadAudio,labels={}){
     row.append(panel);
     const controls=entry.audio===true&&loadAudio?answerPlayer(row,panel,entry,loadAudio,t):null;
     refreshers.push(()=>{
-      const text=host.translateText||(value=>value);
-      summary.querySelector('strong').textContent=samples?t('sampleQuestion'+(i+1),''):text(entry.question);
-      panel.querySelector('p').textContent=samples?t('sampleAnswer'+(i+1),''):text(entry.answer);
+      if(samples){
+        summary.querySelector('strong').textContent=t('sampleQuestion'+(i+1),'');
+        panel.querySelector('p').textContent=t('sampleAnswer'+(i+1),'');
+      }
       controls?.();
     });
     host.append(row);
@@ -163,13 +177,116 @@ export function renderQuestions(host,entries=[],loadAudio,labels={}){
   host.refreshQuestions();
 }
 
-export function renderEdition(page,items,{preview=false,sampleInterview=false,actions,share,account,initialSlot,places=4,labels={},language,answerAudio,pageKind,creatorName}={}){
+// Keep the live edition (including the owner's preview) underneath the legal text.
+// Only traverse the history entry created by this link, in this document.
+function legalHistoryChanged(event){
+  document.querySelector('dialog.shop-legal-page[open]')?.close();
+  if(!event.state?.shopLegal)return;
+  const link=document.getElementById(event.state.shopLegal);
+  if(link?.matches('.shop-legal a,.campaign-footer a')&&link.getClientRects().length)link.click();
+}
+
+function plainClick(event){
+  return !event.defaultPrevented&&!event.button&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.shiftKey;
+}
+
+function openLegalPage(link,root,t,replace=false){
+  if(!link.id)link.id='legal-'+crypto.randomUUID();
+  if(history.state?.shopLegal!==link.id){
+    const state={...history.state,shopLegal:link.id};
+    if(replace)history.replaceState(state,'');
+    else history.pushState(state,'');
+    window.addEventListener('popstate',legalHistoryChanged);
+  }
+  answerPlayback.delete(root);
+  root.querySelectorAll('audio,video').forEach(player=>player.pause());
+  const dialog=element('dialog','shop-legal-page'),back=element('button','',root.dir==='rtl'?'→':'←');
+  const heading=element('div','shop-legal-heading'),body=element('article');
+  dialog.setAttribute('aria-label',link.textContent);
+  back.type='button';back.autofocus=true;back.setAttribute('aria-label',t('backToPage','Zurück zur Landingpage'));
+  heading.append(back,element('strong','',link.textContent));
+  body.textContent=t('loadingPreview','Vorschau wird geladen …');
+  dialog.append(heading,body);root.append(dialog);
+  function leave(event){
+    event.preventDefault();
+    if(back.disabled)return;
+    back.disabled=true;
+    if(history.state?.shopLegal===link.id)history.back();
+    else dialog.close();
+  }
+  back.onclick=dialog.oncancel=leave;
+  dialog.onclose=()=>dialog.remove();
+  dialog.showModal();
+  // Use the same published documents as the homepage, without booting another app.
+  fetch(link.href).then(async response=>{
+    if(!response.ok)throw Error();
+    const main=new DOMParser().parseFromString(await response.text(),'text/html').querySelector('main');
+    if(!main?.querySelector('h1'))throw Error();
+    if(!dialog.open||!dialog.isConnected)return;
+    body.lang='de';body.dir='ltr';
+    const links=[...link.parentElement.querySelectorAll('a')];
+    for(const a of main.querySelectorAll('a')){
+      a.target='_blank';a.rel='noopener';
+      const next=links.find(other=>other.href===a.href);
+      if(next)a.onclick=event=>{
+        if(!plainClick(event))return;
+        event.preventDefault();
+        dialog.close();openLegalPage(next,root,t,true);
+      };
+    }
+    body.replaceChildren(...main.children);
+  }).catch(()=>{
+    const retry=element('button','',t('retryTranslation','Erneut versuchen'));
+    retry.type='button';retry.onclick=()=>{dialog.close();openLegalPage(link,root,t);};
+    body.replaceChildren(retry);
+  });
+}
+
+export function landingLegalLinks(footer,root,t=(_,fallback)=>fallback,relabel=[]){
+  footer.replaceChildren();
+  for(const [key,name] of [['imprint','Impressum'],['terms','AGB'],['privacy','Datenschutz']]){
+    const a=element('a','',t(key,name));a.href='/'+key+'.html';a.target='_blank';a.rel='noopener';
+    a.onclick=event=>{
+      if(!plainClick(event))return;
+      event.preventDefault();openLegalPage(a,root,t);
+    };
+    footer.append(a);relabel.push(()=>{a.textContent=t(key,name);});
+  }
+}
+
+// Match the last public card in this tab or the checked landing response.
+// The JPEG bytes themselves never authorize the viewer or a sale.
+export function publicPhotos(id,revision,viewer,items=[]){
+  function previewKey(item,full=false){
+    return JSON.stringify([item.avatarId,item.mediaType,item.documentId,item.version,full]);
+  }
+  const scope=revision&&JSON.stringify([id,revision,viewer]);
+  const slots=scope&&items.length<=4?items.map(item=>item?.mediaType==='image'&&item.version?previewKey(item):null):[];
+  const photos=new Map();
+  if(scope)try{
+    const saved=JSON.parse(sessionStorage.getItem('hauau.landingPhotos'));
+    if(saved?.scope===scope&&Array.isArray(saved.images)){
+      for(const [key,file] of saved.images){
+        if(key&&slots.includes(key)&&file?.version&&file.url?.length<=250000&&/^data:image\/(jpeg|webp|png);base64,[A-Za-z0-9+/]+=*$/.test(file.url))photos.set(key,file);
+      }
+    }
+  }catch{/* No matching visual handoff. */}
+  return {scope,photos,slots,previewKey};
+}
+
+export function renderEdition(page,items,{preview=false,sampleInterview=false,actions,share,account,initialSlot,places=4,labels={},language,answerAudio,pageKind,creatorName,retainedPhotos}={}){
   const t=(k,f)=>labels['campaignShop.'+k]||f;
   const preset=findPreset(page.preset);
   const look=page.look||{scene:sceneFor(preset)};
   const root=element('div','music-edition scene-shop');
-  root.classList.toggle('shop-photo-scene',!!look.background||!!look.scene&&look.scene!=='coast');
+  const customScene=!!look.background||pageKind==='creator'&&!!look.landscapeBackground;
+  root.classList.toggle('shop-photo-scene',customScene||!!look.scene&&look.scene!=='coast');
   paintLook(root,look);
+  if(pageKind==='creator'){
+    root.classList.add('creator-page');
+    root.classList.toggle('has-own-scene',customScene);
+    if(customScene)root.style.setProperty('--shop-wide-scene','url("'+sceneUrl(look,true)+'")');
+  }
   if(!look.colors)analyzeScene(sceneUrl(look)).then(colors=>paintLook(root,look,colors)).catch(()=>{});
   const hero=element('header','shop-hero'),brand=element('a','shop-brand');brand.href='/';
   const mark=element('img');mark.src='assets/assets/logo/logo_hauau.png';mark.alt='hauau';brand.append(mark);
@@ -186,11 +303,12 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
     const name=creatorName?.trim();
     byline.textContent=name&&name!=='Avatar'?t('creatorByline','Von {name}').replace('{name}',()=>name):t('creatorPage','Creator-Seite');
   };
-  if(byline){showCreator();copy.append(byline);}
+  if(byline){byline.translate=false;showCreator();copy.append(byline);}
   copy.append(title,element('p','',page.description||t('creatorLine','Direkt vom Creator. Echt. Persönlich. Einzigartig.')));
   hero.append(copy);
   if(account||share||language){
     const controls=element('div','shop-hero-actions');
+    controls.translate=false;
     if(account)controls.append(account);
     if(share)controls.append(share);
     hero.append(controls);
@@ -204,6 +322,7 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
   const slots=[],relabel=[];
   let selectedIndex;
   const translate=language?.text||(value=>value);
+  const fileLabel=item=>pageKind==='creator'&&item?.mediaType==='image'?null:item?.name;
   function select(index){
     if(index!==selectedIndex){answerPlayback.delete(root);selectedIndex=index;}
     slots.forEach((slot,i)=>{
@@ -215,13 +334,18 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
   rows.forEach((item,index)=>{
     const type=item?t(item.mediaType,mediaTypes[item.mediaType]):t('vacant','Freier Platz');
     const tab=element('button','shop-tab'),thumb=element('span','shop-mini');
-    tab.type='button';tab.setAttribute('aria-label',[t('position','Platz')+' '+(index+1),type,item?.name].filter(Boolean).join(' · '));
+    tab.type='button';tab.setAttribute('aria-label',[t('position','Platz')+' '+(index+1),type,fileLabel(item)].filter(Boolean).join(' · '));
     const number=String(index+1).padStart(2,'0');
     tab.append(thumb);rail.append(tab);
     const product=element('div','shop-product'),aside=element('div','shop-aside');
     const frame=element('div','shop-frame'),sleeve=element('div','shop-art');
     const fallback=item?.mediaType==='audio'?'∿':item?.mediaType==='document'?'Aa':number;
-    sleeve.append(element('span','shop-placeholder',fallback));thumb.append(element('span','shop-placeholder',fallback));
+    if(retainedPhotos?.[index]){
+      const img=element('img');img.alt='';img.src=retainedPhotos[index];
+      sleeve.append(img);thumb.append(img.cloneNode(false));
+    }else if(pageKind!=='creator'||(item?item.mediaType!=='image':!retainedPhotos)){
+      sleeve.append(element('span','shop-placeholder',fallback));thumb.append(element('span','shop-placeholder',fallback));
+    }
     const price=element('strong','shop-price'),priceDetail=element('small','shop-price-detail');
     showMediaPrice(price,item,labels,priceDetail);
     const body=element('div','shop-offer'),credit=element('span','shop-credit');
@@ -235,14 +359,20 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
     const reflectedLight=element('span','shop-rim-light');
     reflectedLight.setAttribute('aria-hidden','true');
     frame.append(sleeve,reflectedLight);
-    questions.dataset.draft=String(preview&&!!item);
+    questions.dataset.draft=String(preview&&!!item&&pageKind!=='creator');
     questions.dataset.samples=String(sampleInterview&&!!item);
     const listen=answerAudio?(entry=>answerAudio(item,entry)):undefined;
-    questions.translateText=translate;
     renderQuestions(questions,item?.questions,listen,labels);
-    product.append(frame,price);
+    product.append(frame);
+    if(pageKind==='creator'&&item){
+      const caption=element('p','shop-caption');
+      caption.translate=!!item.caption?.trim();
+      const showCaption=()=>caption.textContent=item.caption?.trim()?translate(item.caption):t(item.mediaType,mediaTypes[item.mediaType])+' · '+t('position','Platz')+' '+(index+1);
+      showCaption();relabel.push(showCaption);product.append(caption);
+    }
+    product.append(price);
     const metadata=element('div','shop-media-meta');
-    if(item?.name)frame.append(element('span','shop-file',item.name));
+    if(fileLabel(item))frame.append(element('span','shop-file',item.name));
     metadata.append(credit);
     if(item){
       const advisory=element('strong','shop-credit');
@@ -268,6 +398,7 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
         const canvas=element('canvas');canvas.width=source.width;canvas.height=source.height;
         canvas.getContext('2d').drawImage(source,0,0);thumb.replaceChildren(canvas);
       }
+      if(pageKind==='creator')tab.dispatchEvent(new Event('artworkready'));
     };
     if(item?.thumbnail){
       const img=element('img');img.alt='';img.referrerPolicy='no-referrer';
@@ -283,13 +414,13 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
           slots[target].tab.click();
           slots[target].product.querySelector('.shop-'+direction).focus({preventScroll:true});
         };
-        const label=()=>arrow.setAttribute('aria-label',[t('position','Platz')+' '+(target+1),rows[target]?.name].filter(Boolean).join(' · '));
+        const label=()=>arrow.setAttribute('aria-label',[t('position','Platz')+' '+(target+1),fileLabel(rows[target])].filter(Boolean).join(' · '));
         label();relabel.push(label);frame.append(arrow);
       }
     }
     relabel.push(()=>{
       const kind=item?t(item.mediaType,mediaTypes[item.mediaType]):t('vacant','Freier Platz');
-      tab.setAttribute('aria-label',[t('position','Platz')+' '+(index+1),kind,item?.name].filter(Boolean).join(' · '));
+      tab.setAttribute('aria-label',[t('position','Platz')+' '+(index+1),kind,fileLabel(item)].filter(Boolean).join(' · '));
       frame.querySelector('.release-cover-link')?.refreshLanguage?.();
       showMediaPrice(price,item,labels,priceDetail);questions.refreshQuestions?.();
     });
@@ -298,9 +429,8 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
   select(rows[initialSlot]?initialSlot:Math.max(0,rows.findIndex(Boolean)));
   rail.style.setProperty('--slot-count',String(Math.max(1,Math.min(4,rows.length))));
   const footer=element('footer','shop-legal');
-  for(const [href,key,name] of [['/#/legal-imprint','imprint','Impressum'],['/#/legal-terms','terms','AGB'],['/#/legal-privacy','privacy','Datenschutz']]){
-    const a=element('a','',t(key,name));a.href=href;a.target='_blank';a.rel='noopener';footer.append(a);relabel.push(()=>{a.textContent=t(key,name);});
-  }
+  footer.translate=false;cart.translate=false;offers.translate=false;
+  landingLegalLinks(footer,root,t,relabel);
   root.refreshLanguage=()=>{
     showCreator();
     const lead=look.lead!=null||oldTitle?translate(first):t('defaultLead',defaultLead);

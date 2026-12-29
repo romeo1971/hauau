@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
+from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,45 @@ class CloudRun(unittest.TestCase):
                 update, = [line for line in calls if "services update " in line]
                 self.assertIn("--no-traffic", update)
                 self.assertIn("--region=europe-west1", update)
+
+
+class LocalDynamics(unittest.TestCase):
+    def test_only_a_current_avatar_receives_a_revocable_link(self):
+        source = (ROOT / 'backend/generate_dynamics_endpoint.py').read_text()
+        tree = ast.parse(source)
+        methods = [m for m in tree.body if isinstance(m, ast.FunctionDef)
+                   and m.name in ('_active_owner', '_publish_idle')]
+        scope = dict(firestore=SimpleNamespace(transactional=lambda fn: fn),
+                     time=time, uuid=uuid, quote=quote, datetime=datetime, timezone=timezone)
+        exec(compile(ast.Module(body=methods, type_ignores=[]), 'local-dynamics', 'exec'), scope)
+        for project in ('hauau-dev', 'hauau-prod'):
+            for mode in ('current', 'replaced', 'erasing', 'reserved'):
+                bucket, db, doc = Mock(), Mock(), Mock()
+                bucket.name = project + '.firebasestorage.app'
+                doc.reference.id = 'avatar'
+                doc.update_time = 1
+                current = doc.reference.get.return_value
+                current.update_time = 2 if mode == 'replaced' else 1
+                current.to_dict.return_value = {'userId': 'owner'}
+                marker = db.collection.return_value.document.return_value.get.return_value
+                marker.exists = mode == 'erasing'
+                marker.to_dict.return_value = {'deletionUntil': time.time()*1000+60000} if mode == 'reserved' else {}
+                blob = bucket.blob.return_value
+                args = (bucket, db, doc, 'basic', {}, 'local.mp4')
+                if mode == 'current':
+                    link = scope['_publish_idle'](*args)
+                    self.assertIn(bucket.name + '/o/avatars%2Favatar%2Fdynamics%2Fbasic%2Fruns%2F', link)
+                    self.assertTrue(link.endswith('&token=' + blob.metadata['firebaseStorageDownloadTokens']))
+                    self.assertEqual(db.transaction.return_value.update.call_args.args[1]['dynamics.basic']['idleVideoUrl'], link)
+                    blob.delete.assert_not_called()
+                else:
+                    with self.assertRaises(RuntimeError):
+                        scope['_publish_idle'](*args)
+                    db.transaction.return_value.update.assert_not_called()
+                    blob.delete.assert_called_once_with(if_generation_match=blob.generation)
+                blob.make_public.assert_not_called()
+                self.assertEqual(blob.upload_from_filename.call_args.kwargs['if_generation_match'], 0)
+        self.assertNotIn('print(json.dumps(result', source)
 
 
 class RuntimeChecks(unittest.IsolatedAsyncioTestCase):

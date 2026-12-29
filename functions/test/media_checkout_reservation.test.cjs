@@ -40,6 +40,23 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
   const complete=session=>handleMediaPurchaseWebhook(session,admin,local.client,account);
   const order=key=>db.collection('mediaCheckoutOrders').doc(key);
   try {
+    await t.test('legacy return proves the buyer before waiting for a receipt',async()=>{
+      const {verifyMediaCheckoutReturn}=require('../lib/mediaCheckout');
+      const b=await buyer(), other=await buyer(), id='cs_older_bound';
+      const check=(uid,expectedBuyerId=uid)=>verifyMediaCheckoutReturn.run({sessionId:id,expectedBuyerId},{auth:{uid,token:{}}});
+      const old=order(mediaKey([randomUUID()]));
+      assert.deepEqual(await check(b.user.id),{owned:false});
+      await old.set({userId:b.user.id,sessionId:id});
+      assert.deepEqual(await check(b.user.id),{owned:true});
+      assert.deepEqual(await check(other.user.id),{owned:false});
+      await assert.rejects(check(other.user.id,b.user.id),e=>e.code==='permission-denied');
+      await old.update({expired:true});
+      assert.deepEqual(await check(b.user.id),{owned:false});
+      await b.user.collection('transactions').doc(id).set({type:'media_payment_declined',userId:b.user.id,stripeSessionId:id});
+      assert.deepEqual(await check(b.user.id),{owned:true});
+      await db.doc('accountErasures/'+b.user.id).set({phase:'done'});
+      assert.deepEqual(await check(b.user.id),{owned:false});
+    });
     await t.test('external original cannot create a payable session or debit credits',async()=>{
       const b=await buyer(),count=local.sessions.size;
       await assert.rejects(b.card(),/Originaldatei/);
@@ -49,6 +66,85 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
     });
     await media.update({url:original});
     await declareFixtureMusicRights({sellerId:seller.id,avatarId:avatar.id,mediaType:'image',documentId:media.id,expectedUrl:original},{kind:'noMusic'});
+    await t.test('legacy card checkout return follows its actual buyer ledger through settlement and replay', {timeout:30000}, async t=>{
+      const {readFileSync}=require('node:fs'), {join}=require('node:path'), vm=require('node:vm');
+      const {verifyMediaCheckoutReturn}=require('../lib/mediaCheckout');
+      // Use a session ID in the form accepted by real return URLs.
+      const sessions=local.adapter.checkout.sessions,create=sessions.create;
+      t.mock.method(sessions,'create',async(params,options)=>{
+        const row=await create(params,options), id=row.id.replaceAll('-','');
+        local.sessions.delete(row.id);
+        local.keys.set(options.idempotencyKey,id);
+        Object.assign(row,{id,url:'https://checkout.invalid/'+id});
+        local.sessions.set(id,row);
+        return {...row};
+      });
+      const b=await buyer(), other=await buyer(), {sessionId:id}=await b.card();
+      const verify=uid=>verifyMediaCheckoutReturn.run({sessionId:id,expectedBuyerId:uid},{auth:{uid,token:{}}});
+      assert.deepEqual(await verify(b.user.id),{owned:true});
+      assert.deepEqual(await verify(other.user.id),{owned:false});
+      const client=readFileSync(join(__dirname,'../../web/promotion-client.js'),'utf8');
+      const watch=client.slice(client.indexOf('export function watchMediaReceipt'),client.indexOf('const previewPort=')).replace('export ','');
+      const page=readFileSync(join(__dirname,'../../web/promotion-page.js'),'utf8').replace(/^import .*$/gm,'');
+      const node=()=>({append(){},replaceChildren(){},addEventListener(){},removeAttribute(){}});
+      const labels=JSON.parse(readFileSync(join(__dirname,'../../assets/lang/de.json'),'utf8'));
+      const listeners=new Set();
+      t.after(()=>{for(const stop of listeners)stop();});
+      async function open(uid){
+        let render;
+        const urls=[],messages=[],window=new EventTarget();
+        window.setTimeout=()=>{};
+        const first=Promise.withResolvers(),confirmed=Promise.withResolvers();
+        const scope={window,URLSearchParams,el:node,node,actionLink:node,status:text=>messages.push(text),
+          app:{},getFirestore:()=>db,doc:(store,...parts)=>store.doc(parts.join('/')),
+          onSnapshot(ref,send){
+            assert.equal(ref.path,'users/'+uid+'/transactions/'+id);
+            const stop=ref.onSnapshot(snapshot=>{
+              send(snapshot);
+              first.resolve(snapshot.exists);
+              if(snapshot.exists)confirmed.resolve(snapshot);
+            },error=>{first.reject(error);confirmed.reject(error);});
+            listeners.add(stop);
+            return ()=>{stop();listeners.delete(stop);};
+          },
+          login:callback=>{render=callback;},watchLogin:callback=>{render=callback;},bindLandingMedia(){},
+          shopProject:'demo',openCart(){},localStorage:{getItem:()=>null},sessionStorage:{getItem:()=>null},
+          preferredLandingLanguage:()=>'de',supportedLandingLocale:()=>null,landingDirection:()=>'ltr',landingCatalog:async()=>labels,
+          location:{search:'?campaign=summer&media_session='+id+'&order=direct',pathname:'/promotion.html'},
+          history:{replaceState:(_,__,url)=>urls.push(url)},
+          document:{body:{classList:{remove(){}}},documentElement:{classList:{contains:()=>false}},querySelector:()=>null,addEventListener(){},querySelectorAll:()=>[],createTextNode:node},
+          call:async()=>({upcoming:true,start:Date.now()+10000,page:{title:'Summer'}})};
+        vm.runInNewContext(watch+'\n'+page,scope);
+        const previous=listeners.size;
+        await render({uid},()=>true);
+        assert.equal(listeners.size,previous+1);
+        return {exists:await first.promise,confirmed:confirmed.promise,urls,messages};
+      }
+      const visitor=await open(other.user.id), pending=await open(b.user.id);
+      assert.equal(visitor.exists,false);
+      assert.equal(pending.exists,false);
+      const paid=local.pay(id);
+      await complete(paid);
+      const ledger=await pending.confirmed;
+      assert.equal(ledger.get('userId'),b.user.id);
+      assert.equal(ledger.get('stripeSessionId'),id);
+      assert.equal(ledger.get('type'),'media_purchase');
+      assert.equal(ledger.get('status'),'completed');
+      assert.deepEqual(pending.urls,['/promotion.html?campaign=summer']);
+      assert.match(pending.messages.at(-1),/Zahlung bestätigt/);
+      assert.deepEqual(await verify(b.user.id),{owned:true});
+      assert.deepEqual(await verify(other.user.id),{owned:false});
+      await complete(paid);
+      const restored=await open(b.user.id);
+      assert.equal(restored.exists,true);
+      assert.deepEqual(restored.urls,pending.urls);
+      assert.deepEqual(visitor.urls,[]);
+      assert.equal((await b.user.collection('transactions').get()).size,1);
+      const moment=await b.user.collection('moments').doc(id).get();
+      assert.equal(moment.get('receiptId'),ledger.get('receiptId'));
+      assert.equal(moment.get('copyPending'),false);
+      assert.equal((await b.credit()).momentId,id);
+    });
     await t.test('two request IDs share one payable session, paid return and original webhook retry',async()=>{
       const b=await buyer(), count=local.sessions.size;
       const guard=db.doc('creditPackageOrders/'+b.user.id);
@@ -188,6 +284,101 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
       await complete(unknown);
       assert.equal((await legacy.user.collection('transactions').doc(unknown.id).get()).get('status'),'duplicate_review');
       assert.equal(local.refunds.size,2);
+      const {reconcileSaleEvent}=require('../lib/mediaSettlementAdjustments');
+      for (const [interim,final] of [['pending','succeeded'],['requires_action','succeeded'],['pending','failed']]) {
+        const late=await incoming(b.user.id);
+        const ledger=b.user.collection('transactions').doc(late.id);
+        const reservation=db.collection('mediaDirectFeeReservations').doc(late.metadata.orderKey);
+        await reservation.create({state:'reserved',account});
+        local.adapter.refunds.create=async (...args)=>{
+          const created=await create(...args);
+          const stored=[...local.refunds.values()].find(r=>r.id===created.id);
+          stored.status=interim;
+          return {...stored};
+        };
+        try {await assert.rejects(complete(late),/Refund pending/);} finally {local.adapter.refunds.create=create;}
+        const saved=[...local.refunds.values()].find(r=>r.metadata.mediaSessionId===late.id);
+        const event={account,type:'refund.updated',data:{object:{...saved}}};
+        assert.equal((await ledger.get()).get('status'),'duplicate_refund_pending');
+        assert.equal((await reservation.get()).get('state'),'reserved');
+        saved.status=final;
+        await reconcileSaleEvent({...event,account:'acct_unrelated'},local.adapter);
+        assert.equal((await ledger.get()).get('status'),'duplicate_refund_pending');
+        await Promise.all([reconcileSaleEvent(event,local.adapter),reconcileSaleEvent(event,local.adapter)]);
+        assert.equal((await ledger.get()).get('status'),final==='succeeded'?'duplicate_refunded':'duplicate_review');
+        assert.equal((await reservation.get()).get('state'),final==='succeeded'?'released':'reserved');
+        assert.equal((await b.user.collection('moments').get()).size,1);
+        assert.deepEqual((await original.ref.get()).data(),originalData);
+      }
+    });
+    await t.test('full direct refund withdraws only the purchased copy, including a lost final response and a legacy library row',async()=>{
+      const {campaignFile}=require('../lib/campaignDownloads');
+      const {libraryRef,libraryClaim,resolveLibraryFile}=require('../lib/libraryDelivery');
+      const {getMediaTimelineOffers}=require('../lib/mediaTimeline');
+      const {recordMomentDownload}=require('../lib/mediaPurchase');
+      const {CRC32C}=require('@google-cloud/storage');
+      const b=await buyer(),uid=b.user.id,first=await b.card(),paid=local.pay(first.sessionId);
+      await complete(paid);
+      const receipt=(await b.user.collection('purchased_media').get()).docs[0];
+      const library=libraryRef(uid,paid.id),moment=b.user.collection('moments').doc(paid.id);
+      const args={index:0,order:library.id},ctx={auth:{uid,token:{}}};
+      const offers=()=>getMediaTimelineOffers.run({avatarId:avatar.id},ctx);
+      const charge=(await seller.collection('sales').doc(paid.id).get()).get('chargeId');
+      const apply=async(i,amount)=>{
+        const id='re_'+first.orderKey+'_'+i;
+        const refund={id,object:'refund',charge,amount,status:'succeeded',currency:'eur',balance_transaction:{
+          id:'txn_'+id,type:'refund',currency:'eur',amount:-amount,fee:0,fee_details:[]}};
+        const client={...local.adapter,refunds:{retrieve:async()=>refund}};
+        const event={id:'evt_'+id,type:'refund.updated',account,data:{object:refund}};
+        await require('../lib/mediaSettlementAdjustments').reconcileSaleEvent(event,client);
+      };
+      assert.equal((await library.get()).get('stagedOrderKey'),first.orderKey);
+      const legacy={stagedOrderKey:admin.firestore.FieldValue.delete()};
+      await library.update({...legacy,maxDownloads:1});
+      await moment.update(legacy);
+      const copy=admin.storage().bucket().file((await library.get()).get('path'));
+      const originalToken=(await copy.getMetadata())[0].metadata.firebaseStorageDownloadTokens;
+      assert.ok(originalToken);
+      const oldLink=()=>fetch('http://'+process.env.FIREBASE_STORAGE_EMULATOR_HOST+'/v0/b/'+copy.bucket.name+
+        '/o/'+encodeURIComponent(copy.name)+'?alt=media&token='+encodeURIComponent(originalToken));
+      assert.ok((await oldLink()).ok);
+      await apply(1,50);
+      await apply(1,50);
+      assert.equal((await offers()).length,0);
+      assert.ok(await libraryClaim(uid,library.id));
+      assert.ok((await copy.getMetadata())[0].metadata.firebaseStorageDownloadTokens===originalToken);
+      const {attempt,recoveryKey}=await campaignFile(uid,{...args,action:'begin'});
+      const chunk={...args,attempt,action:'chunk',offset:0};
+      const crc=new CRC32C();
+      crc.update(Buffer.from((await campaignFile(uid,chunk)).bytes,'base64'));
+      const ack={...args,action:'finish',attempt,crc32c:crc.toString()};
+      assert.ok((await campaignFile(uid,ack)).recoveryKey===recoveryKey);
+      const delivered=(await receipt.ref.get()).data();
+      await apply(2,250);
+      assert.equal((await order(first.orderKey).get()).get('buyerAccessRevoked'),true);
+      assert.equal((await offers()).length,1);
+      const meta=(await copy.getMetadata())[0].metadata;
+      assert.equal(meta.hauauAccessRevoked,'true');
+      const oldResponse=await oldLink();
+      const tokens=String(meta.firebaseStorageDownloadTokens||'').split(',');
+      assert.deepEqual({oldToken:tokens.includes(originalToken),oldUrl:oldResponse.ok},{oldToken:false,oldUrl:false});
+      assert.equal(await libraryClaim(uid,library.id),null);
+      await assert.rejects(campaignFile(uid,ack));
+      await assert.rejects(campaignFile(uid,chunk));
+      await assert.rejects(campaignFile(uid,{...args,action:'begin'}));
+      await assert.rejects(resolveLibraryFile(uid,{id:paid.id,collection:'moments'}),/purchase-revoked/);
+      await assert.rejects(resolveLibraryFile(uid,{id:receipt.id,collection:'purchased_media'}),/purchase-revoked/);
+      await assert.rejects(recordMomentDownload.run({...ref,userId:uid,id:paid.id,collection:'moments'},ctx),{code:'permission-denied'});
+      const again=await b.card();
+      assert.notEqual(again.sessionId,paid.id);
+      await complete(local.pay(again.sessionId));
+      await apply(2,250);
+      await complete(paid);
+      assert.equal((await offers()).length,0);
+      await assert.rejects(b.credit({deliveryOnly:true,receiptId:receipt.id}),{code:'permission-denied'});
+      assert.ok(await libraryClaim(uid,libraryRef(uid,again.sessionId).id));
+      assert.equal((await b.user.collection('purchased_media').get()).size,2);
+      assert.deepEqual((await receipt.ref.get()).data(),delivered);
     });
   } finally {await admin.app().delete();}
 });

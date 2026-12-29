@@ -3,15 +3,14 @@ const prefix='hauau.checkout.preview.';
 const returnKey=scope=>'hauau.checkout.editor.'+scope;
 const editorUrl=()=>location.pathname+location.search+location.hash;
 
-function thumbnail(item,edition){
-  const cover=edition.querySelectorAll('.shop-tab')[item.position-1]?.querySelector('img,canvas');
-  const width=cover?.naturalWidth||cover?.width,height=cover?.naturalHeight||cover?.height;
+export function thumbnail(item,edition,limit=112,cover=edition.querySelectorAll('.shop-tab')[item.position-1]?.querySelector('img,canvas'),format='image/webp'){
+  const width=cover?.naturalWidth??cover?.width,height=cover?.naturalHeight??cover?.height;
   if(width&&height){
     try{
-      const canvas=document.createElement('canvas'),scale=Math.min(1,112/Math.max(width,height));
+      const canvas=document.createElement('canvas'),scale=Math.min(1,limit/Math.max(width,height));
       canvas.width=Math.max(1,Math.round(width*scale));canvas.height=Math.max(1,Math.round(height*scale));
       canvas.getContext('2d').drawImage(cover,0,0,canvas.width,canvas.height);
-      return canvas.toDataURL('image/webp',.8);
+      return canvas.toDataURL(format,.8);
     }catch{/* Cross-origin images may be displayed but cannot be exported. */}
   }
   if(typeof item.thumbnail!=='string'||!item.thumbnail)return undefined;
@@ -22,7 +21,35 @@ function thumbnail(item,edition){
   }catch{/* Thumbnails are optional on the checkout page. */}
 }
 
-export function openPreviewCheckout({scope,items,locale,signedIn,edition,basket,view}){
+// Keep the creator's current document, media and cart alive under the test checkout.
+function showCreatorCheckout(id,edition,title){
+  const dialog=document.createElement('dialog'),frame=document.createElement('iframe');
+  dialog.className='creator-checkout';
+  frame.title=title;frame.dataset.previewCheckout=id;
+  frame.src='/kasse.html?preview='+id;
+  edition.querySelectorAll('audio,video').forEach(player=>player.pause());
+  const entry=history.state?.creatorCheckout===id;
+  if(!entry)history.pushState({...history.state,creatorCheckout:id},'');
+  const returned=()=>{if(history.state?.creatorCheckout!==id)dialog.close();};
+  function leave(event){
+    event.preventDefault();
+    if(dialog.inert)return;
+    dialog.inert=true;
+    if(history.state?.creatorCheckout===id)history.back();else dialog.close();
+  }
+  frame.addEventListener('checkout-return',leave);
+  dialog.oncancel=leave;
+  window.addEventListener('popstate',returned);
+  dialog.onclose=()=>{
+    window.removeEventListener('popstate',returned);
+    dialog.remove();
+    sessionStorage.removeItem(prefix+id);
+  };
+  dialog.append(frame);edition.closest('dialog').append(dialog);dialog.showModal();
+}
+
+export function openPreviewCheckout({scope,items,locale,signedIn,edition,basket,view,creatorTitle}){
+  if(creatorTitle&&edition.closest('dialog').querySelector('.creator-checkout[open]'))return;
   const id=crypto.randomUUID(),returnUrl=editorUrl(),key=returnKey(scope);
   const lines=items.map(item=>{
     const {name,position,cents,currency,creditPriceEurCents}=item;
@@ -31,6 +58,12 @@ export function openPreviewCheckout({scope,items,locale,signedIn,edition,basket,
       result.sellerDisclosure={revision,kind,name,street,postalCode,city,country,email,phone,register};}
     return result;
   });
+  if(creatorTitle){
+    const checkoutId=history.state?.creatorCheckout||id;
+    sessionStorage.setItem(prefix+checkoutId,JSON.stringify({items:lines,locale,signedIn,returnUrl}));
+    showCreatorCheckout(checkoutId,edition,creatorTitle);
+    return;
+  }
   const old=JSON.parse(sessionStorage.getItem(key)||'null');
   const tabs=[...edition.querySelectorAll('.shop-tab')];
   const retry={...view,locale,active:tabs.findIndex(tab=>tab.getAttribute('aria-pressed')==='true'),

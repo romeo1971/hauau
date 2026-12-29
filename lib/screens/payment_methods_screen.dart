@@ -34,6 +34,8 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
   int _read = 0;
   Object? _cardAction;
   int _session = 0;
+  String? _salesOwner;
+  Stream<QuerySnapshot<Map<String, dynamic>>>? _unsettledSales;
 
   @override
   void initState() {
@@ -44,6 +46,9 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
       _cardAction = null;
       _requestId = null;
       _adding = false;
+      _withdrawing = false;
+      _unsettledSales = null;
+      _openingDashboard = false;
       _openedCheckout = false;
       _loadData();
     });
@@ -73,7 +78,11 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
   Future<void> _withdraw(String? pendingId) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (_withdrawing || uid == null) return;
-    bool current() => mounted && uid == FirebaseAuth.instance.currentUser?.uid;
+    final session = _session;
+    bool current() =>
+        mounted &&
+        session == _session &&
+        uid == FirebaseAuth.instance.currentUser?.uid;
     final locale = context.read<LocalizationService>();
     final money = NumberFormat.simpleCurrency(
       locale: locale.activeCode,
@@ -84,7 +93,8 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
       final fn = FirebaseFunctions.instance.httpsCallable('sellerWithdrawal');
       final quote = pendingId == null
           ? Map<String, dynamic>.from(
-              (await fn.call({'action': 'quote'})).data as Map,
+              (await fn.call({'action': 'quote', 'expectedUserId': uid})).data
+                  as Map,
             )
           : <String, dynamic>{'pending': pendingId};
       if (!current()) return;
@@ -93,6 +103,8 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
         String line(String key, num cents) =>
             '${locale.t(key)}  ${money.format(cents / 100)}';
         final lines = [
+          if (quote['destination'] case final String account)
+            '${locale.t('payment.payout')} · …${account.substring(account.length > 8 ? account.length - 8 : 0)}',
           line('wallet.available', quote['gross']),
           line('wallet.fee', quote['fee']),
           line('wallet.net', quote['net']),
@@ -119,7 +131,12 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
         );
         if (ok != true || !current()) return;
       }
-      final result = await fn.call({...quote, 'id': id, 'action': 'confirm'});
+      final result = await fn.call({
+        ...quote,
+        'id': id,
+        'action': 'confirm',
+        'expectedUserId': uid,
+      });
       if (!current()) return;
       _notice(switch (result.data['state']) {
         'sent' => 'wallet.sent',
@@ -145,7 +162,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     } catch (_) {
       if (current()) _notice('wallet.unavailable');
     } finally {
-      if (mounted) setState(() => _withdrawing = false);
+      if (current()) setState(() => _withdrawing = false);
     }
   }
 
@@ -209,13 +226,18 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
   Future<void> _addPaymentMethod() async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (_adding || uid == null) return;
+    final session = _session;
+    bool current() =>
+        mounted &&
+        _session == session &&
+        uid == FirebaseAuth.instance.currentUser?.uid;
     setState(() => _adding = true);
     _requestId ??= FirebaseFirestore.instance.collection('users').doc().id;
     try {
       final checkout = await FirebaseFunctions.instance
           .httpsCallable('createCardSetupCheckout')
-          .call({'requestId': _requestId});
-      if (!mounted || uid != FirebaseAuth.instance.currentUser?.uid) return;
+          .call({'requestId': _requestId, 'expectedUserId': uid});
+      if (!current()) return;
       final url = Uri.parse(checkout.data['url'] as String);
       if (url.scheme != 'https') throw const FormatException();
       _openedCheckout = true;
@@ -226,12 +248,12 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
       );
       if (!opened) throw StateError('Checkout unavailable');
     } catch (_) {
-      if (mounted && uid == FirebaseAuth.instance.currentUser?.uid) {
+      if (current()) {
         _openedCheckout = false;
         _notice('avatars.details.saveFailed');
       }
     } finally {
-      if (mounted && uid == FirebaseAuth.instance.currentUser?.uid) {
+      if (current()) {
         setState(() => _adding = false);
       }
     }
@@ -302,6 +324,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
   bool _openingDashboard = false;
   Future<void> _openStripeDashboard(UserProfile user) async {
     final login = currentOwnerLogin();
+    final session = _session;
     final account = user.stripeConnectAccountId;
     if (_openingDashboard || login == null || login.uid != user.uid) return;
     if (account == null || account.isEmpty) {
@@ -313,7 +336,9 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
       final result = await FirebaseFunctions.instance
           .httpsCallable('createSellerDashboardLink')
           .call({'expectedUserId': login.uid, 'expectedAccountId': account});
-      if (!mounted || currentOwnerLogin() != login) return;
+      if (!mounted || session != _session || currentOwnerLogin() != login) {
+        return;
+      }
       final link = Uri.tryParse(result.data['url'] as String? ?? '');
       if (link == null ||
           link.scheme != 'https' ||
@@ -326,11 +351,13 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
         throw StateError('Dashboard unavailable');
       }
     } catch (_) {
-      if (mounted && currentOwnerLogin() == login) {
+      if (mounted && session == _session && currentOwnerLogin() == login) {
         _notice('training.failed');
       }
     } finally {
-      if (mounted) setState(() => _openingDashboard = false);
+      if (mounted && session == _session) {
+        setState(() => _openingDashboard = false);
+      }
     }
   }
 
@@ -378,7 +405,22 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                   final data = snapshot.data?.data();
                   if (data == null) return const SizedBox.shrink();
                   final user = UserProfile.fromMap({...data, 'uid': uid});
-                  if (!user.isSeller) return const SizedBox.shrink();
+                  if (!user.isSeller) {
+                    if (data['pendingWithdrawal'] == null &&
+                        data['sellerDeclaration'] == null &&
+                        data['stripeConnectStatus'] != 'disabled') {
+                      return const SizedBox.shrink();
+                    }
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (data['pendingWithdrawal'] != null)
+                          _buildWithdrawal(data),
+                        _pendingSales(uid),
+                        _resumeSeller('seller.connect'),
+                      ],
+                    );
+                  }
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 32),
                     child: _buildStripeConnectSection(user, data),
@@ -607,6 +649,85 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
         false;
   }
 
+  Widget _resumeSeller(String action) => TextButton.icon(
+    onPressed: () => Navigator.of(context).pushNamed('/seller-onboarding'),
+    icon: const Icon(Icons.storefront_outlined),
+    label: Text(_label(action)),
+  );
+
+  Widget _pendingSales(String uid) {
+    // Read only outstanding seller positions. Never display a stale legacy
+    // balance as the total of this account's pending Stripe transfers.
+    if (_salesOwner != uid) {
+      _unsettledSales = null;
+      _salesOwner = uid;
+    }
+    _unsettledSales ??= FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .collection('sales')
+        .where('transferStatus', whereIn: ['pending', 'review'])
+        .limit(51)
+        .snapshots(includeMetadataChanges: true);
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      key: ValueKey((uid, _session)),
+      stream: _unsettledSales,
+      builder: (context, snapshot) {
+        final rows = snapshot.data;
+        final sales = rows?.docs;
+        var amount = '…';
+        if (snapshot.hasError) {
+          amount = _label('payment.review');
+        } else if (rows != null &&
+            !rows.metadata.isFromCache &&
+            sales != null) {
+          if (sales.length > 50) {
+            amount = '50+';
+          } else if (sales.any(
+            (s) =>
+                s.data()['transferStatus'] == 'review' ||
+                s.data()['netCents'] is! num,
+          )) {
+            amount = _label('payment.review');
+          } else {
+            final cents = sales.fold<num>(0, (n, s) {
+              final data = s.data();
+              final due =
+                  (data['netCents'] as num) -
+                  ((data['transferredCents'] as num?) ?? 0);
+              return n + (due > 0 ? due : 0);
+            });
+            amount = NumberFormat.simpleCurrency(
+              locale: context.read<LocalizationService>().activeCode,
+              name: 'EUR',
+            ).format(cents / 100);
+          }
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              _label('seller.pendingTransfers'),
+              style: const TextStyle(color: Colors.white70, fontSize: 12),
+            ),
+            Text(
+              amount,
+              style: const TextStyle(
+                color: Colors.orange,
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(context).pushNamed('/seller-sales'),
+              child: Text(_label('wallet.mySales')),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   Widget _buildStripeConnectSection(
     UserProfile user,
     Map<String, dynamic> wallet,
@@ -658,14 +779,17 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '${_label('mediaTariff.status')}: ${_getConnectStatusLabel(user.stripeConnectStatus)}',
+                          wallet['sellerDisconnecting'] == true
+                              ? _label('seller.disconnecting')
+                              : '${_label('mediaTariff.status')}: ${_getConnectStatusLabel(user.stripeConnectStatus)}',
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 16,
                             fontWeight: FontWeight.w500,
                           ),
                         ),
-                        if (user.payoutsEnabled)
+                        if (user.payoutsEnabled &&
+                            wallet['sellerDisconnecting'] != true)
                           Text(
                             '${_label('payment.enabled')} ✓',
                             style: TextStyle(
@@ -686,27 +810,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                 spacing: 12,
                 runSpacing: 8,
                 children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _label('payment.pending'),
-                        style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.6),
-                          fontSize: 12,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '${user.pendingEarnings.toStringAsFixed(2)} €',
-                        style: const TextStyle(
-                          color: Colors.orange,
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
+                  _pendingSales(user.uid),
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -732,10 +836,14 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
               ),
               const SizedBox(height: 16),
 
+              if (sellerConnectionLabels(wallet)['sellerAction']
+                  case final String action)
+                _resumeSeller(action),
               _buildWithdrawal(wallet),
               // Dashboard öffnen
               ElevatedButton.icon(
-                onPressed: _openingDashboard
+                onPressed:
+                    _openingDashboard || wallet['sellerDisconnecting'] == true
                     ? null
                     : () => _openStripeDashboard(user),
                 icon: const Icon(Icons.dashboard),
@@ -760,6 +868,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     final available = (wallet['redeemableCredits'] as num?)?.toInt() ?? 0;
     final pending = wallet['pendingWithdrawal'] as String?;
     final held =
+        wallet['sellerDisconnecting'] == true ||
         wallet['creditsFrozen'] == true ||
         wallet['payoutsFrozen'] == true ||
         (wallet['sellerDebtCents'] ?? 0) > 0;

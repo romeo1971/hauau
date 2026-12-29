@@ -406,11 +406,16 @@ class HauauApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final initialCode = _deviceLanguage;
+    final landingSignIn = kIsWeb && Uri.base.path == '/landing-sign-in.html';
+    final language = landingSignIn ? Uri.base.queryParameters['lang'] : null;
+    final initialCode =
+        _supportedLocales.any((locale) => locale.toLanguageTag() == language)
+        ? language!
+        : _deviceLanguage;
     final Widget app = Consumer<LanguageService>(
       builder: (context, langSvc, _) {
         Locale? forced;
-        final lc = langSvc.languageCode;
+        final lc = landingSignIn ? initialCode : langSvc.languageCode;
         if (lc != null && lc.isNotEmpty) {
           if (lc == 'zh-Hans') {
             forced = const Locale.fromSubtags(
@@ -625,13 +630,25 @@ class HauauApp extends StatelessWidget {
           builder: (context, child) {
             return ResponsiveContentWrapper(child: child ?? const SizedBox());
           },
-          home: kIsWeb && Uri.base.path == '/owner-menu.html'
+          home: landingSignIn
+              ? context.watch<LocalizationService>().canDisplay(desiredCode)
+                    ? const PasswordGate(
+                        child: Scaffold(
+                          body: AuthScreen(
+                            fromFeed: true,
+                            showForm: true,
+                            onClose: web.closeLandingSignIn,
+                          ),
+                        ),
+                      )
+                    : const ColoredBox(color: Colors.black)
+              : kIsWeb && Uri.base.path == '/owner-menu.html'
               ? StreamBuilder<User?>(
                   stream: FirebaseAuth.instance.authStateChanges(),
                   initialData: FirebaseAuth.instance.currentUser,
                   builder: (context, account) =>
                       account.data == null ||
-                          !context.watch<LocalizationService>().hasLoaded(
+                          !context.watch<LocalizationService>().canDisplay(
                             desiredCode,
                           )
                       ? const ColoredBox(color: Colors.black)

@@ -42,6 +42,7 @@ const https_1 = require("firebase-functions/v2/https");
 const scheduler_1 = require("firebase-functions/v2/scheduler");
 const campaignCatalog_1 = require("./campaignCatalog");
 const avatarPublication_1 = require("./avatarPublication");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const mediaPricing_1 = require("./mediaPricing");
 const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const mediaMoment_1 = require("./mediaMoment");
@@ -50,6 +51,7 @@ const ghostMedia_1 = require("./ghostMedia");
 const libraryDelivery_1 = require("./libraryDelivery");
 const ghostWallet_1 = require("./ghostWallet");
 const invoiceBasis_1 = require("./invoiceBasis");
+const mediaBuyerAccess_1 = require("./mediaBuyerAccess");
 const db = () => admin.firestore();
 const config = () => db().doc('campaignSettings/ghostAvatar');
 const labels = () => db().collection('ghostSubmissions');
@@ -238,7 +240,7 @@ async function editionAdvisory(tx, r) {
     const { avatarId, mediaType, documentId } = r.input;
     const original = await tx.get(db().collection('avatars').doc(avatarId).collection(mediaPricing_1.mediaFolders[mediaType]).doc(documentId));
     if (original.exists && (0, mediaPricing_1.sourceVersion)({ key: (0, mediaPricing_1.mediaKey)([avatarId, mediaType, documentId]), sellerId: r.sellerId,
-        mediaUrl: original.get('url'), sourceCreatedAt: original.createTime }) === r.version)
+        mediaUrl: (0, mediaPricing_1.identityUrl)(original.data()), sourceCreatedAt: original.createTime }) === r.version)
         return original.get('explicitContent') === true;
     return r.explicitContent === true;
 }
@@ -263,6 +265,8 @@ async function catalog(d, uid) {
             if (!r || r.state !== 'active')
                 continue;
             const holder = uid ? await tx.get(labels().doc(item.id).collection('holders').doc(uid)) : null;
+            if ((holder === null || holder === void 0 ? void 0 : holder.exists) && await (0, mediaBuyerAccess_1.ghostAccessRevoked)(tx, uid, holder.data()))
+                continue;
             let cashCents = r.cashCents, explicitContent, creditEligible = r.creditEligible;
             if (!revealed && !(holder === null || holder === void 0 ? void 0 : holder.exists)) {
                 try {
@@ -318,8 +322,12 @@ async function redeemWhiteLabel(uid, d) {
     return (0, mediaPricing_1.runMediaTransaction)(db(), async (tx) => {
         const holder = row.collection('holders').doc(uid);
         const existing = await tx.get(holder);
+        if (existing.exists && await (0, mediaBuyerAccess_1.ghostAccessRevoked)(tx, uid, existing.data()))
+            throw unavailable();
         if (existing.exists)
             return { page: (0, libraryDelivery_1.libraryPage)(library.id), created: false, ...(existing.get('paymentMethod') !== 'stripe' && { amount: 0 }) };
+        if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+            throw unavailable();
         const job = queue().doc(row.id);
         const [saved, listing, profile, reveal] = await tx.getAll(row, listings().doc(row.id), buyer, job);
         const r = saved.data(), now = Date.now();
@@ -369,13 +377,18 @@ async function revealGhostLabels() {
                 if (!r || r.releaseAt > Date.now() || !h.exists || h.get('revealed'))
                     return;
                 const uid = holder.id, receiptId = h.get('receiptId'), buyer = db().collection('users').doc(uid);
-                const moment = await tx.get(buyer.collection('moments').doc(receiptId));
+                if (await (0, mediaBuyerAccess_1.ghostAccessRevoked)(tx, uid, h.data())) {
+                    tx.update(holder.ref, { revealed: true, withheldAfterRefund: true });
+                    return;
+                }
+                const [moment, erasure] = await tx.getAll(buyer.collection('moments').doc(receiptId), db().collection('accountErasures').doc(uid));
                 const explicitContent = await editionAdvisory(tx, r);
                 const official = (0, libraryDelivery_1.libraryRef)(uid, 'official_' + receiptId), file = r.assets.official;
                 const name = r.artist + ' – ' + r.title, page = (0, libraryDelivery_1.libraryPage)(official.id);
-                tx.create(official, { ...file, uid, momentId: 'official_' + receiptId, basis: 'ghost_official', ...(h.get('musicLicense') && { musicLicense: h.get('musicLicense'), saleId: h.get('saleId') }),
+                tx.create(official, { ...file, uid, momentId: 'official_' + receiptId, basis: 'ghost_official', ...(h.get('chargeId') && { chargeId: h.get('chargeId') }), ...(h.get('musicLicense') && { musicLicense: h.get('musicLicense'), saleId: h.get('saleId') }),
                     name: name.replace(/[\\/\r\n]/g, '_') + '.' + file.extension, priorCount: 0, maxDownloads: 5 });
-                tx.create(buyer.collection('ghostReveals').doc(row.id), { artist: r.artist, title: r.title, releaseAt: r.releaseAt, name: (0, exports.neutralName)(row.id), officialPage: page, explicitContent });
+                if (!erasure.exists)
+                    tx.create(buyer.collection('ghostReveals').doc(row.id), { artist: r.artist, title: r.title, releaseAt: r.releaseAt, name: (0, exports.neutralName)(row.id), officialPage: page, explicitContent });
                 if (moment.exists)
                     tx.update(moment.ref, { originalFileName: name, officialPage: page, explicitContent });
                 tx.update(holder.ref, { revealed: true });

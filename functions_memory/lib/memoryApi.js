@@ -6,40 +6,38 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.avatarMemoryInsertV2 = void 0;
 const https_1 = require("firebase-functions/v2/https");
 const node_fetch_1 = __importDefault(require("node-fetch"));
-// Chunking-Funktion (portiert aus Python-Backend)
-function chunkText(text, targetTokens = 900, overlap = 100, minChunkTokens = 630) {
+// Legacy artifact only. The package entry point does not register this handler.
+function chunkText(text, targetTokens = 900, overlap = 100, minChunkTokens = Math.min(630, targetTokens)) {
     text = (text || '').trim();
     if (!text)
         return [];
     // Naive Split (~4 Zeichen pro Token)
     const approxChars = Math.max(targetTokens * 4, 2000);
-    const chunks = [];
-    let start = 0;
-    let idx = 0;
-    while (start < text.length) {
-        const end = Math.min(text.length, start + approxChars);
-        const chunk = text.substring(start, end);
-        chunks.push({ index: idx, text: chunk });
-        start = end - Math.min(overlap * 4, end);
-        idx++;
+    const step = approxChars - overlap * 4;
+    if (!Number.isSafeInteger(step) || step <= 0) throw Error('Invalid overlap');
+    const chunks = [], starts = [], ends = [];
+    let count = 0, offset = 0;
+    for (const point of text) {
+        if (count % step === 0) starts.push(offset);
+        offset += point.length;
+        if (++count >= approxChars && (count - approxChars) % step === 0) ends.push(offset);
     }
-    // Merge zu kleine letzte Chunks
-    const approxTokens = (s) => Math.max(1, Math.floor(s.length / 4));
-    while (chunks.length >= 2 && approxTokens(chunks[chunks.length - 1].text) < minChunkTokens) {
-        const prev = chunks[chunks.length - 2].text;
-        const last = chunks[chunks.length - 1].text;
-        chunks[chunks.length - 2].text = (prev + '\n\n' + last).trim();
-        chunks.pop();
+    for (const [index, start] of starts.entries()) {
+        const end = ends[index] ?? text.length;
+        if (end === text.length && index && count - index * step < minChunkTokens * 4) {
+            chunks[index - 1].text = text.slice(starts[index - 1]);
+        } else {
+            chunks.push({index, text:text.slice(start,end)});
+        }
+        if (end === text.length) break;
     }
-    // Reindex
-    chunks.forEach((c, i) => (c.index = i));
     return chunks;
 }
 exports.avatarMemoryInsertV2 = (0, https_1.onRequest)({
     region: 'us-central1',
     cors: true,
     invoker: 'public',
-    secrets: ['OPENAI_API_KEY', 'PINECONE_API_KEY'],
+    secrets: ['MISTRAL_API_KEY', 'PINECONE_API_KEY'],
     timeoutSeconds: 540,
     memory: '4GiB',
     concurrency: 1,
@@ -54,8 +52,10 @@ exports.avatarMemoryInsertV2 = (0, https_1.onRequest)({
         return;
     }
     try {
-        const { user_id, avatar_id, full_text, source, file_name, target_tokens = 900, overlap = 100, min_chunk_tokens = 630, } = req.body || {};
-        if (!user_id || !avatar_id || !full_text) {
+        const { user_id, avatar_id, full_text, source, file_name, target_tokens = 900,
+            overlap = Math.min(100,Math.floor(target_tokens * 0.4)),
+            min_chunk_tokens = Math.min(630,target_tokens) } = req.body || {};
+        if (!user_id || !avatar_id || typeof full_text !== 'string' || !full_text) {
             res.status(400).json({ error: 'user_id, avatar_id und full_text erforderlich' });
             return;
         }
@@ -66,6 +66,12 @@ exports.avatarMemoryInsertV2 = (0, https_1.onRequest)({
                 error: `Text zu groß: ${full_text.length} chars (max: ${MAX_INPUT_SIZE})`,
                 suggestion: 'Bitte in kleinere Teile aufteilen'
             });
+            return;
+        }
+        if (!Number.isSafeInteger(target_tokens) || target_tokens < 200 || target_tokens > 2000 ||
+            !Number.isSafeInteger(overlap) || overlap < 0 || overlap > target_tokens * 0.4 ||
+            !Number.isSafeInteger(min_chunk_tokens) || min_chunk_tokens < 1 || min_chunk_tokens > target_tokens) {
+            res.status(400).json({error:'Invalid chunk settings'});
             return;
         }
         // Chunking
@@ -82,6 +88,7 @@ exports.avatarMemoryInsertV2 = (0, https_1.onRequest)({
             return;
         }
         const indexName = process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data';
+        const model = process.env.MISTRAL_EMBED_MODEL || 'mistral-embed';
         const namespace = `${user_id}_${avatar_id}`;
         // Pinecone Host abrufen (einmalig)
         const hostResp = await (0, node_fetch_1.default)(`https://api.pinecone.io/indexes/${indexName}`, {
@@ -115,12 +122,12 @@ exports.avatarMemoryInsertV2 = (0, https_1.onRequest)({
                     'Authorization': `Bearer ${MISTRAL_API_KEY}`,
                     'Content-Type': 'application/json',
                 },
-                body: JSON.stringify({ model: process.env.MISTRAL_EMBED_MODEL || 'mistral-embed', input: batchTexts }),
+                body: JSON.stringify({ model, input: batchTexts }),
             });
             if (!embResp.ok) {
                 const body = await embResp.text();
                 res.status(embResp.status).json({
-                    error: `OpenAI embeddings failed at batch ${i}: ${body}`
+                    error: `Mistral embeddings failed at batch ${i}: ${body}`
                 });
                 return;
             }
@@ -172,10 +179,6 @@ exports.avatarMemoryInsertV2 = (0, https_1.onRequest)({
                 return;
             }
             totalInserted += batchVectors.length;
-            // Memory-Freigabe: Explizit null setzen (hilft GC)
-            batchTexts = null;
-            batchEmbeddings = null;
-            batchVectors = null;
         }
         res.status(200).json({
             namespace,
@@ -183,7 +186,7 @@ exports.avatarMemoryInsertV2 = (0, https_1.onRequest)({
             chunks: chunks.length,
             batches: Math.ceil(chunks.length / BATCH_SIZE),
             index_name: indexName,
-            model: 'text-embedding-3-small',
+            model,
         });
     }
     catch (error) {

@@ -155,6 +155,7 @@ test('CREDIT purchase secures the offered original before debit', {
     const replies = await Promise.all([f.credit({deliveryOnly:true}), f.credit()]);
     assert.equal(replies[0].downloadUrl, replies[1].downloadUrl);
     assert.ok(replies.every(reply => !reply.momentCreated));
+    assert.ok(replies.every(reply => reply.momentId===receipt.get('momentId')));
     assert.equal(await (await fetch(replies[0].downloadUrl)).text(), 'original recording');
     assert.equal((await stage.exists())[0], false);
     assert.equal((await f.buyer.collection('moments').doc(receipt.get('momentId')).get()).get('copyPending'), false);
@@ -168,6 +169,8 @@ test('CREDIT purchase secures the offered original before debit', {
     const first = await f.credit();
     assert.equal(second.momentCreated, true);
     assert.equal(first.momentCreated, false);
+    assert.ok(second.momentId);
+    assert.equal(first.momentId,second.momentId);
     assert.equal(first.downloadUrl, second.downloadUrl);
     assert.equal((await stagedFile(firstKey).exists())[0], false);
     await verifyBooks(f, 300, 1);
@@ -221,6 +224,7 @@ test('CREDIT purchase secures the offered original before debit', {
     for (const input of [{}, {documentId:null}, {deliveryOnly:true}]) {
       const replay = await f.credit(input);
       assert.equal(replay.momentCreated, false);
+      assert.equal(replay.momentId,moment.id);
       assert.equal(replay.downloadUrl, buyerUrl);
       assert.equal(await (await fetch(replay.downloadUrl)).text(), 'untouched purchased original');
     }

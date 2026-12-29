@@ -6,6 +6,27 @@ export function memorySourceId(path: string) {
   return createHash('sha256').update(path).digest('hex');
 }
 
+// Read the server's import ledger after revocation, before removing source records.
+// Destinations of owner imports never apply to a visitor's chat.
+export async function recordedIndexes(root:FirebaseFirestore.DocumentReference, uid:string) {
+  const result = new Set<string>();
+  const add = (name:unknown) => {
+    if (typeof name === 'string' && name) result.add(name);
+  };
+  const sources = root.collection('memorySources').where('uid','==',uid)
+    .select('index','pending.index','pending.indexes','cleanup','removeIndexes','remaining');
+  for await (const source of sources.stream() as unknown as AsyncIterable<FirebaseFirestore.QueryDocumentSnapshot>) {
+    const data = source.data();
+    add(data.index);
+    add(data.pending?.index);
+    for (const name of data.pending?.indexes ?? []) add(name);
+    for (const item of data.cleanup ?? []) add(item.index);
+    for (const name of data.removeIndexes ?? []) add(name);
+    for (const name of data.remaining ?? []) add(name);
+  }
+  return result;
+}
+
 type Metadata = Record<string, unknown>;
 
 export function profileFile(meta: Metadata) {
@@ -39,6 +60,7 @@ export function legacyFileMemory(meta: Metadata) {
 
 export async function visibleAvatarMemory<T extends {metadata: unknown}>(
   uid: string, avatarId: string, matches: T[],
+  origins?:ReadonlyMap<T,string>,
 ): Promise<T[]> {
   const avatar = getFirestore().collection('avatars').doc(avatarId);
   const docs = avatar.collection('memorySources');
@@ -81,6 +103,8 @@ export async function visibleAvatarMemory<T extends {metadata: unknown}>(
     if (meta.source_id !== undefined) {
       const state = byId.get(String(meta.source_id));
       if (typeof meta.revision !== 'string' || state?.uid !== uid || state.revision !== meta.revision || state.revoked) return false;
+      // Fallback replay may have left the same revision in an incomplete primary.
+      if (state.index && origins && origins.get(item) !== state.index) return false;
     }
     const pathId = typeof meta.file_path === 'string' ? memorySourceId(meta.file_path) : undefined;
     const state = pathId && pathId !== meta.source_id ? byId.get(pathId) : undefined;

@@ -137,7 +137,7 @@ class PlaylistService {
     return out;
   }
 
-  // Diagnose: Playlists validieren (liefert Liste von {id, problems})
+  // Diagnose: Playlists validieren ohne lokalisierte Anzeigetexte (liefert Liste von {id, problems})
   Future<List<Map<String, dynamic>>> validate(String avatarId) async {
     final qs = await _col(
       avatarId,
@@ -162,7 +162,7 @@ class PlaylistService {
         issues.add({
           'id': d.id,
           'docId': d.id,
-          'problems': ['Exception: $e'],
+          'problems': ['document'],
         });
       }
     }
@@ -185,43 +185,43 @@ class PlaylistService {
     final id = asString(m['id']);
     final avatarId = asString(m['avatarId']);
     final name = asString(m['name']);
-    if (id == null || id.isEmpty) problems.add('id fehlt/leer');
+    if (id == null || id.isEmpty) problems.add('id');
     if (id != null && id.isNotEmpty && id != docId) {
-      problems.add('id ungleich Dokument-ID');
+      problems.add('idMismatch');
     }
     if (avatarId == null || avatarId.isEmpty) {
-      problems.add('avatarId fehlt/leer');
+      problems.add('avatarId');
     } else if (expectedAvatarId.isNotEmpty && avatarId != expectedAvatarId) {
-      problems.add('avatarId ungleich erwartetem Avatar');
+      problems.add('avatarId');
     }
-    if (name == null || name.trim().isEmpty) problems.add('name fehlt/leer');
+    if (name == null || name.trim().isEmpty) problems.add('name');
 
     final ws = m['weeklySchedules'];
     if (ws != null && ws is List) {
       for (int i = 0; i < ws.length; i++) {
         final e = ws[i];
         if (e is! Map) {
-          problems.add('weekly[$i] kein Objekt');
+          problems.add('weekly[$i]');
           continue;
         }
         final weekday = asInt(e['weekday']);
         if (weekday == null || weekday < 1 || weekday > 7) {
-          problems.add('weekly[$i].weekday ungültig: $weekday');
+          problems.add('weekly[$i].weekday: $weekday');
         }
         final ts = e['timeSlots'];
         if (ts is List) {
           for (int j = 0; j < ts.length; j++) {
             final idx = asInt(ts[j]);
             if (idx == null || idx < 0 || idx >= TimeSlot.values.length) {
-              problems.add('weekly[$i].timeSlots[$j] ungültig: $idx');
+              problems.add('weekly[$i].timeSlots[$j]: $idx');
             }
           }
         } else if (ts != null) {
-          problems.add('weekly[$i].timeSlots kein Array');
+          problems.add('weekly[$i].timeSlots');
         }
       }
     } else if (ws != null) {
-      problems.add('weeklySchedules kein Array');
+      problems.add('weeklySchedules');
     }
 
     final ss = m['specialSchedules'];
@@ -229,16 +229,16 @@ class PlaylistService {
       for (int i = 0; i < ss.length; i++) {
         final e = ss[i];
         if (e is! Map) {
-          problems.add('special[$i] kein Objekt');
+          problems.add('special[$i]');
           continue;
         }
         final start = asInt(e['startDate']);
         final end = asInt(e['endDate']);
         if (start == null || start <= 0) {
-          problems.add('special[$i].startDate ungültig: $start');
+          problems.add('special[$i].startDate: $start');
         }
         if (end == null || end <= 0) {
-          problems.add('special[$i].endDate ungültig: $end');
+          problems.add('special[$i].endDate: $end');
         }
         if (start != null && end != null && end < start) {
           problems.add('special[$i].endDate < startDate');
@@ -248,25 +248,25 @@ class PlaylistService {
           for (int j = 0; j < ts.length; j++) {
             final idx = asInt(ts[j]);
             if (idx == null || idx < 0 || idx >= TimeSlot.values.length) {
-              problems.add('special[$i].timeSlots[$j] ungültig: $idx');
+              problems.add('special[$i].timeSlots[$j]: $idx');
             }
           }
         } else if (ts != null) {
-          problems.add('special[$i].timeSlots kein Array');
+          problems.add('special[$i].timeSlots');
         }
       }
     } else if (ss != null) {
-      problems.add('specialSchedules kein Array');
+      problems.add('specialSchedules');
     }
 
     final sm = m['scheduleMode'];
     if (sm != null && sm != 'weekly' && sm != 'special') {
-      problems.add('scheduleMode ungültig: $sm');
+      problems.add('scheduleMode: $sm');
     }
 
     final tg = m['targeting'];
     if (tg != null && tg is! Map) {
-      problems.add('targeting kein Objekt');
+      problems.add('targeting');
     }
 
     return problems;

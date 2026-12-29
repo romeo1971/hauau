@@ -9,7 +9,8 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 
-const CF_URL = 'https://us-central1-hauau-prod.cloudfunctions.net/processDocument';
+const project = process.argv[2];
+const token = process.env.HAUAU_ADMIN_ID_TOKEN;
 const PERSONA_DIR = path.join(__dirname, '..', 'assets', 'personas');
 
 function chunkText(text, size = 700, overlap = 120) {
@@ -36,6 +37,7 @@ function postJson(url, body) {
       path: u.pathname + u.search,
       headers: {
         'Content-Type': 'application/json',
+        Authorization: 'Bearer '+token,
         'Content-Length': data.length,
       },
     }, (res) => {
@@ -44,9 +46,13 @@ function postJson(url, body) {
       res.on('end', () => {
         const txt = Buffer.concat(bufs).toString('utf8');
         if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-          resolve({ status: res.statusCode, body: txt });
+          try {
+            const result = JSON.parse(txt);
+            if (result.success !== true || result.count !== body.personas.length) throw Error();
+            resolve(result);
+          } catch { reject(new Error('Import wurde nicht bestätigt.')); }
         } else {
-          reject(new Error(`HTTP ${res.statusCode}: ${txt}`));
+          reject(new Error(`HTTP ${res.statusCode}`));
         }
       });
     });
@@ -71,6 +77,10 @@ function personaMetaFromFilename(file) {
 }
 
 async function main() {
+  if (!['hauau-dev','hauau-prod'].includes(project) || !token) {
+    throw new Error('Zielprojekt als Argument und HAUAU_ADMIN_ID_TOKEN zur Laufzeit erforderlich.');
+  }
+  const CF_URL = 'https://us-central1-'+project+'.cloudfunctions.net/processDocument';
   if (!fs.existsSync(PERSONA_DIR)) {
     console.error('Persona-Verzeichnis fehlt:', PERSONA_DIR);
     process.exit(1);
@@ -78,40 +88,22 @@ async function main() {
   const files = fs.readdirSync(PERSONA_DIR)
     .filter(f => f.endsWith('.txt'))
     .map(f => path.join(PERSONA_DIR, f));
-  if (files.length === 0) {
-    console.error('Keine Persona-Texte gefunden.');
-    process.exit(1);
-  }
-  const uploaded = [];
-  for (const file of files) {
+  const personas = [];
+  for (const file of files.sort()) {
     const text = fs.readFileSync(file, 'utf8');
     const chunks = chunkText(text, 750, 120); // ~750 Zeichen
     const meta = personaMetaFromFilename(file);
-    let idx = 0;
     for (const ch of chunks) {
-      const documentId = `${path.basename(file)}#${idx}`;
-      const payload = {
-        userId: 'global',
-        documentId,
+      personas.push({
+        documentId: `${path.basename(file)}#${ch.index}`,
         content: ch.text,
-        metadata: {
-          type: 'text',
-          userId: 'global',
-          uploadDate: new Date().toISOString(),
-          originalFileName: path.basename(file),
-          contentType: 'text/plain',
-          size: ch.text.length,
-          description: ch.text.slice(0, 160),
-          tags: [...meta.tags, ...meta.persona.map(p => `persona:${p}`), 'scope:global_base']
-        }
-      };
-      await postJson(CF_URL, payload);
-      uploaded.push(documentId);
-      idx += 1;
+        tags: [...meta.tags, ...meta.persona.map(p => `persona:${p}`), 'scope:global_base'],
+      });
     }
-    console.log(`Imported ${idx} chunks from ${path.basename(file)}`);
   }
-  console.log('DONE:', uploaded.length, 'chunks total.');
+  // Publish only a complete snapshot. A failed local read cannot truncate it.
+  await postJson(CF_URL, {userId:'global',action:'replacePersonas',personas});
+  console.log('DONE:', personas.length, 'chunks total.');
 }
 
 main().catch((e) => {

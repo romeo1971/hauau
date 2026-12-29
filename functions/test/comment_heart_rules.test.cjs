@@ -155,6 +155,10 @@ test('registered viewers only, visibility, passwordless and protected access, re
   await avatar.update({deleting: true});
   await like();
   await avatar.update({deleting: false, isPublic: true});
+  const ownerRemoval=db.doc('accountErasures/' + owner.uid);
+  await ownerRemoval.set({active:true});
+  await like();
+  await ownerRemoval.delete();
   await db.doc('accountErasures/' + visitor.uid).set({active: true});
   await like();
   assert.equal((await root.get()).get('hearts'), 1);

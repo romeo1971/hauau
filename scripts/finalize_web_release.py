@@ -2,7 +2,7 @@
 import argparse
 import base64
 import hashlib
-from html import escape
+from standalone_labels import localize_fallback
 import json
 import re
 from pathlib import Path
@@ -18,6 +18,65 @@ loader = (output / "flutter_bootstrap.js").read_text()
 release = re.search(r'^const release = "(\d+)"', loader, re.MULTILINE)[1]
 index = output / "index.html"
 html = index.read_text()
+
+# These pages also open outside the Flutter frame on static servers, where
+# Firebase Hosting's automatic initialization endpoint is unavailable.
+def bind_standalone_firebase(source, options):
+    if source.count("</head>") != 1:
+        raise ValueError("Missing or ambiguous standalone page head")
+    encoded = json.dumps({"options": options}, separators=(",", ":")).replace("<", "\\u003c")
+    tag = f'<script type="application/json" id="hauau-firebase-release">{encoded}</script>'
+    return source.replace("</head>", tag + "</head>", 1)
+
+
+# Use only the public web options imported by the selected Dart entry point.
+config_import = re.search(r"^import '(firebase_options_[\w]+\.dart)';",
+                          args.target.read_text(), re.MULTILINE)
+expected_project = {"main.dart": "hauau-dev", "main_dev.dart": "hauau-dev",
+                    "main_prod.dart": "hauau-prod"}.get(args.target.name)
+if expected_project and not config_import:
+    raise ValueError("Missing release Firebase configuration")
+if config_import:
+    config = (args.target.parent / config_import[1]).read_text()
+    web = re.search(r"static const FirebaseOptions web = FirebaseOptions\((.*?)\);",
+                    config, re.DOTALL)[1]
+    options = dict(re.findall(r"^\s*(\w+): '([^']*)',\s*$", web, re.MULTILINE))
+    if not all(options.get(key) for key in ("apiKey", "projectId", "appId", "authDomain")):
+        raise ValueError("Missing public web Firebase options")
+    if expected_project and options["projectId"] != expected_project:
+        raise ValueError("Firebase project does not match Dart entry point")
+    for name in ("promotion", "kampagnen-admin", "creator-landing", "kasse", "ghost-return"):
+        page = output / (name + ".html")
+        page.write_text(bind_standalone_firebase(page.read_text(), options))
+
+# Use the editor's actual markup, styles and module URLs, without waiting
+# for a second document to navigate and import its modules after first paint.
+creator = (output / "creator-landing.html").read_text()
+# Keep both editor frames on the same entry document, even when a previous
+# local response is still fresh in the browser's HTTP cache.
+creator_version = hashlib.sha256(creator.encode()).hexdigest()[:16]
+html = html.replace("<!-- hauau-firebase-release -->",
+                    f'<meta name="hauau-creator-version" content="{creator_version}">\n  <!-- hauau-firebase-release -->')
+dialog = re.search(r'<dialog id="ownerPreviewDialog".*?</dialog>', creator, re.S)[0]
+styles = re.findall(r'<link rel="stylesheet" href="([^"?]+)', creator)
+css = "\n".join((output / name).read_text() for name in styles if name != "creator-advertising.css")
+imports = re.search(r'<script type="importmap">(.*?)</script>', creator, re.S)[1].strip()
+renderer = re.search(r"import\('(\./creator-preview-start\.js\?v=\d+)'\)", creator)[1]
+editor_module = re.search(r"import\('(\./creator-landing\.js\?aurora=\d+)'\)", creator)[1]
+editor = creator.split("<body>", 1)[1].split('<script type="importmap">', 1)[0]
+editor = re.sub(r"<script\b[^>]*>.*?</script>", "", editor, flags=re.S)
+html = html.replace("/* creator-imports */ null", json.dumps(imports))
+# Load only the module for the last visible step. The preview does not need
+# the editor, and the editor never needs a second copy of the dialog.
+for script, source, mount, content in (
+    ("creator-first-paint.js", renderer, "paintStart", {"dialog": dialog}),
+    ("creator-editor-paint.js", editor_module, "mountCreatorEditor", {"editor": editor}),
+):
+    module = (f"import {{{mount}}} from '{source}';\n"
+              f"window.hauauCreatorPaint = {{{mount}, css:{json.dumps(css)}, ...{json.dumps(content)}}};\n")
+    (output / script).write_text(module)
+    version = hashlib.sha256(module.encode()).hexdigest()[:16]
+    html = html.replace(script, f"{script}?v={version}")
 
 # These scripts run alongside the new Flutter bundle, sometimes before it.
 # Give preloads and script tags the same URL for the bytes in this release.
@@ -83,17 +142,7 @@ encoded_copy = json.dumps(copy, ensure_ascii=False, separators=(",", ":")).repla
 html = re.sub(r'(<script type="application/json" id="guest-landing-labels">).*?(</script>)',
               lambda match: match[1] + encoded_copy + match[2], html, flags=re.DOTALL)
 
-# Use only the public web options imported by the selected Dart entry point.
-config_import = re.search(r"^import '(firebase_options_[\w]+\.dart)';",
-                          args.target.read_text(), re.MULTILINE)
 if config_import:
-    config = (args.target.parent / config_import[1]).read_text()
-    web = re.search(r"static const FirebaseOptions web = FirebaseOptions\((.*?)\);",
-                    config, re.DOTALL)[1]
-    options = dict(re.findall(r"^\s*(\w+): '([^']*)',\s*$", web, re.MULTILINE))
-    if not all(options.get(key) for key in ("apiKey", "projectId", "appId", "authDomain")):
-        raise ValueError("Missing public web Firebase options")
-
     packages = Path(".dart_tool/package_config.json")
     core = next(p for p in json.loads(packages.read_text())["packages"]
                 if p["name"] == "firebase_core_web")
@@ -111,12 +160,23 @@ if config_import:
                         f'<script type="application/json" id="hauau-firebase-release">{encoded}</script>')
 index.write_text(html)
 
-# The public legal form is German and must work without waiting for Flutter
-# or a translation request. Inline its catalog entries in the hosted HTML.
+sign_in = output / "landing-sign-in.html"
+sign_in.write_text(sign_in.read_text().replace('src="flutter_bootstrap.js"',
+                                              f'src="flutter_bootstrap.js?v={release}"'))
+
+# Keep the German fallback available without Flutter or a language request.
+# The standalone form applies the requested locale to the same elements.
 contract_page = output / "vertrag.html"
-catalog = json.loads(Path("assets/lang/de.json").read_text())
-contract_page.write_text(re.sub(
-    r'(<[\w-]+\b[^<>]*\bdata-copy="(contract\.\w+)"[^<>]*>)[^<>]*(</[\w-]+>)',
-    lambda match: match[1] + escape(catalog[match[2]]) + match[3],
-    contract_page.read_text(),
-))
+contract_html = contract_page.read_text()
+if config_import:
+    project = options["projectId"]
+    if project not in ("hauau-dev", "hauau-prod"):
+        raise ValueError("Invalid contract project")
+    contract_html = contract_html.replace('name="hauau-project" content=""',
+                                          f'name="hauau-project" content="{project}"')
+
+
+contract_page.write_text(localize_fallback(contract_html))
+for page_name in ("terms", "privacy", "imprint", "impressum", "support", "kampagnen-admin", "promotion", "kasse"):
+    page = output / (page_name + ".html")
+    page.write_text(localize_fallback(page.read_text()))

@@ -425,7 +425,7 @@ class GalleryUploadRecovery {
         }
         if (changes.isNotEmpty) tx.update(avatar, changes);
       }
-      tx.set(target, {
+      final published = <String, dynamic>{
         ...upload.creationFields(media),
         if (pending.containsKey('explicitContent'))
           'explicitContent': pending['explicitContent'] == true,
@@ -439,32 +439,23 @@ class GalleryUploadRecovery {
           'rightsAt',
         ])
           key: pending[key],
+      };
+      final confirmed = upload.existingMedia(published, media);
+      tx.set(target, {
+        ...published,
         'mediaCreatedAt': FieldValue.serverTimestamp(),
       });
       tx.delete(job);
-      return media;
+      return confirmed;
     });
     if (result == null) throw StateError('Media upload changed or cancelled');
     _checkOwner();
     if (profileUpdate case final update?) {
       onProfileCommitted?.call(update);
-      return result;
     }
-    if (result.mediaCreatedAt != null) return result;
-    // Capture the committed server stamp for an immediate gallery edit.
-    final stored = (await target.get(
-      const GetOptions(source: Source.server),
-    )).data();
-    if (stored == null ||
-        stored['createdAt'] != upload.createdAt ||
-        (stored['storagePath'] != null
-            ? stored['storagePath'] != upload.storagePath
-            : stored['url'] != media.url) ||
-        (stored['id'] ?? target.id) != upload.id) {
-      throw StateError('Media upload changed after publication');
-    }
-    _checkOwner();
-    return upload.existingMedia(stored, media);
+    // The transaction has committed. A second network read must never turn
+    // that success into a retry. The gallery listener supplies mediaCreatedAt.
+    return result;
   }
 
   Future<void> cancel(GalleryMediaUpload upload) async {
@@ -508,6 +499,7 @@ class GalleryUploadRecovery {
     bool profileOnly = false,
     void Function(ProfileMediaUpdate)? onProfileCommitted,
     void Function()? onHeroStorageFull,
+    void Function()? onRecoveryError,
   }) async {
     _checkOwner();
     final login = currentOwnerLogin();
@@ -544,14 +536,14 @@ class GalleryUploadRecovery {
       }
     }
 
-    for (final doc in pending.docs) {
-      _checkOwner();
-      if (currentOwnerLogin() != login) break;
+    Future<void> resumeOne(
+      QueryDocumentSnapshot<Map<String, dynamic>> doc,
+    ) async {
       final row = doc.data();
       // A profile upload may only be published together with its profile slot.
       if ((row['profile'] == true) != profileOnly ||
           row['rightsReceipt'] != doc.id) {
-        continue;
+        return;
       }
       final type = AvatarMediaType.values
           .where((t) => t.name == row['type'])
@@ -563,7 +555,7 @@ class GalleryUploadRecovery {
           row['storagePath'] is! String ||
           row['createdAt'] is! int ||
           row['originalFileName'] is! String) {
-        continue;
+        return;
       }
       final path = row['storagePath'] as String;
       final folder = type == AvatarMediaType.audio
@@ -571,11 +563,11 @@ class GalleryUploadRecovery {
           : MediaService.collectionName(type);
       if (!path.startsWith('avatars/$avatarId/$folder/') ||
           path.split('/').length != 4) {
-        continue;
+        return;
       }
       if (row['state'] == 'cancelled') {
         await reportCancelled(doc.id, row);
-        continue;
+        return;
       }
       final upload = GalleryMediaUpload.fromPending(
         avatarId: avatarId,
@@ -592,7 +584,7 @@ class GalleryUploadRecovery {
           row['convertHero'] == true;
       try {
         final object = await ref.getMetadata();
-        if (currentOwnerLogin() != login) break;
+        if (currentOwnerLogin() != login) return;
         if (row['byteLength'] is! int ||
             row['contentMd5'] is! String ||
             !matchesObject(
@@ -602,7 +594,7 @@ class GalleryUploadRecovery {
               row['contentMd5'],
               convertHero: convertHero,
             )) {
-          continue;
+          return;
         }
         final hero = convertHero ? await finishHeroMp4(upload) : null;
         // A pre-limit reservation without a verified length must not publish
@@ -612,10 +604,10 @@ class GalleryUploadRecovery {
             !ProfileVideoExport.acceptsDuration(
               hero?.durationMs ?? row['durationMs'],
             )) {
-          continue;
+          return;
         }
         final url = hero?.url ?? await ref.getDownloadURL();
-        if (currentOwnerLogin() != login) break;
+        if (currentOwnerLogin() != login) return;
         final media = AvatarMedia.fromMap({
           ...row,
           if (hero != null) 'durationMs': hero.durationMs,
@@ -633,7 +625,7 @@ class GalleryUploadRecovery {
           ),
         );
       } on FirebaseException catch (error) {
-        if (currentOwnerLogin() != login) break;
+        if (currentOwnerLogin() != login) return;
         if (convertHero &&
             error is FirebaseFunctionsException &&
             (error.code == 'aborted' ||
@@ -643,11 +635,11 @@ class GalleryUploadRecovery {
           // A conversion or quota failure belongs to this Hero only.
           _checkOwner();
           if (error.code == 'resource-exhausted') reportQuota();
-          continue;
+          return;
         }
         if (rejectedTrack(error)) {
           await cancel(upload);
-          continue;
+          return;
         }
         // An active transfer and an interrupted pre-transfer intent both have no object yet.
         if (error.code != 'object-not-found') rethrow;
@@ -659,10 +651,10 @@ class GalleryUploadRecovery {
             );
             if (!latest.exists || latest.data()?['state'] == 'cancelled') {
               await reportCancelled(doc.id, latest.data());
-              continue;
+              return;
             }
           } on FirebaseException {
-            continue;
+            return;
           }
         }
         if (discardMissing != null &&
@@ -676,6 +668,22 @@ class GalleryUploadRecovery {
         _checkOwner();
       }
     }
+
+    // Keep an unreadable reservation for the next visit. Neither its Storage
+    // error nor a failed cancellation invalidates other jobs in this session.
+    bool failed = false;
+    for (final doc in pending.docs) {
+      if (currentOwnerLogin() != login) break;
+      _checkOwner();
+      try {
+        await resumeOne(doc);
+      } catch (_) {
+        if (currentOwnerLogin() != login) break;
+        _checkOwner();
+        failed = true;
+      }
+    }
+    if (failed && currentOwnerLogin() == login) onRecoveryError?.call();
     return currentOwnerLogin() == login ? recovered : [];
   }
 }

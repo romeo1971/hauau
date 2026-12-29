@@ -3,7 +3,7 @@ import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {sourceVersion} from './campaignSeats';
 import {maxBundleFiles} from './avatarBundleLimits';
 import {hasSellerFeeConsent} from './sellerFees';
-import {hasSaleRights, mediaCurrency, mediaFolders, mediaKey, mediaPrice, MediaType, validMediaId} from './mediaPricing';
+import {hasSaleRights, identityUrl, mediaCurrency, mediaFolders, mediaKey, mediaPrice, MediaType, validMediaId} from './mediaPricing';
 
 type Row = FirebaseFirestore.DocumentData;
 type Snapshot = FirebaseFirestore.DocumentSnapshot;
@@ -39,7 +39,7 @@ function catalogFile(avatar:Snapshot, type:MediaType, doc:Snapshot) {
   const uid=avatar.get('userId'), key=mediaKey([avatar.id,type,doc.id]);
   return {mediaType:type,documentId:doc.id,mediaId:row.id || doc.id,
     name:row.originalFileName || row.id || doc.id, rights:memberRights(row,uid),
-    version:sourceVersion({key,sellerId:uid,mediaUrl:row.url,sourceCreatedAt:doc.createTime!})};
+    version:sourceVersion({key,sellerId:uid,mediaUrl:identityUrl(row),sourceCreatedAt:doc.createTime!})};
 }
 
 export const getAvatarBundleEditor = onCall({region:'us-central1'},async({auth,data})=>{
@@ -47,7 +47,7 @@ export const getAvatarBundleEditor = onCall({region:'us-central1'},async({auth,d
   return avatar.firestore.runTransaction(async tx=>{
     const owner=await tx.get(avatar);
     assertOwner(owner,uid);
-    const fields=['id','url','originalFileName','voiceClone','rightsUid','rightsMode','rightsReceipt','rightsAt','saleSuspended'];
+    const fields=['id','url','downloadRotation','originalFileName','voiceClone','rightsUid','rightsMode','rightsReceipt','rightsAt','saleSuspended'];
     const result={maxFiles:maxBundleFiles,next:null as string|null,bundles:[] as Row[],files:[] as Row[]};
     if(data.view==='details'){
       if(!validMediaId(data.id)) throw invalid();

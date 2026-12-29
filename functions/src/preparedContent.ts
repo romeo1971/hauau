@@ -185,6 +185,7 @@ export const avatarPreparedContent = onCall({region:'us-central1'}, async ({auth
         avatar.get('training.voice.cloneVoiceId') === voice && !await ownerHasPremium(tx,uid);
       const price = text && owner ? preparedAudioPrice(text, id) : 0;
       return {text,available:!!audio?.exists, ...(audio?.exists && {version:mediaKey([avatar.id,audio.get('path')])}),
+        ...(owner && !id && !audition && data.action==='status' && {defaultGreetingUsed:!avatar.get('greetingText')?.trim()}),
         ...(owner && {voice,...settings,...(audition && {audition:true}),...(canRegenerate && {canRegenerate:true,regenerationCredits:price}),
           credits:audio?.exists ? 0 : price, ...(needsPremium && {needsPremium:true})}),
         ...(data.action === 'audio' && audio?.exists && {path:audio.get('path')})};

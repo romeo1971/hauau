@@ -231,6 +231,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       _resumeId = null;
       _openingCreation = false;
       _visibilityPending.clear();
+      _checkingLinks.clear();
       _guideChanges = owner == null ? null : _watchGuide(owner);
       _loadError = null;
       _avatars = [];
@@ -1674,6 +1675,72 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   // Only the switch uses this selection. Navigation and access use confirmed rows.
   final _visibilityPending =
       <String, ({bool visible, DateTime? previousVersion})>{};
+  final _checkingLinks = <String>{};
+
+  void _showLinksPending(String id, OwnerLogin owner) {
+    if (!_ownsScreen(owner)) return;
+    final loc = context.read<LocalizationService>();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(loc.t('access.linksPending')),
+        duration: const Duration(seconds: 12),
+        action: SnackBarAction(
+          label: loc.t('creatorAd.refresh'),
+          onPressed: () async {
+            if (!_ownsScreen(owner) || !_checkingLinks.add(id)) return;
+            try {
+              final done = await _avatarService.retryMediaLinks(id);
+              if (!mounted || !_ownsScreen(owner)) return;
+              if (!done) {
+                _showLinksPending(id, owner);
+                return;
+              }
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(loc.t('access.linksDone'))),
+              );
+            } catch (_) {
+              if (_ownsScreen(owner)) _showLinksPending(id, owner);
+            } finally {
+              if (_ownsScreen(owner)) _checkingLinks.remove(id);
+            }
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<bool> _confirmPrivate(OwnerLogin owner, String name) async {
+    final loc = context.read<LocalizationService>();
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final dialog = DialogRoute<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(loc.t('avatars.makePrivate', params: {'name': name})),
+        content: Text(loc.t('access.replaceLinks')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(loc.t('buttons.cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(loc.t('feed.private')),
+          ),
+        ],
+      ),
+    );
+    final closed = navigator.push(dialog);
+    final session = FirebaseAuth.instance.authStateChanges().listen((user) {
+      if (ownerLoginFor(user) != owner && dialog.isActive) {
+        navigator.removeRoute(dialog);
+      }
+    });
+    try {
+      return await closed == true;
+    } finally {
+      unawaited(session.cancel());
+    }
+  }
 
   void _reconcileVisibility() {
     _visibilityPending.removeWhere((id, change) {
@@ -1687,7 +1754,9 @@ class _AvatarListScreenState extends State<AvatarListScreen>
 
   Future<void> _setPublic(model.AvatarData avatar, bool visible) async {
     final owner = _owner;
-    if (!_ownsScreen(owner) || avatar.userId != owner?.uid) return;
+    if (owner == null || !_ownsScreen(owner) || avatar.userId != owner.uid) {
+      return;
+    }
     final selected = _avatars.where((item) => item.id == avatar.id).firstOrNull;
     if (selected == null || (selected.isPublic == true) == visible) return;
     if (visible && selected.needsMediaSetup) {
@@ -1703,12 +1772,29 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     if (_visibilityPending.containsKey(avatar.id)) return;
     setState(
       () => _visibilityPending[avatar.id] = (
-        visible: visible,
+        visible: visible || selected.isPublic == true,
         previousVersion: null,
       ),
     );
     try {
-      await _avatarService.updateVisibility(avatar.id, visible);
+      if (!visible) {
+        final approved = await _confirmPrivate(owner, selected.fullName);
+        if (!_ownsScreen(owner)) return;
+        final latest = _avatars.where((row) => row.id == avatar.id).firstOrNull;
+        if (!approved ||
+            latest?.userId != owner.uid ||
+            latest?.isPublic != true) {
+          setState(() => _visibilityPending.remove(avatar.id));
+          return;
+        }
+        setState(
+          () => _visibilityPending[avatar.id] = (
+            visible: false,
+            previousVersion: null,
+          ),
+        );
+      }
+      final saved = await _avatarService.updateVisibility(avatar.id, visible);
       if (!mounted || !_ownsScreen(owner)) return;
       setState(() {
         _visibilityPending[avatar.id] = (
@@ -1717,6 +1803,10 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         );
         _reconcileVisibility();
       });
+      if (saved.linksPending) {
+        _showLinksPending(avatar.id, owner);
+        return;
+      }
       final status = context.read<LocalizationService>().t(
         visible ? 'avatars.modeLive' : 'avatars.modeTest',
       );

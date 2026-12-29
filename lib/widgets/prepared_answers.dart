@@ -465,6 +465,7 @@ class _EditorState extends State<_Editor> {
               for (final row in _items ?? <Map<String, dynamic>>[])
                 ListTile(
                   selected: row['id'] == _id,
+                  selectedColor: Theme.of(context).colorScheme.onSurface,
                   title: Text(row['question']),
                   onTap: _saving ? null : () => setState(() => _select(row)),
                   trailing: const Icon(Icons.edit_outlined, size: 18),

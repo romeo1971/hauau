@@ -109,14 +109,14 @@ def _figure_create(image_path: Path) -> dict:
     last_err = None
     for url in [u for u in urls_to_try if u]:
         try:
-            print(f"  📡 Versuche URL: {url}")
+            print("  📡 Figure-Anfrage gestartet")
             with open(image_path, "rb") as img:
                 # Variante 1: Feldname 'image'
                 files_image = {"image": (image_path.name, img, "image/jpeg")}
                 data_meta = {"name": image_path.stem}
                 print(f"     🔄 POST mit 'image'-Feld...")
                 r = requests.post(url, headers=_requests_headers(), files=files_image, data=data_meta, timeout=60)
-                print(f"     📋 Response: {r.status_code} - {r.text[:500]}")
+                print(f"     📋 Response: {r.status_code}")
             if r.status_code // 100 == 2:
                 print(f"  ✅ Erfolg mit 'image'-Feld!")
                 return r.json() if r.content else {}
@@ -126,16 +126,16 @@ def _figure_create(image_path: Path) -> dict:
                 data_meta = {"name": image_path.stem}
                 print(f"     🔄 POST mit 'file'-Feld...")
                 r = requests.post(url, headers=_requests_headers(), files=files_file, data=data_meta, timeout=60)
-                print(f"     📋 Response: {r.status_code} - {r.text[:500]}")
+                print(f"     📋 Response: {r.status_code}")
             if r.status_code // 100 == 2:
                 print(f"  ✅ Erfolg mit 'file'-Feld!")
                 return r.json() if r.content else {}
-            print(f"  ❌ URL {url} fehlgeschlagen: {r.status_code}")
-            last_err = RuntimeError(f"Figure create failed: {r.status_code} {r.text[:200]}")
+            print(f"  ❌ Figure-Anfrage fehlgeschlagen: {r.status_code}")
+            last_err = RuntimeError(f"Figure create failed: {r.status_code}")
         except Exception as e:
-            print(f"  💥 Exception bei {url}: {e}")
-            last_err = e
-    print(f"🚫 Alle Figure-URLs fehlgeschlagen. Letzter Fehler: {last_err}")
+            print(f"  💥 Figure-Anfrage fehlgeschlagen: {type(e).__name__}")
+            last_err = RuntimeError("Figure create failed")
+    print("🚫 Alle Figure-Anfragen fehlgeschlagen")
     if last_err:
         raise last_err
     return {}
@@ -183,7 +183,7 @@ async def _ensure_model_from_image(local_runtime, image_path: Path, figure_id_in
                 imx_path.unlink(missing_ok=True)  # type: ignore[arg-type]
             except Exception:
                 pass
-            print(f"⚠️ Cached IMX load failed, will re-create: {e}")
+            print(f"⚠️ Cached IMX load failed, will re-create: {type(e).__name__}")
 
     # Create figure via API and get model (or reuse from map)
     figures_map = _load_figures_map()
@@ -240,7 +240,7 @@ async def _ensure_model_from_image(local_runtime, image_path: Path, figure_id_in
         # If only hash is available, we rely on runtime created with hash
         return None, figure_id, runtime_model_hash
     except Exception as e:
-        print(f"⚠️ Figure/Model provisioning failed: {e}")
+        print(f"⚠️ Figure/Model provisioning failed: {type(e).__name__}")
         return None, figure_id, runtime_model_hash
 
 @app.get("/")
@@ -281,7 +281,7 @@ async def generate_avatar(
     if not API_SECRET_CACHE:
         raise HTTPException(status_code=500, detail="BitHuman API-Key nicht verfügbar")
     
-    print(f"📋 Parameter: figure_id={figure_id}, runtime_model_hash={runtime_model_hash}, imx_url={imx_url}, imx_file={imx_file is not None}")
+    print("📋 Avatar-Generierung gestartet")
     
     # Temporäre Dateien erstellen (persistent!)
     temp_dir = tempfile.mkdtemp()
@@ -299,7 +299,7 @@ async def generate_avatar(
         with open(audio_path, "wb") as buffer:
             shutil.copyfileobj(audio.file, buffer)
         
-        print(f"📁 Dateien gespeichert: {image_path}, {audio_path}")
+        print("📁 Dateien gespeichert")
         
         # Bevor irgendetwas anderes passiert: priorisiere bereitgestellte IMX (Datei oder URL)
         selected_imx_path: Path | None = None
@@ -313,9 +313,9 @@ async def generate_avatar(
                     with open(direct_imx_path, "wb") as f:
                         f.write(imx_bytes)
                     selected_imx_path = direct_imx_path
-                    print(f"✅ IMX aus Upload übernommen: {selected_imx_path}")
+                    print("✅ IMX aus Upload übernommen")
                 except Exception as e:
-                    print(f"⚠️ Upload-IMX konnte nicht übernommen werden: {e}")
+                    print(f"⚠️ Upload-IMX konnte nicht übernommen werden: {type(e).__name__}")
             if selected_imx_path is None and imx_url and imx_url.strip() != "":
                 try:
                     url_hash = hashlib.md5(imx_url.strip().encode("utf-8")).hexdigest()
@@ -323,9 +323,9 @@ async def generate_avatar(
                     if not direct_imx_path.exists():
                         _download_imx(imx_url.strip(), direct_imx_path)
                     selected_imx_path = direct_imx_path
-                    print(f"✅ IMX aus URL übernommen: {selected_imx_path}")
+                    print("✅ IMX aus URL übernommen")
                 except Exception as e:
-                    print(f"⚠️ IMX-URL Download fehlgeschlagen: {e}")
+                    print(f"⚠️ IMX-URL Download fehlgeschlagen: {type(e).__name__}")
         except Exception:
             pass
 
@@ -337,7 +337,7 @@ async def generate_avatar(
                     p = Path(default_imx_env)
                     if p.exists():
                         selected_imx_path = p
-                        print(f"✅ IMX aus ENV gewählt: {selected_imx_path}")
+                        print("✅ IMX aus ENV gewählt")
                 if selected_imx_path is None:
                     avatars_dir = Path(__file__).resolve().parents[1] / "avatars"
                     if avatars_dir.exists():
@@ -345,9 +345,9 @@ async def generate_avatar(
                         if imx_files:
                             # Größte .imx nehmen (höchste Wahrscheinlichkeit vollständiges Modell)
                             selected_imx_path = max(imx_files, key=lambda f: f.stat().st_size)
-                            print(f"✅ IMX aus Ordner 'avatars' gewählt: {selected_imx_path}")
+                            print("✅ IMX aus Ordner 'avatars' gewählt")
             except Exception as e:
-                print(f"⚠️ Auswahl Default-IMX fehlgeschlagen: {e}")
+                print(f"⚠️ Auswahl Default-IMX fehlgeschlagen: {type(e).__name__}")
 
         # Kein Fake-IMX mehr erzeugen – es wird ausschließlich ein echtes TAR-.imx genutzt
         imx_path = None
@@ -356,7 +356,7 @@ async def generate_avatar(
         try:
             chosen = selected_imx_path if selected_imx_path and selected_imx_path.exists() else (imx_path if imx_path and imx_path.exists() else None)
             if chosen is not None:
-                print(f"🔧 Runtime mit IMX-Modell (model_path): {chosen}")
+                print("🔧 Runtime mit IMX-Modell")
                 # Runtime direkt mit model_path erstellen, damit Hash korrekt übermittelt wird
                 local_runtime = await AsyncBithuman.create(api_secret=API_SECRET_CACHE, model_path=str(chosen))
                 # Optional zusätzlich set_model zur Sicherheit
@@ -371,10 +371,10 @@ async def generate_avatar(
                 print("✅ Runtime erstellt")
                 
         except Exception as e:
-            print(f"❌ Runtime-Fehler: {e}")
+            print(f"❌ Runtime-Fehler: {type(e).__name__}")
             strict = _env("BITHUMAN_STRICT", "0") == "1"
             if strict:
-                raise HTTPException(status_code=500, detail=f"Runtime-Fehler (strict): {e}")
+                raise HTTPException(status_code=500, detail="Runtime-Fehler (strict)") from None
             # Fallback: Einfaches Video aus Bild erstellen
             return await create_fallback_video(image_path, audio_path, output_path)
         
@@ -408,7 +408,7 @@ async def generate_avatar(
                         await first
                     print("✅ Model-Check OK (first_frame)")
                 except Exception as e:
-                    print(f"⚠️ Model-Check Hinweis: {e}")
+                    print(f"⚠️ Model-Check Hinweis: {type(e).__name__}")
             
             # 3. Audio senden
             await local_runtime.push_audio(audio_bytes, 16000)
@@ -419,7 +419,7 @@ async def generate_avatar(
             try:
                 any_result = local_runtime.run()
             except Exception as e:
-                print(f"⚠️ run() Aufruf-Fehler: {e}")
+                print(f"⚠️ run() Aufruf-Fehler: {type(e).__name__}")
             # Falls coroutine: awaiten, falls async generator: direkt nutzen
             if asyncio.iscoroutine(any_result):
                 result = await any_result
@@ -429,9 +429,9 @@ async def generate_avatar(
                 # letzter Versuch: direkt await
                 try:
                     result = await local_runtime.run()
-                except Exception as e:
-                    raise RuntimeError(f"run() unsupported return type: {type(any_result)} - {e}")
-            print(f"✅ Verarbeitung gestartet: {result}")
+                except Exception:
+                    raise RuntimeError("run() unsupported return type") from None
+            print("✅ Verarbeitung gestartet")
             
             # 5. Video-Frames generieren - KORREKTE API VERWENDUNG
             frames = []
@@ -448,7 +448,7 @@ async def generate_avatar(
                             break
                 print(f"✅ Frames aus run() generator: {frame_count}")
             except Exception as e:
-                print(f"⚠️ run() generator: {e}")
+                print(f"⚠️ run() generator: {type(e).__name__}")
                 # Kein weiterer Fallback – strikt Doku-konform bleiben
             
             print(f"📹 Gesamt Frames gesammelt: {frame_count}")
@@ -477,11 +477,11 @@ async def generate_avatar(
                 await create_fallback_video(image_path, audio_path, output_path)
                 
         except Exception as e:
-            print(f"❌ BitHuman-Fehler: {e}")
+            print(f"❌ BitHuman-Fehler: {type(e).__name__}")
             # Strict-Mode erzwingen
             strict = _env("BITHUMAN_STRICT", "0") == "1"
             if strict:
-                raise HTTPException(status_code=500, detail=f"BitHuman-Fehler (strict): {e}")
+                raise HTTPException(status_code=500, detail="BitHuman-Fehler (strict)") from None
             # Fallback verwenden, wenn nicht strict
             await create_fallback_video(image_path, audio_path, output_path)
             
@@ -504,8 +504,8 @@ async def generate_avatar(
             return {"error": "Video konnte nicht erstellt werden"}
             
     except Exception as e:
-        print(f"💥 Generierung fehlgeschlagen: {e}")
-        raise HTTPException(status_code=500, detail=f"Avatar-Generierung fehlgeschlagen: {e}")
+        print(f"💥 Generierung fehlgeschlagen: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Avatar-Generierung fehlgeschlagen") from None
 
 async def create_fallback_video(image_path: Path, audio_path: Path, output_path: Path):
     """Erstellt Fallback-Video aus statischem Bild"""
@@ -531,7 +531,7 @@ async def create_fallback_video(image_path: Path, audio_path: Path, output_path:
         return True
         
     except Exception as e:
-        print(f"❌ Fallback-Video Fehler: {e}")
+        print(f"❌ Fallback-Video Fehler: {type(e).__name__}")
         return False
 
 if __name__ == "__main__":

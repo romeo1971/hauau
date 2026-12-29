@@ -42,12 +42,15 @@ exports.creditSourceMetadata = creditSourceMetadata;
 exports.releaseCheckoutFiles = releaseCheckoutFiles;
 exports.invoicePreviewPath = invoicePreviewPath;
 exports.recoverPurchasedCopy = recoverPurchasedCopy;
+exports.reconcileHistoricalCopies = reconcileHistoricalCopies;
+exports.recoverRetiredLink = recoverRetiredLink;
 exports.copyPurchasedAsset = copyPurchasedAsset;
 const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");
 const crypto_1 = require("crypto");
 const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const mediaDeletion_1 = require("./mediaDeletion");
+const mediaPricing_1 = require("./mediaPricing");
 const libraryDelivery_1 = require("./libraryDelivery");
 function purchasedMoment(uid, id, asset, method) {
     var _a, _b, _c, _d;
@@ -76,7 +79,7 @@ function creditSourcePath(asset) {
 const managedOriginal = (asset) => sourcePath(asset, asset.mediaUrl) != null;
 exports.managedOriginal = managedOriginal;
 exports.missingPaidOriginal = 'Die Originaldatei fehlt. Der Verkäufer kann sie in der Mediengalerie des Avatars hochladen und danach zum Verkauf anbieten.';
-async function copyOnce(source, destination, filename, sourceMetadata, licenseSchema) {
+async function copyOnce(source, destination, filename, sourceMetadata, licenseSchema, recoveryId) {
     var _a;
     const bucket = admin.storage().bucket();
     const file = bucket.file(destination);
@@ -89,6 +92,8 @@ async function copyOnce(source, destination, filename, sourceMetadata, licenseSc
             const token = typeof stagingToken === 'string' && stagingToken
                 ? (0, crypto_1.createHmac)('sha256', stagingToken).update(destination).digest('hex') : (0, crypto_1.randomUUID)();
             const metadata = { ...meta.metadata };
+            if (recoveryId)
+                metadata.historicalRecovery = recoveryId;
             if ((0, mediaMusicLicense_1.isMusicLicenseSchema)(licenseSchema)) {
                 delete metadata.firebaseStorageDownloadTokens;
                 if (licenseSchema === 'gema-single-v1') {
@@ -169,10 +174,12 @@ function invoicePreviewPath(uid, momentId, asset, stagedOrder) {
 }
 // A damaged buyer file is never overwritten or accepted as purchase proof.
 // The copied GCS generation is pinned, and retries use the same protected path.
-async function recoverPurchasedCopy(source, target, original, name) {
-    const file = await copyOnce(source, target, name.replace(/[\x00-\x1f/"\\]/g, '_'), original);
+async function recoverPurchasedCopy(source, target, original, name, recoveryId) {
+    var _a;
+    const file = await copyOnce(source, target, name.replace(/[\x00-\x1f/"\\]/g, '_'), original, undefined, recoveryId);
     const [meta] = await file.getMetadata();
-    if (!meta.generation || !original.crc32c || original.crc32c !== meta.crc32c ||
+    if (!meta.generation || recoveryId && ((_a = meta.metadata) === null || _a === void 0 ? void 0 : _a.historicalRecovery) !== recoveryId ||
+        !original.crc32c || original.crc32c !== meta.crc32c ||
         Number(original.size) !== Number(meta.size) || original.md5Hash && original.md5Hash !== meta.md5Hash) {
         throw Error('Recovered buyer copy differs from original');
     }
@@ -185,6 +192,123 @@ function buyerDownloadUrl(bucket, path, meta) {
         throw new Error('Missing download token on purchased copy');
     const host = process.env.STORAGE_EMULATOR_HOST || 'https://firebasestorage.googleapis.com';
     return `${host}/v0/b/${bucket}/o/${encodeURIComponent(path)}?alt=media&token=${encodeURIComponent(token)}`;
+}
+// The receipt and the deletion of its recovery marker commit together.
+// Claim a failed attempt before cleanup, including an uncertain commit reply.
+async function discardHistoricalCopy(job, expired = false) {
+    var _a;
+    const data = await job.firestore.runTransaction(async (tx) => {
+        const pending = await tx.get(job);
+        if (!pending.exists)
+            return;
+        if (!pending.get('cancelled'))
+            tx.update(job, { cancelled: true });
+        return pending.data();
+    });
+    if (!data)
+        return;
+    const { uid, avatarId } = data;
+    if (!(0, mediaPricing_1.validMediaId)(uid) || !(0, mediaPricing_1.validMediaId)(avatarId))
+        throw Error('Invalid historical recovery');
+    const target = 'users/' + uid + '/moments/' + avatarId + '/verified/recovery-' + job.id;
+    const bucket = admin.storage().bucket();
+    try {
+        const [meta] = await bucket.file(target).getMetadata();
+        if (((_a = meta.metadata) === null || _a === void 0 ? void 0 : _a.historicalRecovery) !== job.id || !meta.generation ||
+            meta.crc32c !== data.crc32c || Number(meta.size) !== data.size ||
+            data.md5Hash && meta.md5Hash !== data.md5Hash) {
+            throw Error('Historical recovery copy changed');
+        }
+        await bucket.file(target, { generation: meta.generation }).delete({ ignoreNotFound: true });
+    }
+    catch (error) {
+        if (Number(error.code) !== 404)
+            throw error;
+        // A copy whose response timed out could still arrive after the first read.
+        if (!expired)
+            return;
+    }
+    await job.delete();
+}
+async function reconcileHistoricalCopies(now) {
+    const due = admin.firestore().collection('pendingHistoricalCopies')
+        .where('until', '<=', now).orderBy('until').limit(25);
+    let page = await due.get();
+    let failures = 0;
+    while (!page.empty) {
+        for (const row of page.docs) {
+            try {
+                await discardHistoricalCopy(row.ref, true);
+            }
+            catch (_a) {
+                failures++;
+            }
+        }
+        if (page.size < 25)
+            break;
+        page = await due.startAfter(page.docs[page.size - 1]).get();
+    }
+    if (failures)
+        throw Error(`Historical recovery cleanup pending: ${failures}`);
+}
+// Some older server receipts predate automatic buyer copies. After a token
+// rotation, deliver the verified purchased bytes, never the new seller token.
+async function recoverRetiredLink(receipt, requested) {
+    var _a, _b, _c, _d, _e, _f;
+    const row = receipt.data(), buyer = receipt.ref.parent.parent;
+    if (!row || !buyer || buyer.parent.path !== 'users' || receipt.ref.parent.id !== 'purchased_media' ||
+        !(0, mediaPricing_1.validMediaId)(row.avatarId) || row.cartOrder || row.deliveryEvidenceVersion === 1 ||
+        !requested || requested !== (((_a = row.delivery) === null || _a === void 0 ? void 0 : _a.mediaUrl) || row.mediaUrl || row.originalUrl))
+        return;
+    const sellerId = (_c = (_b = row.delivery) === null || _b === void 0 ? void 0 : _b.sellerId) !== null && _c !== void 0 ? _c : row.sellerId;
+    const path = sourcePath({ avatarId: row.avatarId, sellerId: (0, mediaPricing_1.validMediaId)(sellerId) ? sellerId : undefined }, requested);
+    if (!path)
+        return;
+    const token = new URL(requested).searchParams.get('token');
+    if (!token)
+        return;
+    const [meta] = await admin.storage().bucket().file(path).getMetadata();
+    if (String(((_d = meta.metadata) === null || _d === void 0 ? void 0 : _d.firebaseStorageDownloadTokens) || '').split(',').includes(token))
+        return;
+    const generation = (_e = row.restoredSourceGeneration) !== null && _e !== void 0 ? _e : (_f = row.delivery) === null || _f === void 0 ? void 0 : _f.sourceGeneration;
+    if (!meta.generation || !meta.crc32c || (generation ? String(meta.generation) !== String(generation)
+        : !(Date.parse(meta.timeCreated || '') <= receipt.createTime.toMillis()))) {
+        throw new v1_1.https.HttpsError('failed-precondition', 'Purchased source changed');
+    }
+    // Keep the seller-erasure repair path separate. A failed interactive
+    // recovery must never remove a purchase that another process protected.
+    const db = receipt.ref.firestore, erasing = db.doc('accountErasures/' + buyer.id);
+    const job = db.collection('pendingHistoricalCopies').doc();
+    const target = 'users/' + buyer.id + '/moments/' + row.avatarId + '/verified/recovery-' + job.id;
+    await db.runTransaction(async (tx) => {
+        var _a;
+        const [active, erasure] = await tx.getAll(receipt.ref, erasing);
+        if (erasure.exists || !active.exists)
+            throw new v1_1.https.HttpsError('permission-denied', 'Account unavailable');
+        if (!((_a = active.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(receipt.updateTime)))
+            throw new v1_1.https.HttpsError('aborted', 'Purchase changed');
+        tx.create(job, { uid: buyer.id, avatarId: row.avatarId, until: Date.now() + 20 * 60000,
+            size: Number(meta.size), crc32c: meta.crc32c, ...(meta.md5Hash && { md5Hash: meta.md5Hash }) });
+    });
+    try {
+        const { url } = await recoverPurchasedCopy(path, target, meta, String(row.mediaName || receipt.id), job.id);
+        await db.runTransaction(async (tx) => {
+            var _a;
+            const [active, erasure, pending] = await tx.getAll(receipt.ref, erasing, job);
+            if (erasure.exists || !active.exists)
+                throw new v1_1.https.HttpsError('permission-denied', 'Account unavailable');
+            if (!pending.exists || pending.get('cancelled') || !((_a = active.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(receipt.updateTime))) {
+                throw new v1_1.https.HttpsError('aborted', 'Purchase changed');
+            }
+            tx.update(receipt.ref, { storedUrl: url });
+            tx.delete(job);
+        });
+        return url;
+    }
+    catch (error) {
+        await discardHistoricalCopy(job);
+        throw error;
+    }
 }
 async function copyPurchasedAsset(ref, uid, asset, stagedOrder, verifiedOriginal) {
     let downloadPage;
@@ -232,7 +356,7 @@ async function copyPurchasedAsset(ref, uid, asset, stagedOrder, verifiedOriginal
             });
             if (!original.md5Hash || original.md5Hash !== destination.md5Hash || Number(original.size) !== Number(destination.size))
                 throw Error('Kaufkopie weicht vom bestätigten Original ab.');
-            downloadPage = (0, libraryDelivery_1.libraryPage)(await (0, libraryDelivery_1.registerLibraryOriginal)(uid, ref.id, file.name, destination, filename, 'checkout_original'));
+            downloadPage = (0, libraryDelivery_1.libraryPage)(await (0, libraryDelivery_1.registerLibraryOriginal)(uid, ref.id, file.name, destination, filename, 'checkout_original', 0, 5, undefined, stagedOrder));
         }
         return buyerDownloadUrl(file.bucket.name, file.name, destination);
     }

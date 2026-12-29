@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 usage() {
   cat <<'EOF'
-Sunriza Dev CLI
+hauau Dev CLI
 
 Usage:
   scripts/dev.sh <command>
@@ -23,8 +23,8 @@ Start/Build:
   preview:web              Lokale Dev-Vorschau für den Codex-Browser (Port 8080)
   run:macos                flutter run -d macos
   run:ios                  flutter run -d ios
-  build:ios                flutter build ios --release
-  build:apk                flutter build apk --release
+  build:ios [dev|prod]     iOS-Release, Standard hauau-dev
+  build:apk [dev|prod]     APK-Release, Standard hauau-dev
 
 Qualität:
   format                   dart format .
@@ -61,10 +61,14 @@ case "$cmd" in
     (cd "$ROOT_DIR" && flutter run -d macos) ;;
   run:ios)
     (cd "$ROOT_DIR" && flutter run -d ios) ;;
-  build:ios)
-    (cd "$ROOT_DIR" && flutter build ios --release) ;;
-  build:apk)
-    (cd "$ROOT_DIR" && flutter build apk --release) ;;
+  build:ios|build:apk)
+    target="${2-dev}"
+    if [[ $# -gt 2 || ( "$target" != dev && "$target" != prod ) ]]; then
+      echo "Ziel für $cmd muss dev oder prod sein." >&2
+      exit 2
+    fi
+    echo "hauau-$target · ${cmd#build:} · lib/main_$target.dart"
+    (cd "$ROOT_DIR" && flutter build "${cmd#build:}" --release -t "lib/main_$target.dart") ;;
   format)
     (cd "$ROOT_DIR" && dart format .) ;;
   test)

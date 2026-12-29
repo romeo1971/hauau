@@ -181,6 +181,54 @@ void main() {
   setUpAll(() => Firebase.initializeApp());
   tearDownAll(auth.changes.close);
 
+  test(
+    'an unbound legacy receipt can only be adopted by a proven buyer with a current login',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      const id = 'cs_legacy_adopt';
+      await MediaCheckoutReturn.remember(id);
+      auth.currentUser = _Buyer('other', 1);
+      expect(
+        await MediaCheckoutReturn.canObserve(id, 'other', () async => false),
+        isFalse,
+      );
+      auth.currentUser = _Buyer('buyer', 2);
+      expect(
+        await MediaCheckoutReturn.canObserve(id, 'buyer', () async {
+          auth.currentUser = _Buyer('other', 3);
+          return true;
+        }),
+        isFalse,
+      );
+      auth.currentUser = _Buyer('buyer', 4);
+      expect(
+        await MediaCheckoutReturn.canObserve(id, 'buyer', () async => true),
+        isTrue,
+      );
+      auth.currentUser = _Buyer('other', 5);
+      expect(await MediaCheckoutReturn.pending(), isNot(contains(id)));
+      auth.currentUser = _Buyer('buyer', 6);
+      expect(await MediaCheckoutReturn.pending(), contains(id));
+      await MediaCheckoutReturn.confirm(id);
+      auth.currentUser = null;
+    },
+  );
+
+  test(
+    'pending checkout is visible only to the initial buyer after an account switch',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      auth.currentUser = _Buyer('first', 1);
+      await MediaCheckoutReturn.bindBuyer('cs_scoped', 'first');
+      await MediaCheckoutReturn.remember('cs_scoped');
+      auth.currentUser = _Buyer('second', 2);
+      expect(await MediaCheckoutReturn.pending(), isNot(contains('cs_scoped')));
+      auth.currentUser = _Buyer('first', 3);
+      expect(await MediaCheckoutReturn.pending(), contains('cs_scoped'));
+      await MediaCheckoutReturn.confirm('cs_scoped');
+    },
+  );
+
   testWidgets('a missing profile ends checkout loading and can be reloaded', (
     tester,
   ) async {

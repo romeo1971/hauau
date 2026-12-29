@@ -36,13 +36,17 @@ export function ghostManagement(labels,current){
     list.querySelector('[data-more]')?.remove();
     for(const row of result.rows){
       const card=node('article'),heading=node('h3',row.artist+' – '+row.title);
-      const state={submitted:'ghost.submit',reviewed:'campaignAdmin.files.preview',active:'circles.published',withdrawn:'circles.withdraw'};
-      card.append(heading,node('p','White Label #'+row.id+' · '+new Date(row.releaseAt).toLocaleString()+' · '+labels[state[row.state]]));
+      const state={submitted:'offer.open',reviewed:'campaignAdmin.previewReady',active:'circles.published',withdrawn:'offer.withdrawn'};
+      const label=labels['campaignAdmin.whiteLabel'].replace('{id}',()=>row.id);
+      const stage=node('span',labels[state[row.state]]||labels['campaignAdmin.attention']);
+      const info=node('p',label+' · '+new Date(row.releaseAt).toLocaleString(document.documentElement.lang||undefined)+' · ');
+      info.append(stage);card.append(heading,info);
       if(row.cashCents)card.append(node('p','Cloudriza UG (haftungsbeschränkt) · '+new Intl.NumberFormat(document.documentElement.lang,{style:'currency',currency:'EUR'}).format(row.cashCents/100)));
       if(['submitted','reviewed'].includes(row.state)){
         const review=button(labels['campaignAdmin.files.preview'],async()=>{
           const data=await call('review',{id:row.id});if(!valid())return;
-          const read=actionLink('White Label #'+row.id,data.url),preview=actionLink(labels['campaignAdmin.files.preview'],data.previewUrl);
+          stage.textContent=labels[state.reviewed];
+          const read=actionLink(label,data.url),preview=actionLink(labels['campaignAdmin.files.preview'],data.previewUrl);
           for(const link of [read,preview]){link.target='_blank';link.rel='noopener noreferrer';}
           const points=node('input');points.type='number';points.min='1';points.step='1';points.value=row.points;
           const field=node('label',labels['circles.credits']);field.append(points);
@@ -59,7 +63,7 @@ export function ghostManagement(labels,current){
         card.append(review);
       }
       if(row.state!=='withdrawn')card.append(button(labels['circles.withdraw'],async()=>{
-        if(!window.confirm(labels['circles.withdraw']+' · White Label #'+row.id+'?'))return;
+        if(!window.confirm(labels['circles.withdraw']+' · '+label+'?'))return;
         await call('withdraw',{id:row.id});if(valid())await desk();
       }));
       list.append(card);

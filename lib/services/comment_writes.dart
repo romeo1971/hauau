@@ -7,12 +7,14 @@ class LocalComment {
     required this.id,
     required this.text,
     required this.name,
+    this.authorAvatarId,
     this.root,
     this.replyTo,
     this.replyName,
   });
 
   final String id, text, name;
+  final String? authorAvatarId;
   final String? root, replyTo, replyName;
   final int createdAt = DateTime.now().millisecondsSinceEpoch;
   CommentStatus status = CommentStatus.sending;
@@ -21,6 +23,7 @@ class LocalComment {
     'action': 'comment',
     'requestId': id,
     'text': text,
+    'authorAvatarId': ?authorAvatarId,
     'rootId': ?root,
     'replyTo': ?replyTo,
   };

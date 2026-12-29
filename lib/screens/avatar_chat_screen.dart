@@ -7,6 +7,7 @@ import '../widgets/avatar_bookmark.dart';
 import '../widgets/avatar_directory_search.dart';
 import '../widgets/avatar_toolbar.dart';
 import '../services/avatar_chat_turn.dart';
+import '../services/circle_service.dart';
 import '../services/gravity_chat_ad.dart';
 import '../services/chat_capabilities.dart';
 import '../widgets/chat_hero_video.dart';
@@ -56,6 +57,7 @@ import '../services/media_purchase_service.dart';
 import '../widgets/immediate_delivery_consent.dart';
 import '../models/media_models.dart';
 import '../models/media_money.dart';
+import '../widgets/media_price_amount.dart' show localizedMediaAmount;
 import 'package:url_launcher/url_launcher.dart';
 import '../services/credits_service.dart';
 import '../widgets/liveportrait_canvas.dart';
@@ -103,6 +105,7 @@ class AvatarChatScreen extends StatelessWidget {
       return const SizedBox.shrink();
     return AccountSessionView(
       child: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+        key: ValueKey((uid, avatarId, circleId, revision, total)),
         stream: FirebaseFirestore.instance
             .collection('avatars')
             .doc(avatarId)
@@ -110,13 +113,14 @@ class AvatarChatScreen extends StatelessWidget {
             .doc(circleId)
             .collection('members')
             .doc(uid)
-            .snapshots(includeMetadataChanges: true),
+            .snapshots(includeMetadataChanges: true)
+            .where(CircleService.confirmedMember),
         builder: (ctx, snapshot) {
           final row = snapshot.data?.data();
           if (snapshot.hasError ||
               FirebaseAuth.instance.currentUser?.uid != uid ||
-              (row != null &&
-                  (row['revision'] != revision || row['next'] != total))) {
+              (snapshot.hasData &&
+                  (row?['revision'] != revision || row?['next'] != total))) {
             return Scaffold(
               appBar: AppBar(),
               body: Center(
@@ -126,10 +130,11 @@ class AvatarChatScreen extends StatelessWidget {
               ),
             );
           }
-          if (row == null || snapshot.data!.metadata.isFromCache)
+          if (row == null) {
             return const Scaffold(
               body: Center(child: CircularProgressIndicator()),
             );
+          }
           return _AccountChat(
             circleId: circleId!,
             revision: revision!,
@@ -204,6 +209,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   String? _answeredAdTurn;
   GravityChatAdTurn? _gravityAd;
   final _retryTurns = PendingChatTurns();
+  ({PendingChatTurn turn, OwnerLogin login})? _failedTurn;
   bool _isProcessingResponse =
       false; // Gesamter Response-Zyklus (bis TTS/Streaming fertig)
   double _chatHeight = 200.0; // Resizable Chat-Höhe
@@ -261,7 +267,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
   final bool _pendingIsKnownPartner = false;
   bool _isKnownPartner = false;
   String? _partnerPetName;
-  String? _partnerRole;
 
   AvatarData? _avatarData;
   String? _greetingToPlay;
@@ -551,8 +556,21 @@ class _AvatarChatScreenState extends State<_AccountChat>
     'turn_id': ?turn,
   };
 
+  int? _joiningGeneration;
   Future<void> _maybeJoinLiveKit() async {
-    if (!liveVoiceChat) return;
+    if (!liveVoiceChat || _joiningGeneration == _chatGeneration) return;
+    final generation = _chatGeneration, login = currentOwnerLogin();
+    final avatarId = _avatarData?.id;
+    if (login == null || avatarId == null) return;
+    final agentId = (_avatarData?.liveAvatar?['agentId'] as String?)?.trim();
+    bool authorized() => currentOwnerLogin() == login;
+    bool current() =>
+        mounted &&
+        generation == _chatGeneration &&
+        authorized() &&
+        _avatarData?.id == avatarId &&
+        (_avatarData?.liveAvatar?['agentId'] as String?)?.trim() == agentId;
+    _joiningGeneration = generation;
     try {
       if ((dotenv.env['LIVEKIT_ENABLED'] ?? '').trim() != '1') {
         debugPrint('⚠️ LiveKit DISABLED (LIVEKIT_ENABLED != 1)');
@@ -577,14 +595,13 @@ class _AvatarChatScreenState extends State<_AccountChat>
       // Avatar-Info optional senden (fire-and-forget, mit kurzem Timeout)
       unawaited(() async {
         try {
+          final headers = await firebaseJsonHeaders();
+          if (!current()) return;
           final infoRes = await http
               .post(
                 Uri.parse('${EnvService.memoryApiBaseUrl()}/avatar/info'),
-                headers: await firebaseJsonHeaders(),
-                body: jsonEncode({
-                  'user_id': user.uid,
-                  'avatar_id': _avatarData!.id,
-                }),
+                headers: headers,
+                body: jsonEncode({'user_id': user.uid, 'avatar_id': avatarId}),
               )
               .timeout(const Duration(seconds: 3));
           if (infoRes.statusCode >= 200 && infoRes.statusCode < 300) {
@@ -602,25 +619,25 @@ class _AvatarChatScreenState extends State<_AccountChat>
       if (uri.origin != memoryOrigin &&
           !(uri.scheme == 'https' &&
               (uri.host == 'romeo1971--lipsync-orchestrator-asgi.modal.run' ||
-                  uri.origin == orchestrator.origin)))
+                  uri.origin == orchestrator.origin))) {
         return;
+      }
+      final tokenHeaders = await firebaseJsonHeaders();
+      if (!current()) return;
       final response = await http
           .post(
             uri,
-            headers: await firebaseJsonHeaders(),
+            headers: tokenHeaders,
             body: jsonEncode({
               'user_id': user.uid,
-              'avatar_id': _avatarData!.id,
+              'avatar_id': avatarId,
               'circle_id': widget.circleId,
               'revision': widget.revision,
               'name': user.displayName,
             }),
           )
           .timeout(const Duration(seconds: 8));
-      if (response.statusCode != 200 ||
-          !mounted ||
-          FirebaseAuth.instance.currentUser?.uid != user.uid)
-        return;
+      if (response.statusCode != 200 || !current()) return;
       final data = jsonDecode(response.body) as Map<String, dynamic>;
       final token = data['token'] as String?,
           room = data['room'] as String?,
@@ -629,79 +646,50 @@ class _AvatarChatScreenState extends State<_AccountChat>
           token.isEmpty ||
           room == null ||
           room.isEmpty ||
-          lkUrl == null)
+          lkUrl == null) {
         return;
+      }
       final live = LiveKitService();
       if (live.isConnected && live.roomName == room) return;
-      if (live.roomName != null) await live.leave();
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != user.uid)
+      final joined = await live.join(
+        room: room,
+        token: token,
+        urlOverride: lkUrl,
+        authorized: authorized,
+      );
+      if (!joined ||
+          !current() ||
+          !live.isConnected ||
+          live.roomName != room ||
+          live.room == null) {
         return;
-      // Token für möglichen Reconnect hinterlegen
-      try {
-        // Achtung: .env ist nur für Boot-Config; hier nur in-memory speichern wäre sauberer.
-        // Wir verwenden dotenv hier nicht zum Schreiben; daher nur Service-intern.
-        // Falls gewünscht, könnte man einen kleinen TokenCache-Service ergänzen.
-      } catch (_) {}
-      // Mapping wie im PDF: NEXT_PUBLIC_LIVEKIT_URL == LIVEKIT_URL → vom Backend geliefert
-      try {
-        await Future.any([
-          LiveKitService().join(room: room, token: token, urlOverride: lkUrl),
-          Future.delayed(
-            const Duration(seconds: 8),
-            () => throw TimeoutException('LiveKit join timeout (8s)'),
-          ),
-        ]);
-        debugPrint('✅ LiveKit connected successfully!');
-
-        // Bithuman Agent sofort starten
-        if (_avatarData != null) {
-          try {
-            final agentId = (_avatarData?.liveAvatar?['agentId'] as String?)
-                ?.trim();
-            if (agentId != null && agentId.isNotEmpty) {
-              await http
-                  .post(
-                    Uri.parse(
-                      AppConfig.orchestratorUrl,
-                    ).replace(scheme: 'https', path: '/agent/join'),
-                    headers: await firebaseJsonHeaders(),
-                    body: jsonEncode({
-                      ..._speechContext(),
-                      'room': room,
-                      'agent_id': agentId,
-                    }),
-                  )
-                  .timeout(const Duration(seconds: 10));
-            }
-          } catch (e) {
-            debugPrint('⚠️ Bithuman Agent start failed: ${e.runtimeType}');
-          }
-        }
-      } catch (joinError) {
+      }
+      if (agentId == null || agentId.isEmpty) return;
+      final connection = live.room;
+      final headers = await firebaseJsonHeaders();
+      if (!current() || !identical(live.room, connection)) return;
+      final responseAgent = await http
+          .post(
+            Uri.parse(
+              AppConfig.orchestratorUrl,
+            ).replace(scheme: 'https', path: '/agent/join'),
+            headers: headers,
+            body: jsonEncode({
+              ..._speechContext(),
+              'room': room,
+              'agent_id': agentId,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (responseAgent.statusCode < 200 || responseAgent.statusCode >= 300) {
         debugPrint(
-          '❌ LiveKit join failed (attempt 1/2): ${joinError.runtimeType}',
+          'LiveKit agent request failed (${responseAgent.statusCode})',
         );
-        // Retry nach 2s (Network glitch, etc.)
-        await Future.delayed(const Duration(seconds: 2));
-        try {
-          debugPrint('🔄 Retrying LiveKit join...');
-          await Future.any([
-            LiveKitService().join(room: room, token: token, urlOverride: lkUrl),
-            Future.delayed(
-              const Duration(seconds: 8),
-              () => throw TimeoutException('LiveKit join retry timeout (8s)'),
-            ),
-          ]);
-          debugPrint('✅ LiveKit connected on retry!');
-        } catch (retryError) {
-          debugPrint(
-            '❌ LiveKit join failed permanently: ${retryError.runtimeType}',
-          );
-          // User kann trotzdem chatten (ohne Video/Audio)
-        }
       }
     } catch (e) {
       debugPrint('❌ LiveKit setup failed: ${e.runtimeType}');
+    } finally {
+      if (_joiningGeneration == generation) _joiningGeneration = null;
     }
   }
 
@@ -710,6 +698,10 @@ class _AvatarChatScreenState extends State<_AccountChat>
     String avatarId,
     String voiceId,
   ) async {
+    final live = LiveKitService();
+    final connection = live.room;
+    final login = currentOwnerLogin();
+    if (login == null || connection == null || live.roomName != room) return;
     // MuseTalk entfernt: keine Guard-Logik mehr nötig
 
     try {
@@ -723,17 +715,24 @@ class _AvatarChatScreenState extends State<_AccountChat>
       final url = orchUrl.endsWith('/')
           ? '${orchUrl}publisher/start'
           : '$orchUrl/publisher/start';
+      final headers = await firebaseJsonHeaders();
+      if (!mounted ||
+          currentOwnerLogin() != login ||
+          !identical(live.room, connection) ||
+          _avatarData?.id != avatarId) {
+        return;
+      }
       final res = await http
           .post(
             Uri.parse(url),
-            headers: await firebaseJsonHeaders(),
+            headers: headers,
             body: jsonEncode({
               ..._speechContext(),
               'room': room,
               'avatar_id': avatarId,
               // MuseTalk entfernt – idle_video_url wird serverseitig ignoriert
               'idle_video_url': idleVideoUrl,
-              if (agentId != null) 'agent_id': agentId,
+              'agent_id': ?agentId,
             }),
           )
           .timeout(const Duration(seconds: 10));
@@ -829,6 +828,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
       setState(() {
         _loadingAvatar = checking;
         _avatarData = null;
+        _isTyping = false;
         _isLoadingMore = false;
         _isProcessingResponse = false;
         _liveAvatarEnabled = false;
@@ -879,6 +879,9 @@ class _AvatarChatScreenState extends State<_AccountChat>
         if (!_sharedBackdrop) _loadAndStartImageTimeline(avatarId, source);
         if (initialize) {
           unawaited(_initializeChat(++_chatGeneration));
+          if (_failedTurn != null && widget.answers == 5) {
+            unawaited(_recoverFinalReply());
+          }
         }
       },
       onError: (Object error) {
@@ -1157,6 +1160,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   Future<void> _initializeChat(int generation) async {
     bool current() =>
         mounted && _chatGeneration == generation && _avatarData != null;
+    final loc = context.read<LocalizationService>();
     final resume = _historyLoaded || _messages.isNotEmpty;
     if (_avatarData != null) {
       // The confirmed chat can restore its messages while voice and partner
@@ -1214,13 +1218,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
       } catch (_) {}
       if (!current()) return;
       final manual = (dotenv.env['LIVEKIT_MANUAL_START'] ?? '').trim() == '1';
-
-      // Auto‑Greeting aktiv (kostengünstig)
-      final greet = (_avatarData?.greetingText?.trim().isNotEmpty == true)
-          ? _avatarData!.greetingText!
-          : ((_partnerName ?? '').isNotEmpty
-                ? _friendlyGreet(_partnerName ?? '')
-                : 'Hallo, schön, dass Du vorbeischaust. Magst Du mir Deinen Namen verraten?');
 
       if (history != null) {
         final loaded = await history;
@@ -1285,6 +1282,22 @@ class _AvatarChatScreenState extends State<_AccountChat>
           final uid = FirebaseAuth.instance.currentUser?.uid;
           if (uid == null) return;
           final avatar = _avatarData!.id;
+          final customGreeting = _avatarData!.greetingText;
+          final name = _partnerName;
+          final petName = _partnerPetName;
+          final greet =
+              customGreeting != null && customGreeting.trim().isNotEmpty
+              ? customGreeting
+              : name != null && name.isNotEmpty
+              ? loc.t(
+                  'chat.welcome',
+                  params: {
+                    'name': petName != null && petName.isNotEmpty
+                        ? petName
+                        : _shortFirstName(name),
+                  },
+                )
+              : loc.t('chat.hello');
           final now = DateTime.now();
           final day = now.toIso8601String().split('T').first;
           final db = FirebaseFirestore.instance;
@@ -1756,7 +1769,20 @@ class _AvatarChatScreenState extends State<_AccountChat>
                               '${widget.answers}/5',
                               style: const TextStyle(color: Colors.white),
                             ),
-                            if (widget.answers < 5) _buildInputArea(),
+                            if (widget.answers < 5)
+                              _buildInputArea()
+                            else if (_retryTurns.readingFinal)
+                              const LinearProgressIndicator()
+                            else if (_failedTurn != null)
+                              TextButton.icon(
+                                onPressed: _recoverFinalReply,
+                                icon: const Icon(Icons.refresh),
+                                label: Text(
+                                  context.watch<LocalizationService>().t(
+                                    'offer.retry',
+                                  ),
+                                ),
+                              ),
 
                             if (_gravityAd case final ad?)
                               ChatAdBanner(
@@ -2061,9 +2087,13 @@ class _AvatarChatScreenState extends State<_AccountChat>
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Text(
-                          'Avatar denkt nach',
-                          style: TextStyle(color: Colors.white),
+                        Flexible(
+                          child: Text(
+                            context.watch<LocalizationService>().t(
+                              'chat.thinking',
+                            ),
+                            style: const TextStyle(color: Colors.white),
+                          ),
                         ),
                         const SizedBox(width: 8),
                         SizedBox(
@@ -2157,7 +2187,9 @@ class _AvatarChatScreenState extends State<_AccountChat>
                         ),
                       ),
                       icon: const Icon(Icons.play_arrow),
-                      label: const Text('Gespräch starten'),
+                      label: Text(
+                        context.watch<LocalizationService>().t('chat.start'),
+                      ),
                     ),
                   );
                 },
@@ -2296,6 +2328,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   }
 
   Widget _buildChatMessages() {
+    final loc = context.watch<LocalizationService>();
     return Container(
       decoration: const BoxDecoration(
         color: Color(0x20000000),
@@ -2318,8 +2351,9 @@ class _AvatarChatScreenState extends State<_AccountChat>
                     child: Center(
                       child: Text(
                         _isLoadingMore
-                            ? 'Lade ältere Nachrichten…'
-                            : 'Ältere Nachrichten anzeigen',
+                            ? loc.t('chat.loadingOlder')
+                            : loc.t('chat.showOlder'),
+                        textAlign: TextAlign.center,
                         style: const TextStyle(
                           color: Colors.white70,
                           fontSize: 12,
@@ -2361,12 +2395,17 @@ class _AvatarChatScreenState extends State<_AccountChat>
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
-                      children: const [
-                        Icon(Icons.mic, size: 14, color: Colors.white),
-                        SizedBox(width: 6),
-                        Text(
-                          'Aufnahme läuft…',
-                          style: TextStyle(color: Colors.white, fontSize: 12),
+                      children: [
+                        const Icon(Icons.mic, size: 14, color: Colors.white),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            loc.t('chat.recording'),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                            ),
+                          ),
                         ),
                       ],
                     ),
@@ -2463,11 +2502,12 @@ class _AvatarChatScreenState extends State<_AccountChat>
   String _formatDay(DateTime d) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-    final yesterday = today.subtract(const Duration(days: 1));
+    final yesterday = DateTime(now.year, now.month, now.day - 1);
     final day = DateTime(d.year, d.month, d.day);
-    if (day == today) return 'Heute';
-    if (day == yesterday) return 'Gestern';
-    return '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}.${d.year}';
+    final loc = context.watch<LocalizationService>();
+    if (day == today) return loc.t('chat.today');
+    if (day == yesterday) return loc.t('chat.yesterday');
+    return MaterialLocalizations.of(context).formatCompactDate(d);
   }
 
   Widget _buildEmptyState() {
@@ -2609,23 +2649,34 @@ class _AvatarChatScreenState extends State<_AccountChat>
       // Confirm Dialog
       final confirmed = await showDialog<bool>(
         context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Nachrichten löschen?'),
-          content: Text(
-            '${_selectedMessageIds.length} ${_selectedMessageIds.length == 1 ? "Nachricht" : "Nachrichten"} werden dauerhaft gelöscht.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Abbrechen'),
+        builder: (context) {
+          final loc = context.watch<LocalizationService>();
+          return AlertDialog(
+            scrollable: true,
+            title: Text(
+              idsToDelete.length == 1
+                  ? loc.t('chat.delete')
+                  : loc.t('chat.deleteMany'),
             ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, true),
-              style: TextButton.styleFrom(foregroundColor: Colors.red),
-              child: const Text('Löschen'),
+            content: Text(
+              loc.t(
+                'chat.deleteWarning',
+                params: {'count': '${idsToDelete.length}'},
+              ),
             ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: Text(loc.t('buttons.cancel')),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(context, true),
+                style: TextButton.styleFrom(foregroundColor: Colors.red),
+                child: Text(loc.t('avatars.details.delete')),
+              ),
+            ],
+          );
+        },
       );
 
       if (confirmed != true || !mounted) return;
@@ -2730,78 +2781,68 @@ class _AvatarChatScreenState extends State<_AccountChat>
 
   Widget _buildMultiDeleteBar() {
     final isEmpty = _selectedMessageIds.isEmpty || _deletingSelection;
+    final loc = context.watch<LocalizationService>();
     return Container(
-      height: 48,
+      width: double.infinity,
+      constraints: const BoxConstraints(minHeight: 48),
       color: Colors.black,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: Row(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        runSpacing: 4,
         children: [
           // Selection count
-          Expanded(
-            child: Text(
-              '${_selectedMessageIds.length} ${_selectedMessageIds.length == 1 ? "Nachricht" : "Nachrichten"} ausgewählt',
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-              ),
+          Text(
+            loc.t(
+              'chat.selected',
+              params: {'count': '${_selectedMessageIds.length}'},
+            ),
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
             ),
           ),
-          // Abbrechen Button
-          MouseRegion(
-            cursor: SystemMouseCursors.click,
-            child: GestureDetector(
-              onTap: _deletingSelection ? null : _cancelMultiDelete,
-              child: Container(
+          TextButton(
+            onPressed: _deletingSelection ? null : _cancelMultiDelete,
+            style: TextButton.styleFrom(
+              foregroundColor: Colors.grey,
+              backgroundColor: Colors.white.withValues(alpha: 0.15),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              minimumSize: Size.zero,
+              shape: const RoundedRectangleBorder(),
+            ),
+            child: Text(
+              loc.t('buttons.cancel'),
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+            ),
+          ),
+          Opacity(
+            opacity: isEmpty ? 0.4 : 1.0,
+            child: TextButton(
+              onPressed: isEmpty ? null : _confirmMultiDelete,
+              style: TextButton.styleFrom(
+                backgroundColor: Colors.white,
+                disabledBackgroundColor: Colors.white,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
                   vertical: 8,
                 ),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.15),
-                ),
-                child: const Text(
-                  'Abbrechen',
-                  style: TextStyle(
-                    color: Colors.grey,
+                minimumSize: Size.zero,
+                shape: const RoundedRectangleBorder(),
+              ),
+              child: ShaderMask(
+                shaderCallback: (bounds) => const LinearGradient(
+                  colors: [Color(0xFFFF2EC8), Color(0xFF8AB4F8)],
+                ).createShader(bounds),
+                child: Text(
+                  loc.t('avatars.details.delete'),
+                  style: const TextStyle(
+                    color: Colors.white,
                     fontSize: 14,
                     fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          // Löschen Button (WHITE BG + GMBC TEXT)
-          Opacity(
-            opacity: isEmpty ? 0.4 : 1.0,
-            child: MouseRegion(
-              cursor: isEmpty
-                  ? SystemMouseCursors.basic
-                  : SystemMouseCursors.click,
-              child: GestureDetector(
-                onTap: isEmpty ? null : _confirmMultiDelete,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 8,
-                  ),
-                  decoration: const BoxDecoration(color: Colors.white),
-                  child: ShaderMask(
-                    shaderCallback: (bounds) => const LinearGradient(
-                      colors: [
-                        Color(0xFFFF2EC8), // Magenta
-                        Color(0xFF8AB4F8), // LightBlue
-                      ],
-                    ).createShader(bounds),
-                    child: const Text(
-                      'Löschen',
-                      style: TextStyle(
-                        color: Colors.white, // Wird durch ShaderMask ersetzt
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
                   ),
                 ),
               ),
@@ -2976,13 +3017,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
             ),
           ),
           // Multi-Delete-Bar Overlay
-          if (_isMultiDeleteMode)
-            Positioned(
-              left: 0,
-              right: 0,
-              top: 0,
-              child: _buildMultiDeleteBar(),
-            ),
+          if (_isMultiDeleteMode) _buildMultiDeleteBar(),
         ],
       ),
     );
@@ -2990,6 +3025,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
 
   Widget _buildMtRoomFooter() {
     final room = LiveKitService().roomName;
+    final loc = context.watch<LocalizationService>();
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
@@ -3052,8 +3088,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
             ],
             Tooltip(
               message: _voiceCloneEnabled
-                  ? 'VoiceClone an – Antworten mit Stimme (Credits werden verbraucht)'
-                  : 'VoiceClone aus – nur Textantworten (keine Credits)',
+                  ? loc.t('chat.voiceOn')
+                  : loc.t('chat.voiceOff'),
               child: GestureDetector(
                 onTap: () async {
                   setState(() => _voiceCloneEnabled = !_voiceCloneEnabled);
@@ -3152,7 +3188,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
                 ),
               )
             : const Icon(Icons.stop),
-        label: const Text('Stop'),
+        label: Text(context.watch<LocalizationService>().t('chat.stop')),
       ),
     );
   }
@@ -3225,6 +3261,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   Future<void> _startRecording() async {
     final login = currentOwnerLogin();
     if (login == null) return;
+    final loc = context.read<LocalizationService>();
     _recordingLogin = login;
     final generation = _chatGeneration, epoch = _recordingEpoch;
     bool active() =>
@@ -3237,7 +3274,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     if (kIsWeb) {
       // Web: nutze WebAudioRecorder
       if (!WebAudioRecorder.isSupported) {
-        _showSystemSnack('Browser unterstützt keine Audioaufnahme');
+        _showSystemSnack(loc.t('chat.noRecorder'));
         return;
       }
       try {
@@ -3247,13 +3284,13 @@ class _AvatarChatScreenState extends State<_AccountChat>
           return;
         }
         if (!started) {
-          _showSystemSnack('Mikrofon-Start fehlgeschlagen');
+          _showSystemSnack(loc.t('chat.micFailed'));
           return;
         }
         if (mounted) setState(() => _isRecording = true);
         debugPrint('🎤 Web STT Recording gestartet');
-      } catch (e) {
-        _showSystemSnack('Aufnahme-Start fehlgeschlagen: $e');
+      } catch (_) {
+        if (active()) _showSystemSnack(loc.t('chat.micFailed'));
       }
       return;
     }
@@ -3270,9 +3307,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
         }
       }
       if (!has) {
-        _showSystemSnack(
-          'Bitte Mikrofon zulassen (Systemeinstellungen > Datenschutz > Mikrofon)',
-        );
+        if (active()) _showSystemSnack(loc.t('chat.micPermission'));
         return;
       }
 
@@ -3295,9 +3330,9 @@ class _AvatarChatScreenState extends State<_AccountChat>
         return;
       }
       setState(() => _isRecording = true);
-    } catch (e) {
+    } catch (_) {
       await _muteRecordingRoom();
-      if (mounted) _showSystemSnack('Aufnahme-Start fehlgeschlagen: $e');
+      if (active()) _showSystemSnack(loc.t('chat.micFailed'));
     } finally {
       if (!_isRecording) await _removeSegment();
     }
@@ -3382,6 +3417,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
 
   Future<void> _stopRecording() async {
     final epoch = _recordingEpoch, generation = _chatGeneration;
+    final loc = context.read<LocalizationService>();
     final draft = _messageController.text;
     final login = _recordingLogin;
     bool current() =>
@@ -3401,7 +3437,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
       }
       final transcript = text.trim();
       _messageController.text = transcript;
-      _showSystemSnack('Spracheingabe erkannt: "${text.trim()}"');
+      _showSystemSnack(loc.t('chat.recognized', params: {'text': transcript}));
       await Future.delayed(const Duration(milliseconds: 300));
       if (current() &&
           _heroForeground &&
@@ -3416,9 +3452,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
         if (!current()) return;
         setState(() => _isRecording = false);
         if (bytes != null) {
-          await deliver(
-            await SttService.transcribeWebBlob(bytes, current: current),
-          );
+          await deliver(await _stt.transcribeWebBlob(bytes, current: current));
         }
         return;
       }
@@ -3435,7 +3469,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
 
       final filePath = path ?? _lastRecordingPath;
       if (filePath == null || filePath.isEmpty) {
-        _showSystemSnack('Keine Audiodatei aufgenommen');
+        _showSystemSnack(loc.t('chat.noRecording'));
         return;
       }
       final norm = _normalizeFilePath(filePath);
@@ -3446,25 +3480,21 @@ class _AvatarChatScreenState extends State<_AccountChat>
         tries++;
       }
       if (!(await f.exists())) {
-        _showSystemSnack('STT Fehler: Datei nicht vorhanden');
+        if (current()) _showSystemSnack(loc.t('chat.noRecording'));
         return;
       }
       final meta = await f.stat();
-      if (meta.size < 4000) {
-        _showSystemSnack(
-          'Hinweis: Aufnahme evtl. leise – wird trotzdem gesendet',
-        );
-      }
       if (!current()) return;
+      if (meta.size < 4000) _showSystemSnack(loc.t('chat.quiet'));
       await deliver(await _transcribeWithWhisper(f, current));
       _segmentStartAt = null;
       _silenceMs = 0;
-    } catch (e) {
+    } catch (_) {
       if (current()) {
         await _cancelCapture(false);
         if (!current()) return;
         setState(() => _isRecording = false);
-        _showSystemSnack('Aufnahme-Stopp fehlgeschlagen: $e');
+        _showSystemSnack(loc.t('chat.stopFailed'));
       }
     } finally {
       if (mounted && _isRecording) setState(() => _isRecording = false);
@@ -3485,13 +3515,16 @@ class _AvatarChatScreenState extends State<_AccountChat>
     }
   }
 
+  SttService get _stt =>
+      SttService(widget.avatarId ?? '', widget.circleId, widget.revision);
+
   Future<String?> _transcribeWithWhisper(
     File audioFile,
     bool Function() current,
   ) async {
     _sttBusy = true;
     try {
-      return await SttService.transcribeFile(audioFile, current: current);
+      return await _stt.transcribeFile(audioFile, current: current);
     } finally {
       _sttBusy = false;
     }
@@ -3571,7 +3604,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
       return;
     }
     setState(() => _sendingTurn = true);
-    _messageController.clear();
     try {
       // Lazy-start MuseTalk beim ersten Sprechen (Kostenbremse)
       if (!_firstValidSend) {
@@ -3599,14 +3631,9 @@ class _AvatarChatScreenState extends State<_AccountChat>
         create: () => db.collection('avatarUserChats').doc().id,
       );
       if (pending == null || !current()) return;
+      if (_messageController.text == raw) _messageController.clear();
       await _addMessage(text, true, id: 'u-${pending.id}', skipPersist: true);
-      await _chatWithBackend(
-        text,
-        pending.id,
-        login,
-        avatar,
-        pending.acknowledge,
-      );
+      await _chatWithBackend(text, pending, login, avatar);
     } finally {
       if (mounted) setState(() => _sendingTurn = false);
     }
@@ -3663,9 +3690,11 @@ class _AvatarChatScreenState extends State<_AccountChat>
           );
           if (!ok) {
             await _addMessage(text, false);
-            _showSystemSnack(
-              'Zu wenig Credits für VoiceClone-Audio. Text wird ohne Stimme angezeigt.',
-            );
+            if (mounted) {
+              _showSystemSnack(
+                context.read<LocalizationService>().t('chat.noVoiceCredits'),
+              );
+            }
             return;
           }
         }
@@ -3801,9 +3830,10 @@ class _AvatarChatScreenState extends State<_AccountChat>
     bool Function() current,
   ) async {
     if (!current()) return;
-    Uint8List? bytes;
-    if (encoded != null && encoded.isNotEmpty) {
+    final Uint8List bytes;
+    if (encoded != null) {
       bytes = base64Decode(encoded);
+      if (bytes.isEmpty) throw const FormatException('Missing speech audio');
     } else {
       final base = EnvService.ttsApiBaseUrl();
       final isCf = EnvService.ttsIsCloudFunctions(base);
@@ -3830,15 +3860,9 @@ class _AvatarChatScreenState extends State<_AccountChat>
             }),
           )
           .timeout(const Duration(seconds: 30));
-      if (!current() || response.statusCode != 200) return;
-      if ((response.headers['content-type'] ?? '').contains('audio/') || isCf) {
-        bytes = response.bodyBytes;
-      } else {
-        final audio = (jsonDecode(response.body) as Map)['audio_b64'];
-        if (audio is String && audio.isNotEmpty) bytes = base64Decode(audio);
-      }
+      if (!current()) return;
+      bytes = replyAudioBytes(response);
     }
-    if (!current() || bytes == null || bytes.isEmpty) return;
     await _player.stop();
     if (!current()) return;
     await _player.setAudioSource(
@@ -3922,20 +3946,96 @@ class _AvatarChatScreenState extends State<_AccountChat>
     );
   }
 
+  @override
+  void didUpdateWidget(_AccountChat oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.answers < 5 && widget.answers == 5) {
+      unawaited(_recoverFinalReply());
+    }
+  }
+
+  Future<void> _recoverFinalReply() async {
+    final failed = _failedTurn;
+    final avatar = _avatarData?.id;
+    if (failed == null || avatar == null || _retryTurns.readingFinal) return;
+    bool current() =>
+        mounted &&
+        _failedTurn == failed &&
+        currentOwnerLogin() == failed.login &&
+        _avatarData?.id == avatar &&
+        widget.answers == 5;
+    if (!current()) return;
+    try {
+      final result = _retryTurns.recoverFinal(
+        answers: widget.answers,
+        turn: failed.turn,
+        current: current,
+        read: (id) async {
+          final message = await FirebaseFirestore.instance
+              .collection('avatarUserChats')
+              .doc('${failed.login.uid}_$avatar')
+              .collection('messages')
+              .doc(id)
+              .get(const GetOptions(source: Source.server))
+              .timeout(const Duration(seconds: 10));
+          return message.data()?['content'] as String?;
+        },
+      );
+      setState(() {});
+      final answer = await result;
+      if (!current()) return;
+      if (answer != null) {
+        setState(() => _failedTurn = null);
+        await _addMessage(
+          answer,
+          false,
+          id: 'a-${failed.turn.id}',
+          skipPersist: true,
+        );
+        return;
+      }
+    } catch (_) {
+      // The confirmed count remains authoritative while offline.
+    }
+    if (mounted && current()) {
+      setState(() {});
+      _showSystemSnack(
+        context.read<LocalizationService>().t('chat.replyUnavailable'),
+      );
+    }
+  }
+
   Future<void> _chatWithBackend(
     String userText,
-    String turnId,
+    PendingChatTurn turn,
     OwnerLogin login,
     String avatarId,
-    Future<void> Function() acknowledge,
   ) async {
+    final turnId = turn.id;
     final uid = login.uid;
-    bool current() =>
-        mounted && currentOwnerLogin() == login && _avatarData?.id == avatarId;
+    // The widget is keyed by account, avatar, circle and revision. A profile
+    // refresh can hide it briefly without ending that conversation.
+    bool sameChat() =>
+        mounted &&
+        !_privateDenied &&
+        currentOwnerLogin() == login &&
+        widget.avatarId == avatarId;
+    bool current() => sameChat() && _avatarData?.id == avatarId;
+    void retainPending() {
+      if (!sameChat() || !_retryTurns.contains(turnId)) return;
+      _failedTurn = (turn: turn, login: login);
+      if (widget.answers < 5 && _messageController.text.isEmpty) {
+        _messageController.text = userText;
+      }
+    }
 
-    if (!current()) return;
+    if (!current()) {
+      retainPending();
+      return;
+    }
     final loc = context.read<LocalizationService>();
     setState(() {
+      _failedTurn = null;
       _isTyping = true;
       _isProcessingResponse = true;
       _gravityAd = null;
@@ -3952,12 +4052,11 @@ class _AvatarChatScreenState extends State<_AccountChat>
               turnId: turnId,
               uid: uid,
               avatar: avatarId,
-              locale: replyLang,
               headers: headers,
             )
           : null;
       final res = await submitAvatarChatTurn(
-        onRemoved: acknowledge,
+        onRemoved: turn.acknowledge,
         stillAuthorized: current,
         hasPythonBackend:
             pythonBase != cfBase &&
@@ -3995,29 +4094,18 @@ class _AvatarChatScreenState extends State<_AccountChat>
       );
       if (!current()) return;
       final answer = (res['answer'] as String).trim();
-      await acknowledge();
-      if (!current()) return;
-      await _addMessage(answer, false, id: 'a-$turnId', skipPersist: true);
+      // Add the confirmed reply synchronously before waiting for local cleanup.
+      final displayed = _addMessage(
+        answer,
+        false,
+        id: 'a-$turnId',
+        skipPersist: true,
+      );
+      await turn.acknowledge();
+      await displayed;
       if (!current()) return;
       if (_agentAdsEnabled) setState(() => _answeredAdTurn = turnId);
       if (gravity != null) setState(() => _gravityAd = gravity);
-      Future<void> playAudio() async {
-        try {
-          await _playReplyAudio(
-            answer,
-            res['tts_audio_b64'] as String?,
-            uid,
-            avatarId,
-            turnId,
-            () => current() && _isTtsEnabled(),
-          );
-        } catch (_) {
-          if (current()) {
-            _showSystemSnack('Audio konnte nicht wiedergegeben werden.');
-          }
-        }
-      }
-
       try {
         await playAvatarReply(
           enabled: _isTtsEnabled,
@@ -4026,18 +4114,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
               res['speakTriggered'] == true ||
               res['speechStatus'] == 'accepted',
           deliveryUnknown: res['speechStatus'] == 'unknown',
-          offerManualPlayback: () {
-            final loc = context.read<LocalizationService>();
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(loc.t('chat.audioUnconfirmed')),
-                action: SnackBarAction(
-                  label: loc.t('avatars.details.playTooltip'),
-                  onPressed: () => unawaited(playAudio()),
-                ),
-              ),
-            );
-          },
+          reportUnconfirmed: () =>
+              _showSystemSnack(loc.t('chat.audioUnconfirmed')),
           stream:
               res['tts_audio_b64'] == null &&
                   _lipsync.visemeStream != null &&
@@ -4048,17 +4126,30 @@ class _AvatarChatScreenState extends State<_AccountChat>
                   _speechContext(turnId),
                 )
               : null,
-          audio: playAudio,
+          audio: () => _playReplyAudio(
+            answer,
+            res['tts_audio_b64'] as String?,
+            uid,
+            avatarId,
+            turnId,
+            () => current() && _isTtsEnabled(),
+          ),
         );
       } catch (_) {
-        if (current()) {
-          _showSystemSnack('Audio konnte nicht wiedergegeben werden.');
+        if (current() && _isTtsEnabled()) {
+          _showSystemSnack(loc.t('moments.playbackFailed'));
         }
       }
     } catch (e) {
       if (current()) {
-        if ((e is ChatTurnRemoved || _retryTurns.contains(turnId)) &&
-            _messageController.text.isEmpty) {
+        if (_retryTurns.contains(turnId)) {
+          retainPending();
+          if (widget.answers == 5) {
+            await _recoverFinalReply();
+            return;
+          }
+        }
+        if (e is ChatTurnRemoved && _messageController.text.isEmpty) {
           _messageController.text = userText;
         }
         debugPrint('Avatar chat request failed: ${e.runtimeType}');
@@ -4072,6 +4163,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
         setState(() => _isProcessingResponse = false);
       }
     } finally {
+      if (!current()) retainPending();
       if (current()) {
         setState(() {
           _isTyping = false;
@@ -4094,8 +4186,12 @@ class _AvatarChatScreenState extends State<_AccountChat>
       // Kein Looping, einmalige Wiedergabe
       await _player.setLoopMode(LoopMode.off);
       await _player.play();
-    } catch (e) {
-      _showSystemSnack('Wiedergabefehler: $e');
+    } catch (_) {
+      if (mounted) {
+        _showSystemSnack(
+          context.read<LocalizationService>().t('moments.playbackFailed'),
+        );
+      }
     }
   }
 
@@ -4104,8 +4200,12 @@ class _AvatarChatScreenState extends State<_AccountChat>
     setState(() => _isStoppingPlayback = true);
     try {
       await _player.stop();
-    } catch (e) {
-      _showSystemSnack('Stop-Fehler: $e');
+    } catch (_) {
+      if (mounted) {
+        _showSystemSnack(
+          context.read<LocalizationService>().t('chat.stopPlaybackFailed'),
+        );
+      }
     } finally {
       if (mounted) setState(() => _isStoppingPlayback = false);
     }
@@ -4372,7 +4472,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
       }
       if (data != null && data['partnerRole'] is String) {
         final role = (data['partnerRole'] as String).toLowerCase().trim();
-        _partnerRole = role;
         _isKnownPartner = role.contains('ehemann') || role.contains('partner');
       }
 
@@ -4399,7 +4498,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
           }
           if (!_isKnownPartner && pd['partnerRole'] is String) {
             final role = (pd['partnerRole'] as String).toLowerCase().trim();
-            _partnerRole = role;
             _isKnownPartner =
                 role.contains('ehemann') || role.contains('partner');
           }
@@ -4514,33 +4612,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
         t.endsWith(' ja');
   }
 
-  String _friendlyGreet(String name) {
-    final suffix = _affectionateSuffix();
-    final first = _shortFirstName(name);
-    final variants = [
-      'Hallo $first, schön dich zu sehen$suffix',
-      'Hey $first, gut dass du da bist$suffix',
-      'Hi $first, ich freue mich, dich zu sprechen$suffix',
-    ];
-    return variants[DateTime.now().millisecondsSinceEpoch % variants.length];
-  }
-
-  String _affectionateSuffix() {
-    if (_partnerPetName != null && _partnerPetName!.isNotEmpty) {
-      return ', mein ${_partnerPetName ?? ''}!';
-    }
-    final role = (_partnerRole ?? '').toLowerCase();
-    if (role.contains('ehe') || role.contains('partner')) {
-      const options = [', mein Schatz!', ', mein Lieber!', ', mein Herz!'];
-      return options[DateTime.now().millisecondsSinceEpoch % options.length];
-    }
-    if (role.contains('schwager') || role.contains('schwäger')) {
-      final pick = DateTime.now().millisecondsSinceEpoch % 5; // 1 von 5
-      return pick == 0 ? ', Schwagerlein!' : '!';
-    }
-    return '!';
-  }
-
   String _friendlyConfirmPendingName(String fullName) {
     final first = _shortFirstName(fullName);
     final roleTail = _pendingIsKnownPartner ? ' Mein Ehemann?' : '';
@@ -4651,6 +4722,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     final avatarId = _avatarData?.id;
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (avatarId == null || uid == null) return;
+    final loc = context.read<LocalizationService>();
     bool current() =>
         mounted &&
         _avatarData?.id == avatarId &&
@@ -4679,20 +4751,18 @@ class _AvatarChatScreenState extends State<_AccountChat>
         if (!current()) return;
         if (res.statusCode != 202) {
           if (res.statusCode < 200 || res.statusCode >= 300) {
-            _showSystemSnack('Memory insert fehlgeschlagen: ${res.statusCode}');
+            _showSystemSnack(loc.t('avatars.details.saveFailed'));
           }
           return;
         }
         if (!showedPending && mounted) {
-          _showSystemSnack(
-            context.read<LocalizationService>().t('avatars.details.savingData'),
-          );
+          _showSystemSnack(loc.t('avatars.details.savingData'));
           showedPending = true;
         }
         await Future<void>.delayed(const Duration(seconds: 2));
       }
-    } catch (e) {
-      if (current()) _showSystemSnack('Memory insert Fehler: $e');
+    } catch (_) {
+      if (current()) _showSystemSnack(loc.t('avatars.details.saveFailed'));
     }
   }
 
@@ -5151,9 +5221,18 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
     if (_isProcessing ||
         !_sameBuyer ||
         !_sellerReady ||
-        (_paymentMethod == 'stripe' && !_cardReady))
+        (_paymentMethod == 'stripe' && !_cardReady)) {
       return;
+    }
     final uid = widget.login.uid;
+    final loc = context.read<LocalizationService>();
+    void showFailure(String message) {
+      if (!_sameBuyer) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    }
+
     setState(() => _isProcessing = true);
     try {
       String? url;
@@ -5174,17 +5253,18 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
             mode: LaunchMode.platformDefault,
             webOnlyWindowName: '_self',
           )) {
-            throw StateError('Checkout konnte nicht geöffnet werden');
+            showFailure(loc.t('chat.unavailablePurchase'));
+            return;
           }
-          if (_sameBuyer) Navigator.pop(context);
+          if (mounted && _sameBuyer) Navigator.pop(context);
           return;
         }
-        final receipt = await _purchaseService.stripeReceipt(
+        final receipt = await _purchaseService.claimStripeReceipt(
           uid,
           checkout.sessionId,
+          current: () => _sameBuyer,
         );
-        if (!_sameBuyer ||
-            !await MediaCheckoutReturn.confirm(checkout.sessionId)) {
+        if (!_sameBuyer || receipt == null) {
           return;
         }
         transactionId = checkout.sessionId;
@@ -5200,7 +5280,10 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
         url = purchase?.downloadUrl;
       }
       if (!mounted || !_sameBuyer) return;
-      if (url == null) throw StateError('Kauf fehlgeschlagen');
+      if (url == null) {
+        showFailure(loc.t('media.purchaseFailed'));
+        return;
+      }
       final navigator = Navigator.of(context);
       final host = navigator.overlay!.context;
       navigator.pop();
@@ -5209,7 +5292,8 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
         context: host,
         buyer: widget.login,
         data: PurchaseSuccessData(
-          mediaName: widget.media.originalFileName ?? 'Media',
+          mediaName:
+              widget.media.originalFileName ?? loc.t('transactions.media'),
           avatarName: widget.occurrence?['avatarName'] as String? ?? 'Avatar',
           source: 'chat',
           transactionId: transactionId,
@@ -5222,15 +5306,10 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
         ),
       );
     } catch (error) {
-      if (_sameBuyer) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              mediaPurchaseError(error, context.read<LocalizationService>()),
-            ),
-          ),
-        );
-      }
+      final message = mediaPurchaseError(error, loc);
+      showFailure(
+        message == error.toString() ? loc.t('media.purchaseFailed') : message,
+      );
     } finally {
       if (mounted) setState(() => _isProcessing = false);
     }
@@ -5314,7 +5393,13 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
   @override
   Widget build(BuildContext context) {
     // Titel + Künstler aus originalFileName extrahieren
-    final fileName = widget.media.originalFileName ?? 'Audio';
+    final loc = context.watch<LocalizationService>();
+    final fileName =
+        widget.media.originalFileName ?? loc.t('campaignShop.audio');
+    final currency = widget.media.currency;
+    final cardMinimum = _licensedMusic && mediaCurrencyCode(currency) == 'eur'
+        ? 0.5
+        : 2.0;
     final parts = fileName.split(' - ');
     final title = parts.length > 1
         ? parts[1].replaceAll('.mp3', '').replaceAll('.wav', '')
@@ -5411,8 +5496,8 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
           // Preis dezent
           Text(
             widget.isFree
-                ? 'KOSTENLOS'
-                : '${widget.price.toStringAsFixed(2)} ${mediaCurrencySymbol(widget.media.currency)}',
+                ? loc.t('campaignShop.free').toUpperCase()
+                : localizedMediaAmount(widget.price, currency, loc),
             style: TextStyle(
               color: Colors.white.withValues(alpha: 0.7),
               fontSize: 14,
@@ -5423,9 +5508,7 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
 
           const SizedBox(height: 8),
           Text(
-            widget.isFree
-                ? 'Diese Datei wird in Moments gespeichert.'
-                : 'Nach dem Kauf wird die Datei in Moments gespeichert.',
+            loc.t('chat.savedToMoments'),
             style: TextStyle(
               color: Colors.white.withValues(alpha: 0.6),
               fontSize: 12,
@@ -5435,7 +5518,7 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
 
           if (widget.occurrence?['musicTdmReserved'] == true)
             SelectableText(
-              "${context.watch<LocalizationService>().t('campaignShop.musicTdm')} · kontakt@gema.de",
+              "${loc.t('campaignShop.musicTdm')} · kontakt@gema.de",
             ),
           if (!widget.isFree)
             SellerOfferDetails(widget.occurrence?['sellerDisclosure'] as Map?),
@@ -5452,7 +5535,7 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
             const Divider(color: Colors.white24),
             const SizedBox(height: 12),
             Text(
-              'Zahlungsmethode',
+              loc.t('campaignShop.paymentMethod'),
               style: TextStyle(
                 color: Colors.white.withValues(alpha: 0.9),
                 fontSize: 14,
@@ -5465,12 +5548,10 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
             _buildPaymentMethodTile(
               method: 'credits',
               icon: Icons.monetization_on,
-              title: 'Credits',
+              title: loc.t('media.payCredits'),
               subtitle: widget.media.priceInCredits == null
-                  ? context.watch<LocalizationService>().t(
-                      'media.noCreditPrice',
-                    )
-                  : '${widget.media.priceInCredits} Credits',
+                  ? loc.t('media.noCreditPrice')
+                  : '${widget.media.priceInCredits} ${loc.t('campaignShop.creditUnit')}',
               enabled: !_licensedMusic && widget.media.priceInCredits != null,
             ),
 
@@ -5480,28 +5561,34 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
             _buildPaymentMethodTile(
               method: 'stripe',
               icon: Icons.credit_card,
-              title: 'Kreditkarte (Stripe)',
-              subtitle: _licensedMusic
-                  ? 'Mindestbetrag: 0,50 €'
-                  : 'Mindestbetrag: 2,00 ${mediaCurrencySymbol(widget.media.currency)}',
+              title: "${loc.t('media.payCard')} (Stripe)",
+              subtitle: loc.t(
+                'chat.cardMinimum',
+                params: {
+                  'amount': localizedMediaAmount(cardMinimum, currency, loc),
+                },
+              ),
               enabled: _cardReady,
             ),
           ],
         ],
       ),
       actions: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
           children: [
             IconButton(
               icon: const Icon(Icons.close, color: Colors.white, size: 24),
+              tooltip: loc.t('campaignShop.close'),
               onPressed: _isProcessing ? null : () => Navigator.pop(context),
             ),
             if (!_sellerReady)
               Padding(
                 padding: const EdgeInsets.only(right: 8),
                 child: Text(
-                  'Kauf zur Zeit nicht möglich',
+                  loc.t('chat.unavailablePurchase'),
                   style: const TextStyle(
                     color: Colors.amberAccent,
                     fontWeight: FontWeight.w600,
@@ -5542,7 +5629,9 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
                         colors: [AppColors.magenta, AppColors.lightBlue],
                       ).createShader(bounds),
                       child: Text(
-                        widget.isFree ? 'Annehmen' : 'Kaufen',
+                        widget.isFree
+                            ? loc.t('fan.accept')
+                            : loc.t('campaignShop.buy'),
                         style: const TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.bold,
@@ -5634,6 +5723,7 @@ class _MediaDecisionDialogState extends State<_MediaDecisionDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       backgroundColor: const Color(0xFF0A0A0A),
+      scrollable: true,
       contentPadding: EdgeInsets.zero,
       content: SizedBox(
         width: 420,
@@ -5731,7 +5821,7 @@ class _MediaDecisionDialogState extends State<_MediaDecisionDialog> {
                           },
                     icon: const Icon(Icons.visibility),
                     label: Text(
-                      context.read<LocalizationService>().t('chat.media.show'),
+                      context.watch<LocalizationService>().t('chat.media.show'),
                     ),
                   ),
                 ),
@@ -5746,7 +5836,7 @@ class _MediaDecisionDialogState extends State<_MediaDecisionDialog> {
                     },
                     icon: const Icon(Icons.hide_image),
                     label: Text(
-                      context.read<LocalizationService>().t(
+                      context.watch<LocalizationService>().t(
                         'chat.media.reject',
                       ),
                     ),
@@ -5785,9 +5875,10 @@ class _PixelateOverlay extends StatelessWidget {
               color: Colors.black54,
               borderRadius: BorderRadius.circular(8),
             ),
-            child: const Text(
-              'Verpixelt – tippe „Anzeigen" ',
-              style: TextStyle(color: Colors.white70),
+            child: Text(
+              context.watch<LocalizationService>().t('chat.blurred'),
+              style: const TextStyle(color: Colors.white70),
+              textAlign: TextAlign.center,
             ),
           ),
         ),
@@ -5865,6 +5956,7 @@ class _ChatInputField extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = context.findAncestorStateOfType<_AvatarChatScreenState>();
+    final loc = context.watch<LocalizationService>();
     final controller = state!._messageController;
     if (!state._adoptedStartupInput && state._sharedBackdrop) {
       state._adoptedStartupInput = true;
@@ -5913,10 +6005,11 @@ class _ChatInputField extends StatelessWidget {
         },
         decoration: InputDecoration(
           hintText: state._isGreetingInProgress
-              ? 'Avatar stellt sich vor...'
+              ? loc.t('chat.introducing')
               : state._isProcessingResponse
-              ? 'Bitte warten – wird vorgelesen...'
-              : 'Nachricht eingeben...',
+              ? loc.t('chat.reading')
+              : loc.t('chat.enter'),
+          hintMaxLines: 3,
           hintStyle: TextStyle(
             color: AppColors.darkGrey.withValues(alpha: 0.7), // GMBC 0.7
             fontSize: 14,

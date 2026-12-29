@@ -94,7 +94,10 @@ function publishAvatar(tx, avatar, receipt) {
     const current = avatar.get('liveAvatar');
     const previous = (_b = current === null || current === void 0 ? void 0 : current.requestedAt) !== null && _b !== void 0 ? _b : current === null || current === void 0 ? void 0 : current.createdAt;
     if (!(previous === null || previous === void 0 ? void 0 : previous.toMillis) || previous.toMillis() <= version.toMillis()) {
-        tx.update(avatar.ref, { liveAvatar: { agentId: receipt.get('agentId'), model: receipt.get('model'), createdAt: stamp(), requestedAt: version } });
+        const model = (0, serviceCredits_1.livePlaybackModel)(undefined, [receipt.get('model')]);
+        if (!model)
+            return false;
+        tx.update(avatar.ref, { liveAvatar: { agentId: receipt.get('agentId'), model, createdAt: stamp(), requestedAt: version } });
         return true;
     }
     return false;
@@ -132,6 +135,9 @@ exports.createPaidLiveAvatar = (0, https_1.onCall)(options, async ({ auth, data 
         }
         if (expired(receipt, Date.now()) || receipt.get('state') !== 'paid') {
             return { existing: await settleExpired(receipt, tx, Date.now(), avatar) };
+        }
+        if (!(0, serviceCredits_1.livePlaybackModel)(undefined, [receipt.get('model')])) {
+            return { existing: await (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'unsupported_model') };
         }
         const image = avatarAsset(data.imageUrl, avatar.id, auth.uid);
         const audio = avatarAsset(data.audioUrl, avatar.id, auth.uid);
@@ -211,6 +217,8 @@ async function finishSubmittedAvatar(payment, agentId) {
             return (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'confirmation_expired');
         if (status === 'failed')
             return (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'provider_failed');
+        if (!(0, serviceCredits_1.livePlaybackModel)(undefined, [receipt.get('model')]))
+            return (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'unsupported_model');
         const avatar = await settlementAvatar(tx, receipt);
         if (!avatar)
             return (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'avatar_unavailable');

@@ -10,6 +10,7 @@ import '../models/transaction_model.dart' as app;
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
+import '../services/owner_start_session.dart';
 import '../widgets/purchase_receipt_button.dart';
 
 /// Transaktions-Screen mit eRechnung Download
@@ -22,7 +23,13 @@ class TransactionsScreen extends StatelessWidget {
     builder: (_, snapshot) {
       final uid = snapshot.data?.uid;
       if (uid == null || FirebaseAuth.instance.currentUser?.uid != uid) {
-        return const Scaffold(body: Center(child: Text('Nicht angemeldet')));
+        return Scaffold(
+          body: Center(
+            child: Text(
+              context.watch<LocalizationService>().t('transactions.signedOut'),
+            ),
+          ),
+        );
       }
       return _TransactionHistory(key: ValueKey(uid), uid: uid);
     },
@@ -87,15 +94,12 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
           final rows = <app.Transaction>[];
           for (final doc in window) {
             final data = doc.data();
-            if (data['type'] == 'service_spent' ||
-                data['type'] == 'service_refund') {
-              continue;
-            }
             final row = app.Transaction.fromMap(doc.id, {
               ...data,
               'userId': widget.uid,
             });
             if (filter != 'credits' ||
+                row.type == app.TransactionType.creditSpent ||
                 row.type == app.TransactionType.creditGift ||
                 row.type == app.TransactionType.walletAdjustment ||
                 row.type == app.TransactionType.sellerWithdrawal ||
@@ -117,6 +121,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
               _next = page.next;
               _busy = _failed = false;
             });
+            _dialogSetState?.call(() {});
           },
           onError: (Object error) {
             if (_current && generation == _generation) {
@@ -124,6 +129,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                 _failed = true;
                 _busy = false;
               });
+              _dialogSetState?.call(() {});
             }
           },
         );
@@ -150,6 +156,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
 
   @override
   void dispose() {
+    _dialogSetState = null;
     _subscription?.cancel();
     super.dispose();
   }
@@ -165,12 +172,31 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
   void Function(VoidCallback fn)?
   _dialogSetState; // Rebuild-Funktion für Details-Dialog
 
-  String _transactionTitle(app.Transaction transaction) {
+  String _transactionTitle(
+    app.Transaction transaction,
+    LocalizationService labels,
+  ) {
     final key = transaction.titleKey;
-    return key == null
-        ? transaction.typeDescription
-        : context.watch<LocalizationService>().t(key);
+    if (key != null) return labels.t(key);
+    if ((transaction.type == app.TransactionType.creditSpent ||
+            transaction.type == app.TransactionType.mediaPurchase) &&
+        transaction.mediaName?.isNotEmpty == true) {
+      return transaction.mediaName!;
+    }
+    return labels.t('transactions.${transaction.type.name}');
   }
+
+  Widget _refundBreakdown(app.Transaction row, LocalizationService labels) =>
+      Text(
+        labels.t(
+          'transactions.refundBreakdown',
+          params: {
+            'gross': '${row.credits}',
+            'offset': '${row.debtOffsetCents}',
+            'delta': '${row.creditDelta}',
+          },
+        ),
+      );
 
   IconData _iconForTxType(app.TransactionType type) {
     switch (type) {
@@ -197,9 +223,12 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
 
   @override
   Widget build(BuildContext context) {
+    final labels = context.watch<LocalizationService>();
     final userId = FirebaseAuth.instance.currentUser?.uid;
     if (userId == null) {
-      return const Scaffold(body: Center(child: Text('Nicht angemeldet')));
+      return Scaffold(
+        body: Center(child: Text(labels.t('transactions.signedOut'))),
+      );
     }
 
     return Scaffold(
@@ -211,9 +240,9 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
           icon: const Icon(Icons.arrow_back, color: Colors.white),
           onPressed: () => Navigator.pop(context),
         ),
-        title: const Text(
-          'Transaktionen',
-          style: TextStyle(color: Colors.white, fontSize: 20),
+        title: Text(
+          labels.t('payment.history'),
+          style: const TextStyle(color: Colors.white, fontSize: 20),
         ),
         actions: [
           // Filter-Buttons
@@ -221,9 +250,18 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
             icon: const Icon(Icons.filter_list, color: Colors.white),
             onSelected: (value) => _navigate(filter: value),
             itemBuilder: (context) => [
-              const PopupMenuItem(value: 'all', child: Text('Alle')),
-              const PopupMenuItem(value: 'credits', child: Text('Nur Credits')),
-              const PopupMenuItem(value: 'media', child: Text('Nur Media')),
+              PopupMenuItem(
+                value: 'all',
+                child: Text(labels.t('timeline.all')),
+              ),
+              PopupMenuItem(
+                value: 'credits',
+                child: Text(labels.t('transactions.onlyCredits')),
+              ),
+              PopupMenuItem(
+                value: 'media',
+                child: Text(labels.t('transactions.onlyMedia')),
+              ),
             ],
           ),
         ],
@@ -235,9 +273,9 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Text(
-                    'Transaktionen konnten nicht geladen werden.',
-                    style: TextStyle(color: Colors.white70),
+                  Text(
+                    labels.t('transactions.loadError'),
+                    style: const TextStyle(color: Colors.white70),
                   ),
                   TextButton(
                     onPressed: () {
@@ -247,7 +285,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                       });
                       _subscribe();
                     },
-                    child: const Text('Erneut laden'),
+                    child: Text(labels.t('creatorLanding.retry')),
                   ),
                 ],
               ),
@@ -275,7 +313,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                                   ? context.watch<LocalizationService>().t(
                                       'moments.noMatchesYet',
                                     )
-                                  : 'Keine Transaktionen auf dieser Seite',
+                                  : labels.t('transactions.emptyPage'),
                               style: const TextStyle(color: Colors.white70),
                             ),
                           ],
@@ -286,7 +324,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                         itemCount: pageItems.length,
                         itemBuilder: (context, index) {
                           final tx = pageItems[index];
-                          return _buildTransactionCard(tx);
+                          return _buildTransactionCard(tx, labels);
                         },
                       ),
               ),
@@ -298,11 +336,14 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                       onPressed: _pages.length > 1
                           ? () => _navigate(previous: true)
                           : null,
-                      child: const Text('Zurück'),
+                      child: Text(labels.t('avatars.setup.back')),
                     ),
                     const SizedBox(width: 8),
                     Text(
-                      'Seite ${_pages.length}',
+                      labels.t(
+                        'transactions.page',
+                        params: {'page': '${_pages.length}'},
+                      ),
                       style: const TextStyle(color: Colors.white70),
                     ),
                     const SizedBox(width: 8),
@@ -313,7 +354,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                             ? context.watch<LocalizationService>().t(
                                 'moments.continueSearch',
                               )
-                            : 'Weiter',
+                            : labels.t('avatars.setup.next'),
                       ),
                     ),
                   ],
@@ -327,7 +368,10 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
   }
 
   /// Transaktionskarte
-  Widget _buildTransactionCard(app.Transaction transaction) {
+  Widget _buildTransactionCard(
+    app.Transaction transaction,
+    LocalizationService labels,
+  ) {
     final sellerCents = transaction.isSellerSale
         ? transaction.grossCents
         : transaction.isSellerAdjustment
@@ -382,7 +426,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            _transactionTitle(transaction),
+                            _transactionTitle(transaction, labels),
                             style: const TextStyle(
                               color: Colors.white,
                               fontSize: 16,
@@ -452,6 +496,14 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                   ],
                 ),
 
+                if ((transaction.debtOffsetCents ?? 0) > 0 &&
+                    transaction.credits != null) ...[
+                  const SizedBox(height: 8),
+                  DefaultTextStyle(
+                    style: const TextStyle(color: Colors.white70, fontSize: 13),
+                    child: _refundBreakdown(transaction, labels),
+                  ),
+                ],
                 // Rechnung verfügbar?
                 if (transaction.hasPurchaseInvoice) ...[
                   const SizedBox(height: 12),
@@ -468,7 +520,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                       GestureDetector(
                         onTap: () => _showTransactionDetails(transaction),
                         child: Text(
-                          'Rechnung: ${transaction.invoiceNumber}',
+                          '${labels.t("transactions.invoice")}: ${transaction.invoiceNumber}',
                           style: const TextStyle(
                             color: Colors.white70,
                             fontSize: 13,
@@ -488,7 +540,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                 // Status
                 if (transaction.status != 'completed') ...[
                   const SizedBox(height: 12),
-                  _buildStatusChip(transaction.status),
+                  _buildStatusChip(transaction.status, labels),
                 ],
               ],
             ),
@@ -499,37 +551,24 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
   }
 
   /// Status-Chip
-  Widget _buildStatusChip(String status) {
-    Color color;
-    String label;
-    switch (status) {
-      case 'pending':
-        color = Colors.orange;
-        label = 'Ausstehend';
-        break;
-      case 'failed':
-        color = Colors.red;
-        label = 'Fehlgeschlagen';
-        break;
-      case 'refunded':
-      case 'duplicate_refunded':
-        color = Colors.blue;
-        label = 'Rückerstattet';
-        break;
-      case 'refund_pending':
-      case 'duplicate_refund_pending':
-        color = Colors.orange;
-        label = 'Rückerstattung ausstehend';
-        break;
-      case 'refund_review':
-      case 'duplicate_review':
-        color = Colors.orange;
-        label = 'In Prüfung';
-        break;
-      default:
-        color = Colors.green;
-        label = 'Abgeschlossen';
-    }
+  (Color, String) _status(String status, LocalizationService labels) =>
+      switch (status) {
+        'pending' => (Colors.orange, labels.t('payment.pending')),
+        'failed' => (Colors.red, labels.t('transactions.failed')),
+        'refunded' ||
+        'duplicate_refunded' => (Colors.blue, labels.t('creatorAd.refunded')),
+        'refund_pending' || 'duplicate_refund_pending' => (
+          Colors.orange,
+          labels.t('creatorAd.refundPending'),
+        ),
+        'refund_review' ||
+        'duplicate_review' => (Colors.orange, labels.t('payment.review')),
+        'completed' => (Colors.green, labels.t('transactions.completed')),
+        _ => (Colors.orange, status),
+      };
+
+  Widget _buildStatusChip(String status, LocalizationService labels) {
+    final (color, label) = _status(status, labels);
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -550,29 +589,55 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
   }
 
   /// Zeigt Transaktions-Details
-  Future<void> _showTransactionDetails(app.Transaction transaction) async {
+  Future<void> _showTransactionDetails(app.Transaction selected) async {
     // The signed-in ledger already contains the invoice number and status.
     // Opening details must never issue a write to a financial record.
+    final login = currentOwnerLogin();
+    if (!_current || login == null || login.uid != selected.userId) return;
     await showDialog(
       context: context,
       builder: (context) => StreamBuilder<User?>(
         stream: FirebaseAuth.instance.authStateChanges(),
         initialData: FirebaseAuth.instance.currentUser,
         builder: (_, auth) {
-          if (!_current || auth.data?.uid != transaction.userId) {
-            return AlertDialog(
-              content: const Text('Konto gewechselt'),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(context),
-                  child: const Text('Schließen'),
-                ),
-              ],
-            );
-          }
+          final labels = context.watch<LocalizationService>();
           return StatefulBuilder(
             builder: (context, setStateDialog) {
-              _dialogSetState = setStateDialog;
+              _dialogSetState = (change) {
+                if (context.mounted) setStateDialog(change);
+              };
+              final sameLogin =
+                  _current &&
+                  !auth.hasError &&
+                  ownerLoginFor(auth.data) == login &&
+                  currentOwnerLogin() == login;
+              // The list can move while this route is open. Resolve by ID
+              // against its latest snapshot, never by position or title.
+              final transaction = sameLogin && !_failed
+                  ? _transactions
+                        .where(
+                          (row) =>
+                              row.id == selected.id && row.userId == login.uid,
+                        )
+                        .firstOrNull
+                  : null;
+              if (transaction == null) {
+                return AlertDialog(
+                  content: Text(
+                    labels.t(
+                      sameLogin
+                          ? 'transactions.loadError'
+                          : 'transactions.accountChanged',
+                    ),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: Text(labels.t('campaignShop.close')),
+                    ),
+                  ],
+                );
+              }
               return AlertDialog(
                 backgroundColor: const Color(0xFF1A1A1A),
                 shape: RoundedRectangleBorder(
@@ -587,7 +652,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                     const SizedBox(width: 12),
                     Expanded(
                       child: Text(
-                        _transactionTitle(transaction),
+                        _transactionTitle(transaction, labels),
                         style: const TextStyle(
                           color: Colors.white,
                           fontSize: 18,
@@ -602,15 +667,18 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       _buildDetailRow(
-                        'Datum',
+                        labels.t('transactions.date'),
                         _dateFormat.format(transaction.createdAt),
                       ),
                       if (transaction.amount != null)
-                        _buildDetailRow('Betrag', transaction.formattedAmount),
+                        _buildDetailRow(
+                          labels.t('payment.amount'),
+                          transaction.formattedAmount,
+                        ),
                       if (transaction.isSellerSale &&
                           transaction.grossCents != null)
                         _buildDetailRow(
-                          _transactionTitle(transaction),
+                          _transactionTitle(transaction, labels),
                           _euro(transaction.grossCents!),
                         ),
                       if (transaction.reason?.isNotEmpty == true &&
@@ -636,19 +704,22 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                       ],
                       if (transaction.creditDelta != null)
                         _buildCreditsRow(transaction.creditDelta!),
+                      if ((transaction.debtOffsetCents ?? 0) > 0 &&
+                          transaction.credits != null)
+                        _refundBreakdown(transaction, labels),
                       if (transaction.sellerAdjustmentCents != null)
                         _buildDetailRow(
-                          _transactionTitle(transaction),
+                          _transactionTitle(transaction, labels),
                           _euro(transaction.sellerAdjustmentCents!),
                         ),
                       if (transaction.currency != null)
                         _buildDetailRow(
-                          'Währung',
-                          transaction.currency!.toUpperCase(),
+                          labels.t('transactions.currency'),
+                          transaction.currencyCode,
                         ),
                       if (transaction.hasPurchaseInvoice)
                         _buildDetailRow(
-                          'Rechnungsnr.',
+                          labels.t('transactions.invoiceNumber'),
                           transaction.invoiceNumber!,
                         ),
                       if (transaction.stripeSessionId != null)
@@ -657,16 +728,27 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                           transaction.stripeSessionId!,
                           mono: true,
                         ),
-                      _buildDetailRow('Status', transaction.status),
+                      _buildDetailRow(
+                        labels.t('transactions.status'),
+                        _status(transaction.status, labels).$2,
+                      ),
                       if (transaction.mediaName != null) ...[
                         const SizedBox(height: 16),
                         const Divider(color: Colors.white24),
                         const SizedBox(height: 16),
-                        _buildDetailRow('Medium', transaction.mediaName!),
+                        _buildDetailRow(
+                          labels.t('transactions.media'),
+                          transaction.mediaName!,
+                        ),
                         if (transaction.mediaType != null)
                           _buildDetailRow(
-                            'Typ',
-                            _getMediaTypeLabel(transaction.mediaType!),
+                            labels.t('transactions.type'),
+                            labels.t(
+                              transaction.mediaType ==
+                                      app.PurchasedMediaType.bundle
+                                  ? 'transactions.bundle'
+                                  : 'campaignShop.${transaction.mediaType!.name}',
+                            ),
                           ),
                       ],
                     ],
@@ -678,7 +760,7 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                       _dialogSetState = null;
                       Navigator.pop(context);
                     },
-                    child: const Text('Schließen'),
+                    child: Text(labels.t('campaignShop.close')),
                   ),
                 ],
               );
@@ -775,19 +857,6 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
         ],
       ),
     );
-  }
-
-  String _getMediaTypeLabel(app.PurchasedMediaType type) {
-    switch (type) {
-      case app.PurchasedMediaType.image:
-        return 'Bild';
-      case app.PurchasedMediaType.video:
-        return 'Video';
-      case app.PurchasedMediaType.audio:
-        return 'Audio';
-      case app.PurchasedMediaType.bundle:
-        return 'Bundle';
-    }
   }
 
   // Status-Auflösung: nimmt lokalen Override vor, sonst den aus Firestore-Objekt

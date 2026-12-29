@@ -2,9 +2,39 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sunriza26/services/gravity_chat_ad.dart';
 import 'package:sunriza26/widgets/chat_ad_banner.dart';
 
 void main() {
+  test(
+    'Gravity ignores old tracking links and accepts only a direct test destination',
+    () {
+      final old = {
+        'headline': 'Test',
+        'clickUrl': 'https://tracking.invalid/click',
+        'impressionUrl': 'https://tracking.invalid/imp',
+      };
+      for (final target in [
+        null,
+        'javascript:void(0)',
+        'https://site.invalid/?visitor=x',
+      ]) {
+        final preview = GravityChatAdTurn.preview({
+          ...old,
+          'destination': target,
+        });
+        expect(preview['headline'], 'Test');
+        expect(preview.containsKey('clickUrl'), isFalse);
+        expect(preview.containsKey('impressionUrl'), isFalse);
+      }
+      final current = GravityChatAdTurn.preview({
+        ...old,
+        'destination': 'https://site.invalid/product',
+      });
+      expect(current['clickUrl'], 'https://site.invalid/product');
+    },
+  );
+
   testWidgets(
     'only completed turns reserve, and only painted current ads are observed',
     (tester) async {

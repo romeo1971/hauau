@@ -93,12 +93,49 @@ class StreamingMp3Source extends StreamAudioSource {
   }
 }
 
+/// A provider receipt belongs to one utterance. Opening the socket, receiving
+/// some bytes, or a legacy idle 'done' does not confirm the whole request.
+Future<void> receiveSpeech(
+  StreamIterator<dynamic> packets, {
+  required int sequence,
+  required bool Function() current,
+  required void Function(Uint8List) onAudio,
+  required void Function(Map<String, dynamic>) onViseme,
+  required void Function(Map<String, dynamic>) onPcm,
+}) async {
+  var audioReceived = false;
+  while (await packets.moveNext().timeout(const Duration(seconds: 30))) {
+    if (!current()) return;
+    final data = jsonDecode(packets.current as String) as Map<String, dynamic>;
+    if (data['seq'] != null && data['seq'] != sequence) continue;
+    switch (data['type']) {
+      case 'audio':
+        final bytes = base64Decode(data['data'] as String);
+        if (bytes.isEmpty) throw StateError('Empty speech audio');
+        onAudio(bytes);
+        audioReceived = true;
+      case 'viseme':
+        onViseme(data);
+      case 'pcm':
+        onPcm(data);
+      case 'done':
+        if (data['isFinal'] != true || !audioReceived) {
+          throw StateError('Speech not confirmed');
+        }
+        return;
+      case 'error':
+        throw StateError('Speech unavailable');
+    }
+  }
+  throw StateError('Speech interrupted');
+}
+
 /// Streaming Strategy (WebSocket-basiert)
 /// ECHTES STREAMING: Spielt ersten Chunk nach ~200ms!
 class StreamingStrategy implements LipsyncStrategy {
   final String _orchestratorUrl;
   WebSocketChannel? _channel;
-  StreamSubscription? _channelSubscription;
+  StreamIterator<dynamic>? _packets;
   AudioPlayer? _audioPlayer;
   bool _disposed = false;
   StreamingMp3Source? _currentSource;
@@ -125,57 +162,6 @@ class StreamingStrategy implements LipsyncStrategy {
   StreamingStrategy({required String orchestratorUrl})
     : _orchestratorUrl = orchestratorUrl {
     // LAZY: Connection erst beim ersten speak() (spart Ressourcen!)
-  }
-
-  void _connect(int seq) {
-    _audioPlayer ??= AudioPlayer();
-    _currentSource = StreamingMp3Source();
-
-    try {
-      final uri = Uri.parse(_orchestratorUrl);
-      final channel = WebSocketChannel.connect(uri);
-      _channel = channel;
-      bool current() => seq == _activeSeq && identical(_channel, channel);
-      _channelSubscription = channel.stream.listen(
-        (message) {
-          if (!current()) return;
-          debugPrint('📩 WS msg (${message.toString().length} chars)');
-          try {
-            final data = jsonDecode(message);
-            debugPrint('📩 Type: ${data['type']}');
-            switch (data['type']) {
-              case 'audio':
-                _handleAudio(data);
-                break;
-              case 'viseme':
-                _handleViseme(data);
-                break;
-              case 'pcm':
-                _handlePcm(data);
-                break;
-              case 'done':
-                _handleDone();
-                break;
-              case 'error':
-                _abortPlayback();
-                break;
-            }
-          } catch (e) {
-            // ignore: avoid_print
-            debugPrint('Ungültige Lipsync-Antwort');
-          }
-        },
-        onDone: () {
-          if (current()) _abortPlayback();
-        },
-        onError: (e) {
-          if (current()) _abortPlayback();
-        },
-      );
-    } catch (_) {
-      _abortPlayback();
-      rethrow;
-    }
   }
 
   void _abortPlayback() {
@@ -226,32 +212,49 @@ class StreamingStrategy implements LipsyncStrategy {
     if (seq != _activeSeq) return;
     _playbackStarted = false;
     _bytesAccumulated = 0;
-    _connect(seq);
-
-    // Without LiveKit the signed reply can play directly over this socket.
-    final lkRoom = LiveKitService().roomName;
-    if (seq != _activeSeq || _channel == null) {
-      debugPrint('❌ WS not connected');
-      return;
-    }
-    final msg = {
-      ...context,
-      'authorization': headers['Authorization'],
-      'type': 'speak',
-      'text': text,
-      'voice_id': voiceId,
-      'seq': seq,
-      'mp3': true,
-      if (lkRoom != null && lkRoom.isNotEmpty) 'room': lkRoom,
-      if (lkRoom != null && lkRoom.isNotEmpty) 'pcm': true,
-    };
-    _channel!.sink.add(jsonEncode(msg));
-    // Chat replies already went through the server's agent dispatch. A
-    // greeting can still need its own animation alongside the audio stream.
-    if (context['turn_id'] == null && lkRoom != null && lkRoom.isNotEmpty) {
-      unawaited(
-        _speakInRoom({...context, 'text': text, 'room': lkRoom}, headers),
+    try {
+      _audioPlayer ??= AudioPlayer();
+      _currentSource = StreamingMp3Source();
+      final channel = WebSocketChannel.connect(Uri.parse(_orchestratorUrl));
+      _channel = channel;
+      await channel.ready.timeout(const Duration(seconds: 15));
+      if (seq != _activeSeq) return;
+      final lkRoom = LiveKitService().roomName;
+      final packets = StreamIterator<dynamic>(channel.stream);
+      _packets = packets;
+      channel.sink.add(
+        jsonEncode({
+          ...context,
+          'authorization': headers['Authorization'],
+          'type': 'speak',
+          'text': text,
+          'voice_id': voiceId,
+          'seq': seq,
+          'mp3': true,
+          if (lkRoom != null && lkRoom.isNotEmpty) 'room': lkRoom,
+          if (lkRoom != null && lkRoom.isNotEmpty) 'pcm': true,
+        }),
       );
+      // Chat replies already went through the server's agent dispatch.
+      if (context['turn_id'] == null && lkRoom != null && lkRoom.isNotEmpty) {
+        unawaited(
+          _speakInRoom({...context, 'text': text, 'room': lkRoom}, headers),
+        );
+      }
+      await receiveSpeech(
+        packets,
+        sequence: seq,
+        current: () => seq == _activeSeq && identical(_channel, channel),
+        onAudio: _handleAudio,
+        onViseme: _handleViseme,
+        onPcm: _handlePcm,
+      );
+      if (seq == _activeSeq) _handleDone();
+    } catch (_) {
+      // A replacement or an explicit stop must not prompt a replay.
+      if (seq != _activeSeq) return;
+      _abortPlayback();
+      rethrow;
     }
   }
 
@@ -271,16 +274,8 @@ class StreamingStrategy implements LipsyncStrategy {
     }
   }
 
-  void _handleAudio(Map<String, dynamic> data) {
-    if (!_clientPlaysAudio) {
-      return; // Lokales Audio deaktiviert – LiveKit spielt ab
-    }
-    // Nur aktuelle Sequenz verarbeiten (späte Chunks werden ignoriert)
-    final int? seq = data['seq'] is int ? data['seq'] as int : null;
-    if (seq != null && seq != _activeSeq) {
-      return;
-    }
-    final audioBytes = base64Decode(data['data']);
+  void _handleAudio(Uint8List audioBytes) {
+    if (!_clientPlaysAudio) return;
     _chunkCount++;
     _bytesAccumulated += audioBytes.length;
 
@@ -403,10 +398,6 @@ class StreamingStrategy implements LipsyncStrategy {
   }
 
   void _handleViseme(Map<String, dynamic> data) {
-    final int? seq = data['seq'] is int ? data['seq'] as int : null;
-    if (seq != null && seq != _activeSeq) {
-      return;
-    }
     _visemeController.add(
       VisemeEvent(
         viseme: data['value'],
@@ -440,20 +431,17 @@ class StreamingStrategy implements LipsyncStrategy {
     _playbackStarted = false;
     _bytesAccumulated = 0;
 
-    // Dem Orchestrator explizit signalisieren, dass die Session beendet ist
-    try {
-      _channel?.sink.add(jsonEncode({'type': 'stop'}));
-    } catch (_) {}
     // WebSocket schließen nach done → Container kann scale-down
     _closeWebSocket();
   }
 
   void _closeWebSocket() {
+    final packets = _packets, channel = _channel;
+    _packets = null;
+    _channel = null;
     try {
-      _channelSubscription?.cancel();
-      _channelSubscription = null;
-      _channel?.sink.close();
-      _channel = null;
+      packets?.cancel();
+      channel?.sink.close();
       debugPrint('🔌 WS closed (scale-down enabled)');
     } catch (e) {
       debugPrint('⚠️ WS close error: $e');
@@ -486,8 +474,7 @@ class StreamingStrategy implements LipsyncStrategy {
   void dispose() {
     _disposed = true;
     ++_activeSeq;
-    _channelSubscription?.cancel();
-    _channel?.sink.close();
+    _closeWebSocket();
     // Source explizit disposen
     try {
       _currentSource?.complete();

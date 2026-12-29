@@ -5,11 +5,15 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:livekit_client/livekit_client.dart' as lk;
 
 /// LiveKit‑Service mit Feature‑Gate.
-/// Wenn LIVEKIT_ENABLED != '1', verhalten sich join/leave no‑op (wie Stub).
+/// Only a confirmed connection can be used to start a publisher.
 class LiveKitService {
   static final LiveKitService _instance = LiveKitService._internal();
   factory LiveKitService() => _instance;
-  LiveKitService._internal();
+  LiveKitService._internal() : _testRoom = null;
+  @visibleForTesting
+  LiveKitService.testing(lk.Room Function() createRoom)
+    : _testRoom = createRoom;
+  final lk.Room Function()? _testRoom;
 
   final ValueNotifier<bool> connected = ValueNotifier<bool>(false);
   // Verbindungsstatus für UI (idle/connecting/connected/reconnecting/disconnected/ended)
@@ -19,8 +23,8 @@ class LiveKitService {
   lk.Room? _room;
   lk.EventsListener<lk.RoomEvent>? _listener;
   String? _roomName;
-  bool _manualStop = false;
-  int _reconnectAttempts = 0;
+  int _session = 0;
+  Timer? _retry;
 
   // Beobachtbarer Remote-Video-Track (für Rendering)
   final ValueNotifier<lk.VideoTrack?> remoteVideo =
@@ -34,118 +38,94 @@ class LiveKitService {
   bool get isConnected => connected.value;
   String? get roomName => _roomName;
   Stream<lk.RoomEvent> get events => _events.stream;
-  lk.Room? get room => _room; // Public access für Mikrofon-Toggle
+  lk.Room? get room => isConnected ? _room : null;
 
   bool get _enabled => (dotenv.env['LIVEKIT_ENABLED'] ?? '').trim() == '1';
   String get _lkUrl => (dotenv.env['LIVEKIT_URL'] ?? '').trim();
 
-  /// Join LiveKit‑Room. Erfordert LIVEKIT_ENABLED=1 und gültige URL/TOKEN.
-  /// Bei deaktiviertem Flag verhält sich die Methode wie der frühere Stub
-  /// (setzt nur den lokalen Status), damit die App stabil bleibt.
   Future<bool> join({
     required String room,
     required String token,
     String? urlOverride,
+    bool Function()? authorized,
   }) async {
-    _manualStop = false;
-    connectionStatus.value = 'connecting';
+    final session = ++_session;
+    _retry?.cancel();
     _roomName = room;
-
-    if (!_enabled) {
-      connected.value = true; // Stub‑Verhalten
-      connectionStatus.value = 'connected';
-      return true;
-    }
-    final String serverUrl =
-        (urlOverride != null && urlOverride.trim().isNotEmpty)
-        ? urlOverride.trim()
+    connectionStatus.value = 'connecting';
+    await _release();
+    if (session != _session) return false;
+    final test = _testRoom != null;
+    final url = urlOverride?.trim() ?? '';
+    final server = url.isNotEmpty
+        ? url
+        : test
+        ? ''
         : _lkUrl;
-    if (serverUrl.isEmpty || token.trim().isEmpty) {
+    if ((!test && !_enabled) ||
+        server.isEmpty ||
+        room.isEmpty ||
+        token.trim().isEmpty) {
+      _end(session);
       return false;
     }
 
-    // vorhandene Session schließen
-    if (_room != null) {
-      await leave();
-    }
-
-    // Room mit AUDIO OPTIONS wie bithumanProd!
-    final lk.Room roomObj = lk.Room(
-      roomOptions: const lk.RoomOptions(
-        adaptiveStream: true,
-        dynacast: true,
-        defaultAudioPublishOptions: lk.AudioPublishOptions(dtx: true),
-        defaultVideoPublishOptions: lk.VideoPublishOptions(simulcast: true),
-      ),
-    );
-    // Listener erstellen und Events relayn + Tracks beobachten
-    final lis = roomObj.createListener();
-    lis.on<lk.RoomEvent>((e) => _events.add(e));
-
-    // DEBUG: Participant Connected
-    lis.on<lk.ParticipantConnectedEvent>((e) {
-      debugPrint('Participant connected');
-    });
-
-    // DEBUG: Track Published
-    lis.on<lk.TrackPublishedEvent>((e) {
-      debugPrint('Track published: ${e.publication.kind}');
-    });
-
-    // DEBUG: Track Subscribed
-    lis.on<lk.TrackSubscribedEvent>((e) {
-      debugPrint('Track subscribed: ${e.track.kind}');
-      final t = e.track;
-      if (t is lk.RemoteVideoTrack) {
-        debugPrint('🎬 REMOTE VIDEO TRACK SET!');
-        remoteVideo.value = t;
+    // Keep retries tied to the exact server and short-lived ticket issued
+    // for this room. No ticket is persisted or shared with a later login.
+    bool current() => session == _session && (authorized?.call() ?? true);
+    Future<bool> connect(int retry) async {
+      if (!current()) {
+        _end(session);
+        return false;
       }
-    });
-
-    lis.on<lk.TrackUnsubscribedEvent>((e) {
-      debugPrint('❌ TRACK UNSUBSCRIBED: ${e.track.kind}');
-      if (remoteVideo.value == e.track) {
-        remoteVideo.value = null;
-      }
-    });
-
-    lis.on<lk.ParticipantDisconnectedEvent>((e) {
-      debugPrint('Participant disconnected');
-      // Wenn der Publisher geht, Video-Track zurücksetzen
-      remoteVideo.value = null;
-    });
-
-    // Voice Activity Detection: DEAKTIVIERT - Manuelles Mikrofon nur
-    // lis.on<lk.LocalTrackPublishedEvent>((e) {
-    //   if (e.publication.kind == lk.TrackType.AUDIO) {
-    //     _setupAudioLevelMonitoring(roomObj);
-    //   }
-    // });
-    lis.on<lk.RoomDisconnectedEvent>((e) async {
-      connected.value = false;
-      if (_manualStop) {
-        connectionStatus.value = 'ended';
-        return;
-      }
-      connectionStatus.value = 'reconnecting';
-      if (_reconnectAttempts >= 3) {
-        connectionStatus.value = 'disconnected';
-        return;
-      }
-      _reconnectAttempts += 1;
-      final delayMs = 500 * (1 << (_reconnectAttempts - 1));
-      // Neuer Verbindungsaufbau mit gespeicherter URL/Token
-      Future(() async {
-        await Future.delayed(Duration(milliseconds: delayMs));
-        if (_manualStop) return;
-        final url = (dotenv.env['LIVEKIT_URL'] ?? '').trim();
-        final token = (dotenv.env['LIVEKIT_LAST_TOKEN'] ?? '').trim();
-        if (url.isEmpty || token.isEmpty) {
-          connectionStatus.value = 'disconnected';
+      final joined = await _connect(session, server, token, current, () {
+        if (!current()) {
+          _end(session);
           return;
         }
-        try {
-          final lk.Room nr = lk.Room(
+        connectionStatus.value = 'reconnecting';
+        _retry = Timer(const Duration(milliseconds: 500), () => connect(1));
+      });
+      if (joined) return true;
+      if (!current() || retry == 0 || retry >= 3) {
+        _end(session);
+        return false;
+      }
+      if (retry < 0) {
+        await Future<void>.delayed(const Duration(seconds: 2));
+        return connect(0);
+      }
+      _retry = Timer(
+        Duration(milliseconds: 500 * (1 << retry)),
+        () => connect(retry + 1),
+      );
+      return false;
+    }
+
+    // Two initial attempts. A later disconnect begins a fresh bounded
+    // sequence of reconnects at 500 ms, 1 s and 2 s.
+    return connect(-1);
+  }
+
+  void _end(int session) {
+    if (session != _session) return;
+    _roomName = null;
+    connected.value = false;
+    connectionStatus.value = 'disconnected';
+  }
+
+  Future<bool> _connect(
+    int session,
+    String server,
+    String token,
+    bool Function() current,
+    VoidCallback disconnected,
+  ) async {
+    lk.Room? candidate;
+    try {
+      final next = candidate =
+          _testRoom?.call() ??
+          lk.Room(
             roomOptions: const lk.RoomOptions(
               adaptiveStream: true,
               dynacast: true,
@@ -155,103 +135,85 @@ class LiveKitService {
               ),
             ),
           );
-          final lis2 = nr.createListener();
-          lis2.on<lk.RoomEvent>((e) => _events.add(e));
-          lis2.on<lk.TrackSubscribedEvent>((e) {
-            final t = e.track;
-            if (t is lk.RemoteVideoTrack) {
-              remoteVideo.value = t;
-            }
-          });
-          lis2.on<lk.TrackUnsubscribedEvent>((e) {
-            if (remoteVideo.value == e.track) {
-              remoteVideo.value = null;
-            }
-          });
-          lis2.on<lk.ParticipantDisconnectedEvent>((e) {
-            remoteVideo.value = null;
-          });
-          _listener = lis2;
-          await nr.connect(url, token);
-          _room = nr;
-          connected.value = true;
-          connectionStatus.value = 'connected';
-          _reconnectAttempts = 0;
-
-          // MIKROFON DEAKTIVIERT bei Reconnect - wird manuell aktiviert
-          try {
-            await nr.localParticipant?.setMicrophoneEnabled(false);
-            debugPrint(
-              '🎤 Microphone DISABLED after reconnect (manual activation only)',
-            );
-          } catch (_) {}
-        } catch (_) {}
+      _room = next;
+      bool active() => session == _session && identical(_room, next);
+      var lost = false;
+      final listener = _listener = next.createListener();
+      listener.on<lk.RoomEvent>((event) {
+        if (active()) _events.add(event);
       });
-    });
-
-    try {
-      debugPrint('LiveKit connecting');
-      await roomObj.connect(
-        serverUrl,
-        token,
-        connectOptions: const lk.ConnectOptions(autoSubscribe: true),
-      );
-      _room = roomObj;
-      _listener = lis;
-      connected.value = true;
-      connectionStatus.value = 'connected';
-      _reconnectAttempts = 0;
-
-      // MIKROFON DEAKTIVIERT by default - wird manuell aktiviert beim Recording
-      try {
-        await roomObj.localParticipant?.setMicrophoneEnabled(false);
-        debugPrint(
-          '🎤 Microphone DISABLED by default (manual activation only)',
-        );
-      } catch (e) {
-        debugPrint('Could not disable microphone (${e.runtimeType})');
+      listener.on<lk.TrackSubscribedEvent>((event) {
+        final track = event.track;
+        if (active() && track is lk.RemoteVideoTrack) remoteVideo.value = track;
+      });
+      listener.on<lk.TrackUnsubscribedEvent>((event) {
+        if (active() && remoteVideo.value == event.track) {
+          remoteVideo.value = null;
+        }
+      });
+      listener.on<lk.ParticipantDisconnectedEvent>((event) {
+        if (active()) remoteVideo.value = null;
+      });
+      listener.on<lk.RoomDisconnectedEvent>((event) {
+        if (!active()) return;
+        lost = true;
+        if (!isConnected) return;
+        unawaited(_release());
+        disconnected();
+      });
+      await next
+          .connect(
+            server,
+            token,
+            connectOptions: const lk.ConnectOptions(autoSubscribe: true),
+          )
+          .timeout(const Duration(seconds: 8));
+      if (!active()) return false;
+      if (!lost && current()) {
+        await next.localParticipant
+            ?.setMicrophoneEnabled(false)
+            .timeout(const Duration(seconds: 3));
       }
-
-      debugPrint('LiveKit connected');
-      return true;
-    } catch (e) {
-      debugPrint('LiveKit connection failed (${e.runtimeType})');
-      try {
-        await roomObj.dispose();
-      } catch (_) {}
-      _room = null;
-      _listener = null;
-      connected.value = false;
-      connectionStatus.value = 'disconnected';
+      if (!active()) return false;
+      if (lost || !current()) {
+        await _release();
+        return false;
+      }
+      connectionStatus.value = 'connected';
+      connected.value = true;
+      return active() && current();
+    } catch (error) {
+      debugPrint('LiveKit connection failed (${error.runtimeType})');
+      if (session == _session && identical(candidate, _room)) await _release();
       return false;
     }
   }
 
-  /// Leave/Dispose der aktuellen Session (no‑op bei deaktiviertem Flag).
-  Future<void> leave() async {
-    final lk.Room? r = _room;
-    _manualStop = true;
+  Future<void> _release() async {
+    final previous = _room;
+    final listener = _listener;
     _room = null;
-    _roomName = null;
-    connected.value = false;
-    connectionStatus.value = 'ended';
-    remoteVideo.value = null;
-
-    if (!_enabled) return; // Stub‑Verhalten
-
-    try {
-      await _listener?.dispose();
-    } catch (_) {}
     _listener = null;
+    connected.value = false;
+    remoteVideo.value = null;
+    try {
+      await listener?.dispose();
+    } catch (_) {}
+    try {
+      await previous?.disconnect().timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    try {
+      await previous?.dispose().timeout(const Duration(seconds: 2));
+    } catch (_) {}
+  }
 
-    if (r != null) {
-      try {
-        await r.disconnect();
-      } catch (_) {}
-      try {
-        await r.dispose();
-      } catch (_) {}
-    }
+  Future<void> leave() async {
+    ++_session;
+    _retry?.cancel();
+    _retry = null;
+    _roomName = null;
+    connectionStatus.value = 'ended';
+    await _release();
   }
 
   // Voice Activity Detection DEAKTIVIERT - nur manuelles Mikrofon
@@ -310,6 +272,7 @@ class LiveKitService {
     await _events.close();
     _vadTimer?.cancel();
     connected.dispose();
+    connectionStatus.dispose();
     remoteVideo.dispose();
     isSpeaking.dispose();
     audioLevel.dispose();

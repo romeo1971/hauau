@@ -56,10 +56,37 @@ export function refundServiceFunds(profile: Profile | undefined, amount: number,
   };
 }
 
+// Record the debt actually cleared in the same transaction. The original
+// service amount stays in the receipt's credit unit, the offset is in cents.
+export function serviceRefundPosting(profile:Profile|undefined,amount:number,earned:number){
+  const changes=refundServiceFunds(profile,amount,earned);
+  const debtOffsetCents=(profile?.sellerDebtCents??0)-changes.sellerDebtCents;
+  return {changes,debtOffsetCents};
+}
+
 export const mediaMinimumFeeCents = 7;
 
 // Amounts are EUR cents, including credit sales. A fully reversed sale has no commission.
 export const mediaCommissionBps=1000;
+
+export function creditSaleUnavailable(){
+  return new HttpsError('failed-precondition',
+    'Diese Auswahl kann gerade nicht mit Credits gekauft werden. Es wurden keine Credits abgebucht.',
+    {reason:'credit_sale_unavailable'});
+}
+
+// Use the very same balance rules as posting the sale. Existing debt may
+// remain or decrease. Purchased or gifted credits never cover a shortfall.
+export function creditSaleCovered(profile:Profile,net:number){
+  // Only a new sale that draws on existing proceeds requires an unfrozen wallet.
+  if(profile.creditsFrozen&&net<0)return false;
+  return postSellerFunds(profile,net).changes.sellerDebtCents <= (profile.sellerDebtCents??0);
+}
+
+export function creditSaleProceeds(gross:number,fee:ReturnType<typeof roundedSaleFees>){
+  return gross-fee.commissionCents-fee.licenseCents;
+}
+
 export function mediaCommission(grossCents: number, minimumCents: number, basisPoints=mediaCommissionBps) {
   return grossCents === 0 ? 0 : Math.max(minimumCents, Math.round(grossCents*basisPoints/10000));
 }

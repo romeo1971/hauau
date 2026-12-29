@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/models/avatar_data.dart';
@@ -19,6 +20,84 @@ PublicAvatarPage page(List<String> ids, [String? next]) => (
 Future<void> drain() => Future<void>.delayed(Duration.zero);
 
 void main() {
+  test(
+    'only contiguous public edits can skip unrelated profile and favorite reads',
+    () {
+      PublicAvatarRevision marker(
+        int revision, {
+        int? prior,
+        int? group,
+        int? scoped,
+      }) => PublicAvatarRevision({
+        'revision': Timestamp(revision, 0),
+        if (prior != null) 'previousRevision': Timestamp(prior, 0),
+        'profileGroup': ?group,
+        if (group != null) 'profileRevision': Timestamp(scoped ?? revision, 0),
+      });
+      const ids = ['legacy-000', 'legacy-001'];
+      final first = marker(1);
+      final other = marker(2, prior: 1, group: 46);
+      final own = marker(3, prior: 2, group: 44);
+      expect(first.affects(null, ids), isTrue);
+      expect(other.affects(first, ids), isFalse);
+      expect(own.affects(other, ids), isTrue);
+      expect(own.affects(other, ['legacy-001']), isFalse);
+      expect(own.affects(first, ['legacy-001']), isTrue);
+      expect(marker(4).affects(own, ids), isTrue);
+      expect(
+        marker(4, prior: 2, group: 46, scoped: 3).affects(other, ids),
+        isTrue,
+      );
+      expect(PublicAvatarRevision(null).affects(own, ids), isTrue);
+    },
+  );
+
+  test(
+    'a scoped favorite edit preserves only unaffected public rows',
+    () async {
+      final old = PublicAvatarRevision({'revision': Timestamp(20, 0)});
+      final edit = PublicAvatarRevision({
+        'revision': Timestamp(21, 0),
+        'profileRevision': Timestamp(21, 0),
+        'previousRevision': Timestamp(20, 0),
+        'profileGroup': 65,
+      });
+      final rows = [
+        for (final id in ['A', 'B', 'C', 'D', 'Ł'])
+          AvatarData.fromMap({...profile(id), 'isPublic': id != 'C'}),
+      ];
+      const ids = ['A', 'B', 'C', 'Ł'];
+      final kept = edit.unchangedFavorites(old, rows, ids);
+      expect(kept.keys, ['B']);
+      final reads = <String>[];
+      final updated = await PublicAvatarService.favoriteProfiles(ids, (
+        id,
+      ) async {
+        reads.add(id);
+        return id == 'A' ? profile(id) : null;
+      }, unchanged: kept);
+      // Ł shares the UTF-16 group with A. Private C always needs fresh access.
+      expect(reads, ['A', 'C', 'Ł']);
+      expect(updated.map((row) => row.id), ['A', 'B']);
+      expect(updated.last, same(rows[1]));
+      expect(edit.unchangedFavorites(null, rows, ids), isEmpty);
+      expect(
+        edit.unchangedFavorites(
+          PublicAvatarRevision({'revision': Timestamp(19, 0)}),
+          rows,
+          ids,
+        ),
+        isEmpty,
+      );
+      expect(
+        PublicAvatarRevision({
+          'revision': Timestamp(21, 0),
+        }).unchangedFavorites(old, rows, ids),
+        isEmpty,
+      );
+    },
+  );
+
   test(
     'a failed feed clip is retried once on return while confirmed absence stays cached',
     () async {
@@ -561,6 +640,46 @@ void main() {
     expect(avatar(now + 60000).copyWith().offersPrivateChat, isTrue);
     expect(avatar(now + 60000).toMap(), isNot(contains('privateChatUntilMs')));
   });
+
+  test(
+    'playback survives directory checks but a revoked profile is cleared',
+    () async {
+      final reads = <Completer<Map<String, dynamic>?>>[];
+      final seen = <String?>[];
+      final active = {
+        'id': 'live',
+        'privateChatUntilMs': DateTime.now().millisecondsSinceEpoch + 60000,
+      };
+      final listener = PublicAvatarService.watchPublicProfile(
+        changes.stream,
+        () {
+          reads.add(Completer<Map<String, dynamic>?>());
+          return reads.last.future;
+        },
+        playback: true,
+      ).listen((data) => seen.add(data?['id'] as String?), onError: errors.add);
+      addTearDown(listener.cancel);
+      changes.add(true);
+      reads.single.complete(active);
+      await drain();
+      changes.add(true);
+      changes.add(true);
+      expect(reads, hasLength(2));
+      expect(seen, ['live']);
+      reads.last.complete(null);
+      await drain();
+      expect(reads, hasLength(3));
+      expect(errors, isEmpty);
+      reads.last.complete(active);
+      await drain();
+      expect(seen, ['live', 'live']);
+      changes.add(true);
+      reads.last.complete(null);
+      await drain();
+      expect(seen, ['live', 'live', null]);
+      expect(errors.single, isA<PrivateChatUnavailable>());
+    },
+  );
 
   test(
     'expired playback is hidden before checking renewal or returning to the feed',

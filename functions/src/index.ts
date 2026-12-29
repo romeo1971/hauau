@@ -14,6 +14,8 @@ import { generateSpeech, validateTextLength } from './textToSpeech';
 import { generateLipsyncVideo, validateVideoRequest } from './vertexAI';
 import { getConfig } from './config';
 import { RAGService } from './rag_service';
+import {providerWork} from './providerWork';
+import { PineconeService } from './pinecone_service';
 import {documentImportSeconds,runAccountDocumentImport} from './accountErasure';
 import {avatarProfileFacts} from './avatarProfileFacts';
 import { authorizeAvatar, authorizedMaintenance, verifiedCaller, verifiedToken } from './avatarHttpAccess';
@@ -31,16 +33,18 @@ import {uploadVideoPoster} from './videoPoster';
 import {finishReportDeletion} from './avatarModeration';
 import { applyAudioThumbnail, createAudioWaveform } from './audioWaveform';
 import { cleanupDeletedMedia, cleanupDeletedAsset, cleanupDeletedObject, cleanupRevisionJob, cleanupCancelledGalleryUpload, resolveAbandonedGalleryUpload, reconcileGalleryUploads, cleanupMediaReplacement, reconcileMediaEdits } from './mediaDeletion';
-import { attachVideoPoster, mediaDocuments, needsVideoPoster, publishImageThumbnail, repairDocumentThumbs, repairOriginalName,
-  avatarImageObject, repairVideoDocuments, restoreSelectedProfileCover, updateUnchanged } from './mediaMaintenance';
+import { attachVideoPoster, mediaDocuments, needsVideoPoster, repairImageThumbnail, repairDocumentThumbs, repairOriginalName,
+  repairVideoDocuments, restoreSelectedProfileCover, updateUnchanged } from './mediaMaintenance';
 import * as functionsStorage from 'firebase-functions/v2/storage';
 import { onRequest } from 'firebase-functions/v2/https';
 
 // Exports
 export {indexAvatarFavoriteMembers} from './avatarFavoriteMembers';
 export {avatarAccess, indexPrivateAvatarNames} from './avatarAccess';
+export {resumeAvatarMediaRevocation} from './avatarMediaRevocation';
 export {moderateAvatar, resolveReportedAuthor} from './avatarModeration';
 import {reconcileProfileUploads} from './accountErasure';
+import {reconcileHistoricalCopies} from './mediaMoment';
 export {manageAccountErasure, onHauauAccountDeleted, processAccountErasure, retireProfileImage} from './accountErasure';
 export * from './avatarChat';
 export {artistIndex} from './campaignArtistIndex';
@@ -59,10 +63,10 @@ export {reserveOwnerStorage, ownerObjectFinalized, ownerObjectDeleted} from './o
 export * from './invoiceGenerator';
 export {
   cancelMediaCheckout, copyMediaToMoments, createMediaCheckoutSession,
-  handleMediaPurchaseWebhook, mediaCheckoutWebhook,
+  handleMediaPurchaseWebhook, mediaCheckoutWebhook, verifyMediaCheckoutReturn,
 } from './mediaCheckout';
 export * from './stripeConnect';
-export {sellerWithdrawal} from './sellerWithdrawal';
+export {sellerWithdrawal,reconcileSellerWithdrawals} from './sellerWithdrawal';
 export {settleMediaConnectSale,retryMediaConnectSales} from './mediaConnectSettlement';
 export {reconcileMediaSellerTaxRefund} from './mediaSellerTax';
 export * from './paymentMethods';
@@ -70,9 +74,11 @@ export * from './mediaPurchase';
 export {circleAction} from './circles';
 export {fanVideoAction,expireFanVideos} from './fanVideos';
 export {ghostLabelAction,ghostRelease} from './ghostLabels';
-export {ghostCashCheckout} from './ghostCash';
+export {ghostCashCheckout,reconcileGhostCash} from './ghostCash';
 export {ghostCreditOverview} from './ghostWallet';
 export {ghostAvatarShare} from './ghostAvatarShare';
+export {avatarSharePage} from './avatarSharePage';
+export {prepareAvatarShareImage} from './avatarShareImage';
 export {timelineAdAction,closeTimelineAds} from './timelineAds';
 export {campaignMediaCheckout} from './campaignCart';
 export {campaignMediaDownload} from './campaignDownloads';
@@ -227,7 +233,7 @@ export {gravityChatAd} from './gravityChatAd';
 export {notifyCampaignInvitationChange,notifyCampaignConsentChange} from './campaignInvitationChanges';
 export {suggestCampaignCandidates} from './campaignDiscovery';
 export {manageAdConnections} from './adConnections';
-export {processPromotionCampaigns,paidPromotion,startCampaignAdBooking,retryCampaignAdBookings} from './campaignDelivery';
+export {campaignWithdrawal,processPromotionCampaigns,paidPromotion,startCampaignAdBooking,retryCampaignAdBookings} from './campaignDelivery';
 export {syncPreparedAnswer, preparedChatContext} from './preparedAnswerIndex';
 
 // Spiegelung: invoiceAnchors → Transaktion (verhindert UI‑Flackern und doppelte Reads)
@@ -332,7 +338,7 @@ export const testTTS = functions
         }
 
         // 2) Fallback: Google TTS
-        const ttsResponse = await generateSpeech({ text, languageCode: 'de-DE' });
+        const ttsResponse = await generateSpeech({ text, languageCode: 'de-DE', audioEncoding: 'MP3' });
         res.setHeader('Content-Type', 'audio/mpeg');
         res.setHeader('Content-Length', ttsResponse.audioContent.length.toString());
         res.send(ttsResponse.audioContent);
@@ -403,12 +409,10 @@ export const cleanAllAvatarsNow = functions
 async function runBackfillThumbsForAvatar(avatarId: string) {
   const avatar = admin.firestore().collection('avatars').doc(avatarId);
   const rows = await mediaDocuments(avatar);
-  let updated = await repairDocumentThumbs(avatar, admin.storage().bucket(), rows);
+  const bucket=admin.storage().bucket();
+  let updated = await repairDocumentThumbs(avatar, bucket, rows);
   for (const row of rows) {
-    const url = row.get('url');
-    if (row.ref.parent.id === 'images' && !row.get('thumbUrl') && typeof url === 'string' && url) {
-      if (await updateUnchanged(row, {thumbUrl: url})) updated++;
-    }
+    if (await repairImageThumbnail(row,bucket)) updated++;
   }
   return {updatedThumbs: updated, mediaCount: rows.length};
 }
@@ -629,37 +633,7 @@ export const onMediaCreateSetImageThumb = functions
     try {
       const collectionId = ctx.params.collectionId as string;
       if (collectionId !== 'images') return;
-      const data = snap.data() as any;
-      if (!data) return;
-      if (data.thumbUrl) return;
-      const url = data.url as string | undefined;
-      if (!url) return;
-      const bucket = admin.storage().bucket();
-      const path = avatarImageObject(url, bucket.name, ctx.params.avatarId, data.storagePath);
-      if (!path) return;
-      const [buf] = await bucket.file(path).download();
-      const meta = await sharp(buf).metadata();
-      const ar = (meta.width || 1) / (meta.height || 1);
-      const portrait = ar < 1.0;
-      const targetAR = portrait ? 9/16 : 16/9;
-      // zentriertes Crop auf targetAR
-      let width = meta.width || 0;
-      let height = meta.height || 0;
-      if (width <= 0 || height <= 0) return;
-      let cropW = width;
-      let cropH = Math.round(width / targetAR);
-      if (cropH > height) {
-        cropH = height;
-        cropW = Math.round(cropH * targetAR);
-      }
-      const left = Math.max(0, Math.floor((width - cropW) / 2));
-      const top = Math.max(0, Math.floor((height - cropH) / 2));
-      const outBuf = await sharp(buf)
-        .extract({ left, top, width: cropW, height: cropH })
-        .resize(720)
-        .jpeg({ quality: 80 })
-        .toBuffer();
-      await publishImageThumbnail(snap, admin.storage().bucket(), outBuf, targetAR);
+      await repairImageThumbnail(snap,admin.storage().bucket());
     } catch (e) {
       console.warn('onMediaCreateSetImageThumb error');
     }
@@ -776,7 +750,8 @@ export const fixVideoAspectRatios = functions
           }
         }
         
-        res.status(200).json({ success: true, results, total: results.length });
+        const failed = results.filter(r=>r.status==='error').length;
+        res.status(failed ? 207 : 200).json({ success: !failed, failed, results, total: results.length });
       } catch (e: any) {
         res.status(500).json({ error: 'Aspect ratio update failed' });
       }
@@ -986,7 +961,7 @@ export const processDocument = functions
   .runWith({
     timeoutSeconds: documentImportSeconds,
     memory: '1GB',
-    secrets: ['PINECONE_API_KEY','OPENAI_API_KEY'],
+    secrets: ['PINECONE_API_KEY','MISTRAL_API_KEY','OPENAI_API_KEY'],
   })
   .https
   .onRequest(async (req, res) => {
@@ -998,13 +973,27 @@ export const processDocument = functions
         }
 
         const { userId, avatarId, documentId, content, metadata } = req.body;
+        if (userId === 'global' && avatarId == null && req.body.action === 'replacePersonas') {
+          if (!await authorizedMaintenance(req,res)) return;
+          const {personas} = req.body;
+          const write = () => new PineconeService().replacePersonas(personas, documentImportSeconds);
+          if (!await runAccountDocumentImport(userId,write)) { res.sendStatus(403); return; }
+          res.status(200).json({success:true,count:personas.length});
+          return;
+        }
         
         if (!userId || !documentId || !content || !metadata) {
           res.status(400).json({ error: 'userId, documentId, content und metadata sind erforderlich' });
           return;
         }
 
-        if (avatarId != null ? !await authorizeAvatar(req, res, userId, avatarId) : !await verifiedCaller(req, res, userId)) return;
+        if (userId === 'global' && avatarId == null) {
+          if (!await authorizedMaintenance(req, res)) return;
+          if (metadata.type !== 'text' || !Array.isArray(metadata.tags) || !metadata.tags.includes('scope:global_base') ||
+              typeof documentId !== 'string' || !/^[\w.-]+\.txt#\d+$/.test(documentId) || typeof content !== 'string') {
+            res.sendStatus(400);return;
+          }
+        } else if (avatarId != null ? !await authorizeAvatar(req, res, userId, avatarId) : !await verifiedCaller(req, res, userId)) return;
         const write=()=>new RAGService().processUploadedDocument(userId, documentId, content, {...metadata,userId}, avatarId);
         if(!await runAccountDocumentImport(userId,write,avatarId)){res.sendStatus(403);return;}
 
@@ -1050,23 +1039,28 @@ export const generateAvatarResponse = functions
 
         // Visitor chat uses avatarChat, which checks the Circle and books a turn.
         const access = avatarId != null ? await authorizeAvatar(req, res, userId, avatarId) : undefined;
-        if (avatarId != null ? !access : !await verifiedCaller(req, res, userId)) return;
-        if (avatarId == null && (await admin.firestore().doc('accountErasures/'+userId).get()).exists) {
-          res.sendStatus(403); return;
+        if (avatarId != null && !access) return;
+        if (avatarId == null) {
+          const caller=await verifiedCaller(req,res,userId);
+          if(!caller)return;
+          if(caller.firebase?.sign_in_provider==='anonymous'){res.sendStatus(403);return;}
         }
-        const ragService = new RAGService();
-        const response = await ragService.generateAvatarResponse({
+        const input=JSON.stringify([avatarId,query.trim(),context,maxTokens,temperature]);
+        const response = await providerWork(userId,'rag',input,300_000,()=>new RAGService().generateAvatarResponse({
           userId, avatarId,
           avatarProfile: avatarProfileFacts(access?.avatar.data()),
           query,
           context,
           maxTokens,
           temperature,
-        });
+        }));
 
         res.status(200).json(response);
 
       } catch (error) {
+        const code=(error as {code?:string})?.code;
+        if(code==='resource-exhausted'){res.sendStatus(429);return;}
+        if(code==='permission-denied'){res.sendStatus(403);return;}
         res.status(500).json({error:'Avatar-Antwort-Generierung fehlgeschlagen'});
       }
     });
@@ -1142,11 +1136,13 @@ export const reconcileAbandonedGalleryUploads = functions.region('us-central1')
   .runWith({timeoutSeconds:540})
   .pubsub.schedule('every 24 hours')
   .onRun(async () => {
-    await Promise.all([
+    const results = await Promise.allSettled([
       reconcileGalleryUploads(admin.firestore(), admin.storage().bucket(), Date.now()),
       reconcileProfileUploads(Date.now()),
+      reconcileHistoricalCopies(Date.now()),
       reconcileMediaEdits(admin.firestore(), admin.storage().bucket(), Date.now()),
     ]);
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
   });
 
 export const onGalleryUploadCancelled = functions.region('us-central1')
@@ -1213,12 +1209,14 @@ export const backfillOriginalFileNames = functions
           }
         }
 
-        res.status(200).json({ 
-          success: true, 
+        const errors=results.filter(r=>r.status==='error');
+        res.status(errors.length ? 207 : 200).json({
+          success: errors.length===0, failed:errors.length,
           updated,
           skipped,
-          total: updated + skipped,
-          results: results.slice(0, 100), // Nur erste 100 für Ausgabe
+          total: updated + skipped + errors.length,
+          results: [...errors,...results.filter(r=>r.status!=='error')].slice(0,100),
+          truncated:results.length>100,
         });
       } catch (e: any) {
         res.status(500).json({ error: 'Processing failed' });
@@ -1320,10 +1318,11 @@ export const generateMissingVideoThumbs = functions
           }
         }
 
-        res.status(200).json({
-          success: true,
-          processed,
-          results: results.slice(0, 100),
+        const errors=results.filter(r=>r.status==='error');
+        res.status(errors.length ? 207 : 200).json({
+          success:errors.length===0, failed:errors.length,
+          processed, total:results.length, truncated:results.length>100,
+          results:[...errors,...results.filter(r=>r.status!=='error')].slice(0,100),
         });
       } catch (e: any) {
         console.error('Generate-Thumbnails-Fehler');

@@ -8,6 +8,7 @@ import '../services/localization_service.dart';
 import '../theme/app_theme.dart';
 import 'custom_currency_select.dart';
 import 'custom_price_field.dart';
+import 'media_credit_loss_dialog.dart';
 import 'media_price_amount.dart';
 import 'media_music_rights.dart';
 import 'media/parental_advisory.dart';
@@ -126,6 +127,41 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
     FocusScope.of(context).unfocus();
     final submitted = draft;
     try {
+      final media = widget.media;
+      final seller = widget.sellerUid;
+      final affectsPrice =
+          changes.isEmpty ||
+          changes.keys.any(
+            (key) => const {
+              'isFree',
+              'price',
+              'currency',
+              'useGlobalPrice',
+              'creditPriceEurCents',
+            }.contains(key),
+          );
+      if (affectsPrice) {
+        int? resultingPrice() => effectiveMediaCredits(
+          AvatarMedia.fromMap({...widget.media.toMap(), ...changes}),
+          widget.standard,
+        );
+        final next = resultingPrice();
+        final changed =
+            next != effectiveMediaCredits(media, widget.standard) ||
+            changes.containsKey('creditPriceEurCents') ||
+            !media.hasSaleRightsFor(seller);
+        if (changed && creditSaleLosesMoney(next)) {
+          final accepted = await confirmCreditLoss(context, [next]);
+          if (!mounted ||
+              !accepted ||
+              seller != widget.sellerUid ||
+              !identical(submitted, draft) ||
+              !media.isSamePriceSource(widget.media) ||
+              next != resultingPrice()) {
+            return;
+          }
+        }
+      }
       if (await widget.onSave(changes)) submitted._useGlobal = null;
     } finally {
       if (mounted) setState(() => _saving = false);

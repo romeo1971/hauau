@@ -36,6 +36,68 @@ async function setup(){
   const f=fakeTransfers();f.owners.set(destination,seller.id);
   return {...f,seller,sale,job,book,charge,destination};
 }
+for(const point of ['before transfer','during recipient check','after transfer','legacy uncertain dispatch'])
+test('Connect refund protects the first transfer: '+point,async()=>{
+  const {book,job,charge,stripe,transfers,reversals}=await setup();
+  await book('sale');
+  const pump=()=>processConnectSale(job,stripe,false);
+  const refund={id:'re_'+job.id,object:'refund',charge,status:'succeeded',
+    balance_transaction:{id:'txn_'+job.id,amount:-1000,fee:0,currency:'eur',type:'refund'}};
+  stripe.refunds={retrieve:async()=>refund};
+  const repay=()=>reconcileSaleEvent({type:'refund.updated',data:{object:refund}},stripe);
+  const account=stripe.accounts.retrieve,send=stripe.transfers.create;
+  let calls=0;
+  stripe.transfers.create=async(...args)=>{
+    calls++;
+    const result=await send(...args);
+    if(point==='after transfer'&&calls===1)throw Error('lost response');
+    return result;
+  };
+  stripe.accounts.retrieve=async id=>{
+    if(point==='during recipient check')await repay();
+    else if(point!=='after transfer')throw Error('recipient temporarily unavailable');
+    return account(id);
+  };
+  await pump();
+  stripe.accounts.retrieve=account;
+  if(point==='legacy uncertain dispatch')await job.update({'operation.dispatched':true});
+  if(point!=='during recipient check')await repay();
+  assert.ok((await job.get()).get('targetNet')<=0);
+  await pump();await pump();
+  const sent=point==='after transfer'?1:0;
+  assert.equal(calls,sent);
+  assert.equal(transfers.size,sent);
+  assert.equal(reversals.size,sent);
+  assert.equal((await job.get()).get('transferredCents'),0);
+  if(point!=='legacy uncertain dispatch')assert.equal((await job.get()).get('operation'),undefined);
+  else assert.equal((await job.get()).get('manualReview'),true);
+});
+
+test('Connect refund protects against an unbound historical FX retry',async()=>{
+  const {book,job,stripe,transfers}=await setup();
+  await book('sale',{chargeCurrency:'usd'});
+  await job.update({sequence:1,operation:{amount:857,sequence:1,kind:'sale',dispatched:true,startedAt:Date.now()}});
+  await processConnectSale(job,stripe,false);
+  assert.equal(transfers.size,0);
+  assert.equal((await job.get()).get('manualReview'),true);
+});
+
+test('Connect refund protects a foreign transfer with identical group, amount and destination',async()=>{
+  const {book,job,stripe,transfers,reversals}=await setup();
+  await book('sale');
+  const send=stripe.transfers.create;
+  stripe.transfers.create=async(input,opts)=>{
+    await send({...input,source_transaction:'ch_unrelated'},opts);
+    throw Error('uncertain response');
+  };
+  await processConnectSale(job,stripe,false);
+  await job.update({targetNet:0});
+  await processConnectSale(job,stripe,false);
+  assert.equal(transfers.size,1);
+  assert.equal(reversals.size,0);
+  assert.equal((await job.get()).get('manualReview'),true);
+});
+
 test('Connect posting recovers a lost transfer and reversal, follows dispute movements and leaves spendable credits intact',async()=>{
   const {seller,book,sale,job,charge,stripe,transfers,reversals}=await setup();
   await book('sale');

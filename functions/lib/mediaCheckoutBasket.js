@@ -150,7 +150,7 @@ async function groupItems(items, uid, campaignId) {
     return { groups, requiresEuro };
 }
 async function checkoutBasket(uid, data, client, ip, origin, start) {
-    var _a, _b, _c, _d, _e, _f;
+    var _a, _b, _c, _d, _e, _f, _g;
     const token = (_a = data.resumeToken) !== null && _a !== void 0 ? _a : data.guestToken;
     let id, basket;
     if (data.action === 'basketStart' || data.action === 'basketQuote') {
@@ -256,18 +256,31 @@ async function checkoutBasket(uid, data, client, ip, origin, start) {
     const paidOrders = [], paidItemIndexes = [], purchasePages = [];
     const base = basket.origin + '/promotion.html?', result = { basket: id, paidOrders, paidItemIndexes, purchasePages, totalGroups: basket.groups.length,
         resumePage: base + 'basket=' + id + (key(token) && basket.tokenHash === digest(token) ? '#resume=' + token : '') };
+    const review = (order) => ({ ...result, state: 'review',
+        ...(order.get('reason') === 'music_review' && { refundStatus: order.get('refundStatus') || 'pending' }) });
     for (const g of basket.groups) {
         const order = db().collection('campaignMediaOrders').doc(g.order);
         const saved = await order.get(), state = saved.get('state');
-        if (state === 'expired' || state === 'review')
-            return { ...result, state, ...(state === 'expired' && (0, mediaCardAuthentication_1.declinedMediaReason)(saved.get('reason'))) };
+        if (state === 'review') {
+            if (saved.get('reason') === 'music_review' && saved.get('session') &&
+                ['pending', 'requires_action'].includes((_c = saved.get('refundStatus')) !== null && _c !== void 0 ? _c : 'pending')) {
+                // The signed notification may be delayed. Reconcile only the
+                // authorized basket's own payment, using the original account.
+                const { reconcileBuyerCart } = await Promise.resolve().then(() => __importStar(require('./campaignCart')));
+                await reconcileBuyerCart(saved, client());
+                return review(await order.get());
+            }
+            return review(saved);
+        }
+        if (state === 'expired')
+            return { ...result, state, ...(0, mediaCardAuthentication_1.declinedMediaReason)(saved.get('reason')) };
         if (basket.expiredGroup === g.order && !state)
             return { ...result, state: 'expired' };
         if (state !== 'paid') {
             if (!state && Date.now() - basket.createdAt >= 86400000)
                 return { ...result, state: 'expired' };
             try {
-                const next = await start((_c = basket.uid) !== null && _c !== void 0 ? _c : undefined, childData(basket, g), client, ip, basket.origin, { id, snapshot: g.snapshot, price: basket.price });
+                const next = await start((_d = basket.uid) !== null && _d !== void 0 ? _d : undefined, childData(basket, g), client, ip, basket.origin, { id, snapshot: g.snapshot, price: basket.price });
                 if ('url' in next)
                     return { ...result, state: 'open', order: g.order, session: next.session, url: next.url, purchasePage: base + 'order=' + g.order };
                 if (!('ok' in next) || !next.ok)
@@ -275,12 +288,13 @@ async function checkoutBasket(uid, data, client, ip, origin, start) {
             }
             catch (error) {
                 const e = error;
-                if (((_d = e.details) === null || _d === void 0 ? void 0 : _d.reason) === 'checkout_expired')
+                if (((_e = e.details) === null || _e === void 0 ? void 0 : _e.reason) === 'checkout_expired')
                     return { ...result, state: 'expired', ...(0, mediaCardAuthentication_1.declinedMediaReason)((await order.get()).get('reason')) };
-                if (((_e = e.details) === null || _e === void 0 ? void 0 : _e.reason) === 'music_refund' || (await order.get()).get('state') === 'review')
-                    return { ...result, state: 'review' };
+                const latest = await order.get();
+                if (((_f = e.details) === null || _f === void 0 ? void 0 : _f.reason) === 'music_refund' || latest.get('state') === 'review')
+                    return review(latest);
                 // Previous purchases are durable even when a remaining offer has changed.
-                if (paidOrders.length && ['failed-precondition', 'not-found', 'already-exists', 'permission-denied'].includes((_f = e.code) !== null && _f !== void 0 ? _f : '')) {
+                if (paidOrders.length && ['failed-precondition', 'not-found', 'already-exists', 'permission-denied'].includes((_g = e.code) !== null && _g !== void 0 ? _g : '')) {
                     const stopped = await db().runTransaction(async (tx) => {
                         if ((await tx.get(order)).exists)
                             return false;

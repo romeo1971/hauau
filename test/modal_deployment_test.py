@@ -14,6 +14,69 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ModalDeploymentTest(unittest.TestCase):
+    def test_legacy_join_checks_an_active_room_worker_and_never_issues_visitor_tokens(self):
+        import asyncio
+        import hashlib
+        import re
+        from types import SimpleNamespace as Obj
+        from unittest.mock import AsyncMock, Mock
+
+        class Error(Exception):
+            def __init__(self, status_code, detail):
+                self.status_code = status_code
+
+        source = ROOT / "modal_bithuman_complete_agent.py"
+        tree = ast.parse(source.read_text())
+        self.assertNotIn("/livekit/token", source.read_text())
+        deploy = (ROOT / "deploy_all_modal.sh").read_text().splitlines()
+        self.assertLess(deploy.index("modal deploy modal_bithuman_complete_agent.py"),
+                        deploy.index("modal deploy orchestrator/modal_app.py"))
+        tree.body = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)]
+        join = next(node for node in tree.body if node.name == "join")
+        endpoint = next(call for call in join.decorator_list if ast.unparse(call.func) == "modal.fastapi_endpoint")
+        self.assertIs(next(ast.literal_eval(k.value) for k in endpoint.keywords if k.arg == "requires_proxy_auth"), True)
+        for node in tree.body:
+            node.decorator_list = []
+        env = {}
+        scope = dict(os=Obj(getenv=env.get), re=re, asyncio=asyncio, hashlib=hashlib, print=Mock())
+        exec(compile(tree, str(source), "exec"), scope)
+        scope["run_agent"].local = scope["run_agent"]
+        room = "hauau-" + "0"*64
+        data = {"room": room, "agent_id": "fixture"}
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        api = Obj(LiveKitAPI=lambda: client, ListParticipantsRequest=Obj,
+                  ParticipantInfo=Obj(AGENT=4, STANDARD=0, ACTIVE=2))
+        visitor = Obj(kind=0, state=2, sid="current")
+        worker = Obj(kind=4, state=2, attributes={"hauau.visitor":"old",
+                     "hauau.agent": hashlib.sha256(b"fixture").hexdigest()})
+        client.room.list_participants.return_value = Obj(participants=[visitor, worker])
+        call = lambda body: asyncio.run(scope["join"](body))
+        with patch.dict(sys.modules, {"livekit": Obj(api=api), "fastapi": Obj(HTTPException=Error)}):
+            self.assertEqual(call(data)["status"], "ignored")
+            env["LIVE_VOICE_CHAT"] = "1"
+            self.assertEqual(call({"health": True})["status"], "ok")
+            with self.assertRaises(Error) as invalid:
+                call({"room": "wrong", "agent_id": "fixture"})
+            self.assertEqual(invalid.exception.status_code, 400)
+            client.room.list_participants.assert_not_awaited()
+            with self.assertRaises(Error) as stale:
+                call(data)
+            self.assertEqual(stale.exception.status_code, 503)
+            worker.attributes["hauau.visitor"] = visitor.sid
+            self.assertEqual(call(data), dict(status="already_running", **data))
+            client.room.list_participants.assert_awaited_with(Obj(room=room))
+            with self.assertRaises(Error):
+                call(dict(data, agent_id="wrong"))
+            worker.kind = 0
+            worker.sid = "impostor"
+            with self.assertRaises(Error):
+                call(data)
+            client.room.list_participants.side_effect = TimeoutError()
+            with self.assertRaises(Error):
+                call(data)
+        scope["print"].assert_not_called()
+
     def test_public_dynamics_status_does_not_bind_or_read_secrets(self):
         self._check_public_status("modal_dynamics.py", "sunriza-dynamics")
 
@@ -76,7 +139,7 @@ class ModalDeploymentTest(unittest.TestCase):
     def test_all_current_secret_declarations_are_required(self):
         # Read declarations as text to avoid importing any worker or initializing its SDK.
         names = set()
-        for path in ("modal_bithuman_worker_serve.py", "orchestrator/modal_app.py",
+        for path in ("modal_bithuman_worker_serve.py", "modal_bithuman_complete_agent.py", "orchestrator/modal_app.py",
                      "modal_dynamics.py", "modal_liveportrait_ws.py"):
             for node in ast.walk(ast.parse((ROOT / path).read_text())):
                 if isinstance(node, ast.Call) and ast.unparse(node.func) == "modal.Secret.from_name":

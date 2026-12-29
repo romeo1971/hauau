@@ -696,16 +696,18 @@ class _FanVideosViewState extends State<FanVideosView> {
           'revision': circle['revision'],
           'knownCovers': [
             for (final p in circle['posts'])
-              if (p['cover'] != null) p['version'],
+              if (p['cover'] != null && p['coverVersion'] != null)
+                p['coverVersion'],
           ],
         });
         if (current)
           setState(() {
             final prior = {
-              for (final p in circle['posts']) p['version']: p['cover'],
+              for (final p in circle['posts'])
+                if (p['coverVersion'] != null) p['coverVersion']: p['cover'],
             };
             for (final p in latest['posts']) {
-              p['cover'] ??= prior[p['version']];
+              p['cover'] ??= prior[p['coverVersion']];
             }
             circle.addAll(latest);
           });

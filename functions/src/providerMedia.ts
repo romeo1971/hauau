@@ -1,5 +1,8 @@
 import * as admin from 'firebase-admin';
 import {liveVoiceChat} from './chatCapabilities';
+import {chatMembership} from './circles';
+import {validMediaId} from './mediaPricing';
+import {providerWork} from './providerWork';
 import { HttpsError, onCall, onRequest } from 'firebase-functions/v2/https';
 
 const region = 'us-central1';
@@ -26,16 +29,17 @@ export const annotateAvatarImage = onCall({ region, secrets: ['GOOGLE_CLOUD_VISI
     throw new HttpsError('unauthenticated', 'Sign in to analyse images.');
   }
   const image = request.data?.image;
-  if (typeof image !== 'string' || !image || image.length % 4 !== 0 ||
+  if (typeof image !== 'string' || !image || image.length > 10_000_000 || image.length % 4 !== 0 ||
       !/^[A-Za-z0-9+/]+={0,2}$/.test(image)) throw new HttpsError('invalid-argument', 'Image required.');
-  if ((await admin.firestore().collection('accountErasures').doc(request.auth.uid).get()).exists) {
-    throw new HttpsError('permission-denied', 'Account unavailable.');
-  }
-  return providerJson('https://vision.googleapis.com/v1/images:annotate', {
+  const body = JSON.stringify({ requests: [{ image: { content: image }, features: visionFeatures }] });
+  if (body.length > 10_000_000) throw new HttpsError('invalid-argument', 'Image too large for analysis.');
+  const timeout = 30_000;
+  return providerWork(request.auth.uid, 'vision', Buffer.from(image, 'base64'), timeout, () =>
+    providerJson('https://vision.googleapis.com/v1/images:annotate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': process.env.GOOGLE_CLOUD_VISION_API_KEY! },
-    body: JSON.stringify({ requests: [{ image: { content: image }, features: visionFeatures }] }),
-  }, 30_000, 'Image analysis unavailable.');
+    body,
+  }, timeout, 'Image analysis unavailable.'));
 });
 
 export const listAvatarVoices = onCall({ region, secrets: ['ELEVENLABS_API_KEY'] }, async request => {
@@ -56,8 +60,7 @@ export const transcribeAvatarAudio = onRequest({
   if (!match) { res.sendStatus(401); return; }
   const caller = await admin.auth().verifyIdToken(match[1],true).catch(() => null);
   if (!caller) { res.sendStatus(401); return; }
-  if (!caller.firebase?.sign_in_provider || caller.firebase.sign_in_provider === 'anonymous' ||
-      (await admin.firestore().doc('accountErasures/'+caller.uid).get()).exists) {
+  if (!caller.firebase?.sign_in_provider || caller.firebase.sign_in_provider === 'anonymous') {
     res.sendStatus(403); return;
   }
   const type = (req.get('content-type') || '').split(';')[0];
@@ -66,15 +69,31 @@ export const transcribeAvatarAudio = onRequest({
     'audio/ogg': 'ogg', 'audio/x-wav': 'wav',
   };
   if (!formats[type] || !req.rawBody.length) { res.sendStatus(400); return; }
-  const form = new FormData();
-  form.set('model', 'whisper-1');
-  form.set('file', new Blob([new Uint8Array(req.rawBody)], { type }), 'recording.' + formats[type]);
+  if (req.rawBody.length > 25_000_000) { res.sendStatus(413); return; }
+  let context:unknown;
+  try { context = JSON.parse(decodeURIComponent(req.get('x-hauau-chat') || '')); } catch {}
+  if (!Array.isArray(context) || context.length !== 3 || !context.every(validMediaId)) {
+    res.sendStatus(403); return;
+  }
+  const [avatarId, circleId, revision] = context;
+  const timeout = 90_000;
   try {
-    const result = await providerJson('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST', headers: { Authorization: 'Bearer ' + process.env.OPENAI_API_KEY }, body: form,
-    }, 90_000, 'Transcription unavailable.') as { text: string };
+    const result = await providerWork(caller.uid, 'transcription', req.rawBody, timeout, async () => {
+      const form = new FormData();
+      form.set('model', 'whisper-1');
+      form.set('file', new Blob([new Uint8Array(req.rawBody)], { type }), 'recording.' + formats[type]);
+      return await providerJson('https://api.openai.com/v1/audio/transcriptions', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + process.env.OPENAI_API_KEY }, body: form,
+      }, timeout, 'Transcription unavailable.') as { text: string };
+    }, async tx => {
+      const avatar = await tx.get(admin.firestore().collection('avatars').doc(avatarId));
+      const {member} = await chatMembership(tx, avatar, caller.uid, circleId, revision);
+      if (member.get('answers') >= 5) throw new HttpsError('permission-denied', 'Circle complete.');
+    });
     res.json({ text: result.text });
-  } catch {
-    res.status(502).json({ error: 'Transcription unavailable.' });
+  } catch (error) {
+    if (error instanceof HttpsError && error.code === 'resource-exhausted') res.sendStatus(429);
+    else if (error instanceof HttpsError && ['permission-denied','failed-precondition'].includes(error.code)) res.sendStatus(403);
+    else res.status(502).json({ error: 'Transcription unavailable.' });
   }
 });

@@ -334,7 +334,10 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
         const SizedBox(height: 12),
         // "Cover X"
         Text(
-          'Cover ${index + 1}',
+          context.watch<LocalizationService>().t(
+            'gallery.coverNumber',
+            params: {'number': '${index + 1}'},
+          ),
           style: const TextStyle(
             color: Colors.white,
             fontSize: 16,
@@ -465,7 +468,9 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
           // Abbrechen
           TextButton(
             onPressed: _isUploading ? null : () => Navigator.pop(context),
-            child: const Text('Abbrechen'),
+            child: Text(
+              context.watch<LocalizationService>().t('buttons.cancel'),
+            ),
           ),
           const SizedBox(width: 12),
 
@@ -473,7 +478,9 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
           ElevatedButton(
             onPressed: _draft == null || _isUploading ? null : _onFinish,
             style: ElevatedButton.styleFrom(backgroundColor: AppColors.magenta),
-            child: const Text('Sichern'),
+            child: Text(
+              context.watch<LocalizationService>().t('creatorLanding.save'),
+            ),
           ),
         ],
       ),
@@ -581,6 +588,7 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
       context: context,
       barrierDismissible: false,
       builder: (ctx) {
+        final strings = ctx.watch<LocalizationService>();
         return StatefulBuilder(
           builder: (ctx, setLocal) => AlertDialog(
             contentPadding: EdgeInsets.zero,
@@ -599,9 +607,9 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
                     color: Colors.black.withValues(alpha: 0.3),
                     child: Row(
                       children: [
-                        const Text(
-                          'Cover Zuschneiden',
-                          style: TextStyle(
+                        Text(
+                          strings.t('avatars.details.cropImage'),
+                          style: const TextStyle(
                             color: Colors.white,
                             fontSize: 16,
                             fontWeight: FontWeight.bold,
@@ -675,7 +683,7 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
                           onPressed: isCropping
                               ? null
                               : () => Navigator.pop(ctx),
-                          child: const Text('Abbrechen'),
+                          child: Text(strings.t('buttons.cancel')),
                         ),
                         const SizedBox(width: 8),
                         ElevatedButton(
@@ -697,7 +705,7 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
                                     color: Colors.white,
                                   ),
                                 )
-                              : const Text('Übernehmen'),
+                              : Text(strings.t('avatars.details.confirmApply')),
                         ),
                       ],
                     ),
@@ -745,29 +753,35 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
 
   /// Delete / Update Dialog
   Future<void> _showImageOptions(int index) async {
+    final strings = context.read<LocalizationService>();
     await showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Cover ${index + 1}'),
-        content: const Text('Was möchten Sie tun?'),
+        title: Text(
+          strings.t('gallery.coverNumber', params: {'number': '${index + 1}'}),
+        ),
+        content: Text(strings.t('common.chooseAction')),
         actions: [
           TextButton(
             onPressed: () {
               Navigator.pop(ctx);
               setState(() => _draft!.remove(index));
             },
-            child: const Text('Löschen', style: TextStyle(color: Colors.red)),
+            child: Text(
+              strings.t('avatars.details.delete'),
+              style: const TextStyle(color: Colors.red),
+            ),
           ),
           TextButton(
             onPressed: () {
               Navigator.pop(ctx);
               _addCoverImage(index);
             },
-            child: const Text('Ersetzen'),
+            child: Text(strings.t('campaignAdmin.files.replace')),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Abbrechen'),
+            child: Text(strings.t('buttons.cancel')),
           ),
         ],
       ),

@@ -54,8 +54,9 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
     }
   }
 
-  Future<void> setPassword() => showDialog<void>(
+  Future<void> setPassword() => _sectionDialog<void>(
     context: context,
+    section: section,
     builder: (_) => _MemberPasswordDialog(section: section),
   );
 
@@ -87,6 +88,7 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
       mounted && identical(AvatarSectionSession.lookup(widget.id), section);
 
   Future<void> moderate(Map<String, dynamic> row, String action) async {
+    if (row['authorDeleted'] == true) return;
     if (row['author'] == section.uid &&
         (action == 'block' || action == 'unblock')) {
       return;
@@ -180,74 +182,79 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
     final circle = row['circleId'];
     final author = row['author'];
     final ownPost = author == section.uid;
+    final retired = row['authorDeleted'] == true;
     return ExpansionTile(
       key: PageStorageKey((widget.id, row['kind'], row['circleId'], row['id'])),
-      title: Text(row['name'] ?? ''),
+      title: Text(retired ? loc.t('feed.deletedUser') : row['name'] ?? ''),
       subtitle: Text(
         [
           if (circle != null)
             '${row['circleTitle'] ?? circle} · ${(row['index'] as int) + 1}${row['postTitle'] == null ? '' : ' · ${row['postTitle']}'}',
           row['excerpt'] ?? '',
+          if (retired && row['adminNote'] is String)
+            "${loc.t('feed.adminNote')} · ${row['adminNote']}",
           loc.t('access.${row['status']}'),
         ].where((s) => s.isNotEmpty).join('\n'),
       ),
       children: [
-        Wrap(
-          children: [
-            if (row['kind'] == 'video' && row['status'] != 'deleted')
-              IconButton(
-                tooltip: loc.t('fan.avatar'),
-                onPressed: pending
-                    ? null
-                    : () => run(
-                        () => openReportedVideo(context, widget.id, row['id']),
-                      ),
-                icon: const Icon(Icons.play_circle_outline),
-              ),
-            for (final action in [
-              if (row['status'] != 'deleted') ...[
-                row['status'] == 'held' ? 'restore' : 'hold',
-                'delete',
-              ],
-            ])
-              TextButton(
-                onPressed: pending
-                    ? null
-                    : () => run(() => moderate(row, action)),
-                child: Text(
-                  loc.t(
-                    action == 'delete'
-                        ? 'avatars.details.delete'
-                        : 'access.$action',
+        if (!retired)
+          Wrap(
+            children: [
+              if (row['kind'] == 'video' && row['status'] != 'deleted')
+                IconButton(
+                  tooltip: loc.t('fan.avatar'),
+                  onPressed: pending
+                      ? null
+                      : () => run(
+                          () =>
+                              openReportedVideo(context, widget.id, row['id']),
+                        ),
+                  icon: const Icon(Icons.play_circle_outline),
+                ),
+              for (final action in [
+                if (row['status'] != 'deleted') ...[
+                  row['status'] == 'held' ? 'restore' : 'hold',
+                  'delete',
+                ],
+              ])
+                TextButton(
+                  onPressed: pending
+                      ? null
+                      : () => run(() => moderate(row, action)),
+                  child: Text(
+                    loc.t(
+                      action == 'delete'
+                          ? 'avatars.details.delete'
+                          : 'access.$action',
+                    ),
                   ),
                 ),
-              ),
-            if (row['status'] != 'deleted' &&
-                !ownPost &&
-                author is String &&
-                author.isNotEmpty)
-              StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-                key: ValueKey(author),
-                stream: root
-                    .collection('avatarMembers')
-                    .doc(author)
-                    .snapshots(),
-                builder: (_, s) {
-                  final action = s.data?.data()?['blocked'] == true
-                      ? 'unblock'
-                      : 'block';
-                  return TextButton(
-                    onPressed: pending || !s.hasData
-                        ? null
-                        : () => run(() => moderate(row, action)),
-                    child: Text(
-                      "${loc.t('access.members')} · ${loc.t('access.$action')}",
-                    ),
-                  );
-                },
-              ),
-          ],
-        ),
+              if (row['status'] != 'deleted' &&
+                  !ownPost &&
+                  author is String &&
+                  author.isNotEmpty)
+                StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                  key: ValueKey(author),
+                  stream: root
+                      .collection('avatarMembers')
+                      .doc(author)
+                      .snapshots(),
+                  builder: (_, s) {
+                    final action = s.data?.data()?['blocked'] == true
+                        ? 'unblock'
+                        : 'block';
+                    return TextButton(
+                      onPressed: pending || !s.hasData
+                          ? null
+                          : () => run(() => moderate(row, action)),
+                      child: Text(
+                        "${loc.t('access.members')} · ${loc.t('access.$action')}",
+                      ),
+                    );
+                  },
+                ),
+            ],
+          ),
         if (ownPost && row['kind'] == 'video')
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -512,6 +519,29 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
 
 typedef _Row = QueryDocumentSnapshot<Map<String, dynamic>>;
 
+// Root dialogs can outlive the account section. Remove only the two routes
+// belonging to this exact session, including a nested removal confirmation.
+Future<T?> _sectionDialog<T>({
+  required BuildContext context,
+  required AvatarSectionSession section,
+  required WidgetBuilder builder,
+}) async {
+  if (!identical(AvatarSectionSession.lookup(section.avatarId), section)) {
+    return null;
+  }
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final route = DialogRoute<T>(context: context, builder: builder);
+  final closed = navigator.push(route);
+  final listener = section.closed.listen((_) {
+    if (route.isActive) navigator.removeRoute(route);
+  });
+  try {
+    return await closed;
+  } finally {
+    unawaited(listener.cancel());
+  }
+}
+
 class _MemberPasswordDialog extends StatefulWidget {
   const _MemberPasswordDialog({required this.section});
   final AvatarSectionSession section;
@@ -524,6 +554,7 @@ class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
   String draft = '';
   bool passwordVisible = false;
   bool protected = false;
+  bool linksPending = false;
   String? version;
   Object? error;
   bool saving = false;
@@ -548,6 +579,7 @@ class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
         setState(() {
           version = settings['version'] as String;
           protected = settings['protected'] == true;
+          linksPending = settings['linksPending'] == true;
         });
       }
     } catch (e) {
@@ -564,10 +596,28 @@ class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
       error = null;
     });
     try {
+      if (linksPending) {
+        final status = await avatarAccess(
+          widget.section.avatarId,
+          'retryLinks',
+        );
+        if (!mounted || !current) return;
+        if (status['linksPending'] != false) {
+          setState(() => saving = false);
+          return;
+        }
+        final loc = context.read<LocalizationService>();
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(loc.t('access.linksDone'))));
+        Navigator.pop(context);
+        return;
+      }
       if (protected && draft.isEmpty) {
         final loc = context.read<LocalizationService>();
-        final remove = await showDialog<bool>(
+        final remove = await _sectionDialog<bool>(
           context: context,
+          section: widget.section,
           builder: (dialog) => AlertDialog(
             icon: const Icon(Icons.lock_open),
             title: Text(loc.t('auth.password')),
@@ -590,11 +640,24 @@ class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
           return;
         }
       }
-      await avatarAccess(widget.section.avatarId, 'setPassword', {
+      final saved = await avatarAccess(widget.section.avatarId, 'setPassword', {
         'password': draft,
         'version': version,
       });
-      if (mounted) Navigator.pop(context);
+      if (!mounted || !current) return;
+      if (saved['version'] is! String) throw StateError('Avatar unavailable');
+      if (saved['linksPending'] == true) {
+        setState(() {
+          version = saved['version'] as String;
+          protected = draft.isNotEmpty;
+          draft = '';
+          linksPending = true;
+          passwordVisible = false;
+          saving = false;
+        });
+        return;
+      }
+      Navigator.pop(context);
     } catch (e) {
       if (!mounted) return;
       final conflict =
@@ -616,37 +679,54 @@ class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
       canPop: !saving,
       child: AlertDialog(
         title: Text(loc.t('auth.password')),
+        scrollable: true,
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            TextField(
-              autofocus: true,
-              obscureText: !passwordVisible,
-              autocorrect: false,
-              enableSuggestions: false,
-              enableIMEPersonalizedLearning: false,
-              enabled: !saving,
-              onChanged: (value) => draft = value,
-              decoration: InputDecoration(
-                prefixIcon: protected ? const Icon(Icons.lock_outline) : null,
-                hintText: loc.t('access.optionalPassword'),
-                hintMaxLines: 2,
-                suffixIcon: IconButton(
-                  tooltip: loc.t('auth.password'),
-                  isSelected: passwordVisible,
-                  icon: const Icon(Icons.visibility_outlined),
-                  selectedIcon: const Icon(Icons.visibility_off_outlined),
-                  onPressed: saving
-                      ? null
-                      : () =>
-                            setState(() => passwordVisible = !passwordVisible),
+            if (linksPending)
+              Text(loc.t('access.linksPending'))
+            else
+              TextField(
+                autofocus: true,
+                obscureText: !passwordVisible,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                enabled: !saving,
+                onChanged: (value) {
+                  if (value.isEmpty != draft.isEmpty) {
+                    setState(() => draft = value);
+                  } else {
+                    draft = value;
+                  }
+                },
+                decoration: InputDecoration(
+                  prefixIcon: protected ? const Icon(Icons.lock_outline) : null,
+                  hintText: loc.t('access.optionalPassword'),
+                  hintMaxLines: 2,
+                  suffixIcon: IconButton(
+                    tooltip: loc.t('auth.password'),
+                    isSelected: passwordVisible,
+                    icon: const Icon(Icons.visibility_outlined),
+                    selectedIcon: const Icon(Icons.visibility_off_outlined),
+                    onPressed: saving
+                        ? null
+                        : () => setState(
+                            () => passwordVisible = !passwordVisible,
+                          ),
+                  ),
                 ),
               ),
-            ),
+            if (!linksPending && draft.isNotEmpty)
+              Text(loc.t('access.replaceLinks')),
             if (error != null)
               Text(
-                loc.t('avatars.details.saveFailed'),
+                loc.t(
+                  linksPending || version == null
+                      ? 'auth.errorNetworkFailed'
+                      : 'avatars.details.saveFailed',
+                ),
                 style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
             if (error != null && version == null && current)
@@ -686,7 +766,11 @@ class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
                       colors: [Color(0xffb51b67), Color(0xff4058a1)],
                     ).createShader(bounds),
                     child: Text(
-                      loc.t('avatars.details.saveTooltip'),
+                      loc.t(
+                        linksPending
+                            ? 'creatorAd.refresh'
+                            : 'avatars.details.saveTooltip',
+                      ),
                       style: TextStyle(
                         color: ready ? Colors.white : Colors.white54,
                       ),

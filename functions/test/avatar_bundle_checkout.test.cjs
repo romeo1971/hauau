@@ -30,10 +30,11 @@ test('seller minimum uses the frozen ECB valuation even when Stripe settles EUR 
 
 test('checkout expiration only closes the exact session bound by the platform order',async()=>{
   const key=mediaKey([randomUUID()]),ref=db.doc('campaignMediaOrders/'+key);
-  const session={id:'cs_expected',status:'expired',metadata:{type:'campaign_cart',orderKey:key}};
+  const session={id:'cs_expected',status:'expired',payment_status:'unpaid',metadata:{type:'campaign_cart',orderKey:key}};
   await ref.create({state:'open',lines:[],platformPrice:{chargeCurrency:'eur'}});
   await assert.rejects(settleCampaignCart(session,localMediaStripe().adapter),/Awaiting session binding/);
   await ref.update({session:session.id});
+  await assert.rejects(settleCampaignCart({...session,payment_status:'paid'},localMediaStripe().adapter),/geprüft/);
   await settleCampaignCart({...session,id:'cs_other'},localMediaStripe().adapter);
   assert.equal((await ref.get()).get('state'),'open');
   await settleCampaignCart(session,localMediaStripe().adapter);
@@ -65,6 +66,163 @@ async function setup(){
     expectedCredits:190,sellerRevision:profile.sellerDisclosure.revision,deliveryConsent:'digital-media-v1',requestId:randomUUID()};
   return {avatar,bundle,seller,items,quote};
 }
+
+const uncovered=error=>error.code==='failed-precondition'&&error.details?.reason==='credit_sale_unavailable';
+const fundedBuyer=async()=>{
+  const buyer=db.collection('users').doc();
+  await buyer.set({walletVersion:2,credits:500});
+  return buyer;
+};
+async function smallOffer(data,index,credits){
+  const item=data.items[index];
+  await data.avatar.collection(item.mediaType+'s').doc(item.documentId).update({price:credits/100,currency:'eur'});
+  return {...item,playlistId:'public',itemId:item.documentId,price:credits/100,amount:credits,currency:'eur',expectedCredits:credits,
+    sellerRevision:data.quote.sellerRevision,deliveryConsent:data.quote.deliveryConsent};
+}
+
+test('credit coverage prevents a new single-sale debt before charging and preserves paid delivery',async t=>{
+  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+  const data=await setup(),offer=await smallOffer(data,1,1),buyer=await fundedBuyer(),stripe=localMediaStripe();
+  const buy=()=>buyMediaWithCredits(buyer.id,offer,stripe.client);
+  await data.seller.update({walletVersion:2,credits:100,redeemableCredits:0});
+  await assert.rejects(buy(),uncovered);
+  assert.equal((await buyer.get()).get('credits'),500);
+  assert.equal((await buyer.collection('transactions').get()).size,0);
+  assert.equal((await buyer.collection('moments').get()).size,0);
+  assert.equal((await data.seller.collection('sales').get()).size,0);
+  await data.seller.update({redeemableCredits:6});
+  const media=require('../lib/mediaMoment'),stage=media.stageCheckoutOriginal;
+  let staged;
+  const change=t.mock.method(media,'stageCheckoutOriginal',async(...args)=>{
+    staged=args[1];const saved=await stage(...args);
+    await data.seller.update({redeemableCredits:0});
+    return saved;
+  });
+  await assert.rejects(buy(),uncovered);
+  change.mock.restore();
+  assert.ok(staged);
+  assert.equal((await bucket.file('protectedMediaCheckout/'+staged+'/original').exists())[0],false);
+  assert.equal((await buyer.get()).get('credits'),500);
+  await data.seller.update({redeemableCredits:6});
+  const purchase=await buy();
+  assert.equal(purchase.ok,true);
+  assert.equal((await buy()).transactionId,purchase.transactionId);
+  assert.equal((await buyer.get()).get('credits'),499);
+  assert.equal((await data.seller.get()).get('sellerDebtCents'),0);
+  assert.equal((await data.seller.get()).get('redeemableCredits'),0);
+  assert.equal((await data.seller.collection('sales').get()).size,1);
+});
+
+test('credit coverage groups the real cart per seller, keeping zero net and free files',async t=>{
+  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+  const [left,right]=await Promise.all([setup(),setup()]),buyer=await fundedBuyer(),stripe=localMediaStripe();
+  const small=await smallOffer(left,1,6),extra=await smallOffer(left,3,1),large=await smallOffer(right,1,8);
+  const free=await smallOffer(right,3,0);
+  const buy=items=>startCampaignCart(buyer.id,{action:'startAvatarCart',method:'credits',items,requestId:randomUUID(),
+    expectedTotal:items.reduce((sum,item)=>sum+item.expectedCredits,0)},stripe.client);
+  await assert.rejects(buy([small,large]),uncovered);
+  assert.equal((await buyer.get()).get('credits'),500);
+  assert.equal((await buyer.collection('moments').get()).size,0);
+  for(const s of [left,right])assert.equal((await s.seller.collection('sales').get()).size,0);
+  assert.equal((await buy([small,extra,large,free])).ok,true);
+  assert.equal((await buyer.get()).get('credits'),485);
+  assert.equal((await buyer.collection('moments').get()).size,4);
+  assert.equal((await left.seller.get()).get('sellerDebtCents'),0);
+  assert.equal((await left.seller.get()).get('redeemableCredits'),0);
+  assert.equal((await right.seller.get()).get('redeemableCredits'),1);
+});
+
+test('credit coverage rechecks bundle funds after staging and cleans every declined copy',async t=>{
+  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+  const {seller,bundle,quote}=await setup(),buyer=await fundedBuyer(),stripe=localMediaStripe();
+  await bundle.update({creditPriceEurCents:6});
+  const request={...quote,method:'credits',expectedTotal:6,expectedCredits:6};
+  const buy=(requestId=request.requestId)=>startCampaignCart(buyer.id,{...request,requestId},stripe.client);
+  const order=db.doc('campaignMediaOrders/'+mediaKey(['cart',buyer.id,request.requestId]));
+  await assert.rejects(buy(),uncovered);
+  assert.equal((await order.get()).exists,false);
+  await seller.update({walletVersion:2,credits:1,redeemableCredits:1});
+  const media=require('../lib/mediaMoment'),stage=media.stageCheckoutOriginal;
+  const change=t.mock.method(media,'stageCheckoutOriginal',async(...args)=>{
+    const saved=await stage(...args);
+    await seller.update({redeemableCredits:0});
+    return saved;
+  });
+  await assert.rejects(buy(),uncovered);
+  change.mock.restore();
+  await assert.rejects(buy(),uncovered);
+  const declined=await order.get();
+  assert.equal(declined.get('state'),'expired');
+  assert.equal(declined.get('reason'),'credit_sale_unavailable');
+  for(const line of declined.get('lines')){
+    assert.equal((await bucket.file('protectedMediaCheckout/'+line.stage+'/original').exists())[0],false);
+    assert.equal((await db.doc('creditMediaStages/'+line.stage).get()).get('receipt').path,order.path);
+  }
+  assert.equal((await buyer.get()).get('credits'),500);
+  assert.equal((await buyer.collection('moments').get()).size,0);
+  assert.equal((await seller.collection('sales').get()).size,0);
+  await seller.update({redeemableCredits:1});
+  assert.equal((await buy(randomUUID())).ok,true);
+  assert.equal((await buyer.get()).get('credits'),494);
+  assert.equal((await seller.get()).get('sellerDebtCents'),0);
+  assert.equal((await seller.collection('sales').get()).size,1);
+});
+
+test('a late cart charge wins before a credit purchase even after losing its session binding',async t=>{
+  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+  const {avatar,items,quote}=await setup(),stripe=localMediaStripe();
+  const item=items[1],origin='http://127.0.0.1:19471';
+  await avatar.collection('images').doc(item.documentId).update({price:3,currency:'eur'});
+  const offer={...item,playlistId:'public',itemId:item.documentId,amount:300,currency:'eur',expectedCredits:300,
+    sellerRevision:quote.sellerRevision,deliveryConsent:quote.deliveryConsent};
+  for(const unbound of [false,true]){
+    const buyer=db.collection('users').doc();
+    await buyer.set({walletVersion:2,credits:500});
+    const start={action:'startAvatarCart',method:'stripe',requestId:randomUUID(),items:[offer],expectedTotal:300,origin};
+    const checkout=await startCampaignCart(buyer.id,start,stripe.client,'local',origin);
+    const ref=db.doc('campaignMediaOrders/'+checkout.order);
+    await ref.update({expires:Math.floor(Date.now()/1000),...(unbound&&{session:admin.firestore.FieldValue.delete()})});
+    const credit=()=>buyMediaWithCredits(buyer.id,{...offer,price:3},stripe.client);
+    if(unbound){
+      const session=stripe.sessions.get(checkout.session);
+      session.metadata.type='other';
+      await assert.rejects(credit(),/geprüft/);
+      assert.equal((await ref.get()).get('state'),'open');
+      session.metadata.type='campaign_cart';
+      const resumed=await startCampaignCart(buyer.id,start,stripe.client,'local',origin);
+      assert.equal(resumed.session,checkout.session);
+    }
+    await assert.rejects(credit(),/geprüft/);
+    assert.equal((await buyer.get()).get('credits'),500);
+    const paid=stripe.pay(checkout.session);
+    if(unbound)await ref.update({session:admin.firestore.FieldValue.delete()});
+    assert.equal((await credit()).momentCreated,false);
+    await settleCampaignCart(paid,stripe.adapter);
+    assert.equal((await ref.get()).get('state'),'paid');
+    assert.equal((await buyer.get()).get('credits'),500);
+    assert.equal((await buyer.collection('transactions').get()).size,1);
+    assert.equal((await buyer.collection('moments').get()).size,1);
+  }
+});
+
+test('basket refresh recovers a successful refund without a webhook and keeps access scoped',async()=>{
+  const uid=randomUUID(),basket=mediaKey([uid]),order=mediaKey([basket]),stripe=localMediaStripe();
+  const session='cs_test',intent='pi_test',amount=300,currency='eur';
+  stripe.sessions.set(session,{id:session,status:'complete',payment_status:'paid',payment_intent:intent,
+    amount_total:amount,currency,metadata:{type:'campaign_cart',orderKey:order}});
+  const refund={id:'re_test',payment_intent:intent,status:'pending',amount,currency,metadata:{musicSessionId:session}};
+  stripe.refunds.set('existing',refund);
+  await db.doc('mediaCheckoutBaskets/'+basket).set({uid,groups:[{order}],origin:'http://localhost'});
+  await db.doc('campaignMediaOrders/'+order).set({uid,basketId:basket,state:'review',reason:'music_review',
+    session,intent,total:amount,currency,refundStatus:'pending',lines:[]});
+  const check=user=>checkoutBasket(user,{action:'basketNext',basket},stripe.client,'local',undefined,startCampaignCart);
+  await assert.rejects(check(randomUUID()),e=>e.code==='permission-denied');
+  assert.equal((await check(uid)).refundStatus,'pending');
+  refund.status='succeeded';
+  assert.equal((await check(uid)).refundStatus,'succeeded');
+  assert.equal((await check(uid)).refundStatus,'succeeded');
+  assert.equal(stripe.refunds.size,1);
+});
 
 test('one credit payment unlocks every original, protects exclusive free singles and keeps historical ownership',async t=>{
   t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
@@ -187,6 +345,8 @@ test('four mixed-currency titles produce one buyer charge, three native USD tran
   t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
   await require('./localMediaStripe.cjs').seedLocalReferenceRates(1190000);
   const [a,b,c]=await Promise.all([setup(),setup(),setup()]);
+  const recipient=new Map(await Promise.all([a,b,c].map(async shop=>
+    [shop.seller.id,(await shop.seller.get()).get('stripeConnectAccountId')])));
   const stripe=localMediaStripe(),buyer=db.collection('users').doc();await buyer.set({});
   const items=[];
   for(const [shop,index,currency,amount] of [[a,0,'usd',119],[a,1,'usd',119],[b,2,'usd',119],[c,3,'eur',100]]){
@@ -234,6 +394,13 @@ test('four mixed-currency titles produce one buyer charge, three native USD tran
   assert.equal(stripe.transfers.size,3);
   const movements=[...stripe.transfers.values()];
   assert.equal(new Set(movements.map(m=>m.destination)).size,3);
+  for(const [seller,account] of recipient){
+    const movement=movements.find(m=>m.destination===account);
+    assert.ok(movement);
+    assert.equal(movement.metadata.sellerId,seller);
+    const sale=parts.find(p=>p.sellerId===seller);
+    assert.equal(movement.metadata.settlementId,connectTransferRef(seller,sale.id).id);
+  }
   assert.ok(movements.every(m=>m.currency==='usd'&&m.source_transaction===route.id));
   assert.equal(movements.reduce((n,m)=>n+m.amount,0),476-48-31);
   const target=parts.find(p=>p.sellerId===b.seller.id);
@@ -248,7 +415,7 @@ test('four mixed-currency titles produce one buyer charge, three native USD tran
   for(const ref of jobs)await processConnectSale(ref,stripe.adapter,false);
   assert.equal(stripe.reversals.size,1);
   const reversal=[...stripe.reversals.values()][0];
-  assert.equal(reversal.currency,'usd');assert.equal(reversal.transfer,movements.find(m=>m.destination===b.seller.id||m.metadata.sellerId===b.seller.id).id);
+  assert.equal(reversal.currency,'usd');assert.equal(reversal.transfer,movements.find(m=>m.destination===recipient.get(b.seller.id)).id);
   assert.deepEqual((await db.doc('campaignMediaOrders/'+order.order).get()).get('revokedFileIndexes'),[Number(target.id.split('_').at(-1))]);
 });
 
@@ -493,6 +660,31 @@ test('licensed signed card checkout keeps the original behind five counted downl
     await campaignFile(accepted.user.id,{...args,attempt,action:'finish',crc32c:hash.toString()});
   }
   await assert.rejects(campaignFile(accepted.user.id,{...args,action:'begin'}));
+  await t.test('two direct refunds withdraw the licensed download only at the full amount and keep the original receipt',async()=>{
+    const paid=await purchase('DE');
+    await handleMediaPurchaseWebhook(paid.session,admin,stripe.client,sellerAccount);
+    const user=paid.user,order=db.doc('mediaCheckoutOrders/'+paid.order);
+    const sold=await seller.collection('sales').doc(paid.session.id).get();
+    const originalReceipt=(await user.collection('purchased_media').get()).docs[0];
+    const request={index:0,order:paid.order,action:'begin'};
+    const apply=async(i,amount)=>{
+      const charge=sold.get('chargeId'),id='re_'+paid.order+'_'+i;
+      assert.ok(charge);
+      const refund={id,object:'refund',charge,amount,status:'succeeded',currency:'eur',balance_transaction:{
+        id:'txn_'+id,type:'refund',currency:'eur',amount:-amount,fee:0,fee_details:[]}};
+      const client={...stripe.adapter,refunds:{retrieve:async()=>refund}};
+      const event={id:'evt_'+id,type:'refund.updated',account:sellerAccount,data:{object:refund}};
+      await require('../lib/mediaSettlementAdjustments').reconcileSaleEvent(event,client);
+    };
+    await apply(1,44);
+    await apply(1,44);
+    assert.ok((await campaignFile(user.id,request)).attempt);
+    await apply(2,100);
+    assert.equal((await order.get()).get('buyerAccessRevoked'),true);
+    await assert.rejects(campaignFile(user.id,request));
+    await assert.rejects(buyMediaWithCredits(user.id,{...input,receiptId:originalReceipt.id,deliveryOnly:true},stripe.client));
+    assert.deepEqual((await originalReceipt.ref.get()).data(),originalReceipt.data());
+  });
   const rejected=await purchase('AT');
   const create=stripe.adapter.refunds.create;
   stripe.adapter.refunds.create=async(...args)=>{

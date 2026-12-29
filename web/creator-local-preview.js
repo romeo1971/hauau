@@ -1,5 +1,6 @@
 import {call,invoke} from './promotion-client.js';
 import {ownGalleryPrices} from './campaign-owner-prices.js';
+import {mediaSelection} from './creator-draft-merge.js?rev=6';
 
 // Localhost with pre-creator Functions: only owner-authorized reads leave this tab.
 // Stored drafts contain versioned references and design settings, never source URLs.
@@ -36,7 +37,7 @@ export function creatorLocalPreview(uid,prefix){
   }
   function save(input){
     const list=rows(),current=list.find(row=>row.id===input.id);
-    const draft={...input,revision:(current?.revision||0)+1,publishedRevision:0};
+    const draft={...input,...mediaSelection(input),revision:(current?.revision||0)+1,publishedRevision:0};
     write([draft,...list.filter(row=>row.id!==input.id)]);return draft;
   }
   function remove(id){

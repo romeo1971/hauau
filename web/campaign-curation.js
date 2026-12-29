@@ -1,13 +1,12 @@
 import {call,invoke,el,node,button,status,money} from './promotion-client.js';
 
 import {artistSearch} from './campaign-artist-search.js';
-import {genres,mediaSymbol as symbol} from './campaign-templates.js';
+import {genreName,mediaSymbol as symbol} from './campaign-templates.js';
 import {pastCampaigns} from './campaign-applications.js';
-import {curationLabels,mediaViewer} from './campaign-media-view.js';
+import {mediaViewer} from './campaign-media-view.js';
 import {mediaKey as key} from './campaign-draft-selection.js';
 
-const kindName={audio:'Audio',video:'Video',image:'Bild',document:'Dokument'};
-const ownerCount=n=>n===1?'1 Owner':n+' Owner';
+const kindName=(labels,type)=>labels[type==='image'?'campaignAdmin.image':'campaignShop.'+type]||type;
 const mediaRef=i=>({avatarId:i.avatarId,mediaType:i.mediaType,mediaId:i.mediaId,documentId:i.documentId,...(i.poolId&&{poolId:i.poolId}),...(i.requestId&&{requestId:i.requestId})});
 
 function portrait(i){
@@ -19,107 +18,21 @@ function portrait(i){
   }
   return frame;
 }
-function compact(i,action){
+function compact(i,action,labels){
   const item=node('div'),detail=node('div');item.className='candidate';
-  detail.append(node('strong',i.owner),node('small',i.name+' · '+(kindName[i.mediaType]||i.mediaType)));
-  const history=pastCampaigns(i);if(history)detail.append(history);
-  if(i.requestId){const style=genres.find(g=>g.id===i.genre)?.name;detail.append(node('small',['Vom Owner vorgeschlagen',style,i.at&&new Date(i.at).toLocaleDateString('de-DE')].filter(Boolean).join(' · ')));}
-  if(i.interested)detail.append(node('small','Möchte erneut eingeladen werden'));
+  detail.append(node('strong',i.owner),node('small',i.name+' · '+(kindName(labels,i.mediaType))));
+  const history=pastCampaigns(i,labels);if(history)detail.append(history);
+  if(i.requestId){const style=genreName(i.genre,labels);detail.append(node('small',[labels['campaignAdmin.proposed'],style,i.at&&new Date(i.at).toLocaleDateString(document.documentElement.lang)].filter(Boolean).join(' · ')));}
+  if(i.interested)detail.append(node('small',labels['campaignAdmin.files.interested']));
   item.append(portrait(i),detail);if(action)item.append(action);return item;
 }
-export {mediaRef,ownerCount};
-export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
+export {mediaRef};
+export function setupCuration({labels,adminError,draftMedia,changed,chooseFromRound,slotPrice,prepareCampaign}){
   const marks=new Map(),profiles=new Map();
   let expanded,marksRequest,marksLoaded=0,markRevision=0,roundToken=0;
   const viewer=mediaViewer();
-  let labels={},suggestions=null,pool=null,poolNext=null,poolBusy=false,poolRevision=0;
-  const fallback={
-    "saved": "Gemerkte Medien",
-    "suggestions": "Medienvorschläge",
-    "previousRounds": "Medien aus früheren Runden",
-    "allTypes": "Alle Medientypen",
-    "singleCapacity": "{used} von 1 Platz belegt",
-    "seatCapacity": "{used} von {total} Plätzen belegt",
-    "landingPreview": "Landingpage ansehen",
-    "priceAtPublication": "Für diese Auswahl liegt noch kein bestätigter Medienpreis vor.",
-    "basketSample": "Warenkorbvorschau",
-    "recipientPreview": "Empfängervorschau öffnen",
-    "recipientTitle": "Vorschau für {name}",
-    "previewDates": "Bitte alle Termine für die Vorschau eingeben.",
-    "participate": "Teilnehmen",
-    "decline": "Ablehnen",
-    "closePreview": "Schließen",
-    "topicTitle": "Vorlagenpool",
-    "topicInput": "Keywords mit Komma trennen",
-    "generateThemes": "3 Varianten rendern",
-    "themePool": "Themen im Vorlagenpool",
-    "topicLimit": "1 bis 8 Keywords mit jeweils höchstens 32 Zeichen eingeben.",
-    "useTheme": "Verwenden",
-    "keepTheme": "In Pool aufnehmen",
-    "savedTheme": "Im Vorlagenpool",
-    "usingTheme": "Für diese Kampagne gewählt",
-    "reviewTitle": "Versand prüfen",
-    "addressedTo": "Einladung an {name}",
-    "reviewOne": "Einladung an {name} prüfen →",
-    "reviewMany": "{count} Einladungen prüfen →",
-    "editPlaces": "Plätze bearbeiten",
-    "sendOne": "Einladung senden",
-    "sendMany": "{count} Einladungen senden",
-    "removeRecipient": "Empfänger entfernen",
-    "groupTotal": "Eine Gesamtzahlung · {count} × {unit} = {total} netto",
-    "slotBudgetLabel": "Werbebudget je Platz (Cent netto)",
-    "slotFeeLabel": "Kampagnengebühr je Platz (Cent netto)",
-    "slotTerms": "Je Platz {budget} Werbebudget + {fee} Gebühr, jeweils netto.",
-    "adBudgetTotal": "Werbebudget der Kampagne",
-    "equalBudgets": "Gleich verteilen",
-    "budgetRemainder": "Rest",
-    "paidPlatforms": "Werbung auf Facebook, Instagram und TikTok",
-    "splitInvalid": "Beträge in ganzen Cent eingeben. Für TikTok und für mindestens einen der beiden anderen Kanäle muss Budget übrig bleiben.",
-    "feeReduction": "Gebührenrabatt (%)",
-    "standby": "Nachrückplatz",
-    "groupConsent": "Mit einer Zusage bestätigt der Empfänger alle Medien und Plätze seiner Einladung.",
-    "places": "Plätze",
-    "campaignSeats": "Kampagnenplätze",
-    "seat": "Platz {n}",
-    "free": "Frei",
-    "seatHint": "Entwurfsplanung bis zur Zusage. Datei auf einen Platz ziehen oder Platz und Dateinamen antippen.",
-    "pickSeat": "Datei für Platz {n}",
-    "assignSeat": "Platz {n} belegen",
-    "cancelPick": "Abbrechen",
-    "pickOccupiedSeat": "Alle Plätze sind belegt. Ziehe die Datei auf den Platz, den du ersetzen möchtest.",
-    "clearSeat": "Leeren",
-    "clearSeatConfirm": "{seat} leeren und „{file}“ von diesem Platz entfernen?",
-    "removeFile": "„{file}“ von allen Entwurfsplätzen und aus dieser Einladung entfernen?",
-    "inviteFull": "Du kannst bis zu zehn verschiedene Empfänger einladen.",
-    "invalidSeat": "Dieser Platz ist im Entwurf nicht verfügbar.",
-    "removeInvite": "{name} als Empfänger entfernen und alle zugehörigen Entwurfsplätze leeren?",
-    "style": "Stil",
-    "lockedStyle": "Eine Auswahl aus einer früheren Runde oder Anfrage ist an den bisherigen Stil gebunden.",
-    "prepare": "Einladung prüfen →",
-    "kind": "Medientyp",
-    "play": "Abspielen",
-    "preview": "Vorschau öffnen",
-    "select": "Auswählen",
-    "replace": "Ersetzen",
-    "selected": "Ausgewählt",
-    "save": "Merken",
-    "savedAction": "Gemerkt",
-    "remove": "Entfernen",
-    "removeConfirm": "Dieses Medium aus den gemerkten Medien entfernen?",
-    "noneSelected": "Belege zuerst einen Kampagnenplatz mit einem Medium.",
-    "empty": "Noch keine gemerkten Medien.",
-    "loading": "Medien werden geladen …",
-    "suggest": "KI-Vorschläge abrufen",
-    "suggesting": "Vorschläge werden gesucht …",
-    "noSuggestions": "Keine passenden Medien gefunden.",
-    "noPrevious": "Keine Medien aus früheren Runden verfügbar.",
-    "interested": "Owner möchte erneut eingeladen werden",
-    "more": "Weitere Medien",
-    "retry": "Erneut laden",
-    "styleUnknown": "Kampagnenstil unbekannt.",
-    "styleRequired": "Dieses Medium ist für {style} vorgemerkt. Wähle diesen Stil in der Stilvorschau."
-};
-  const t=k=>labels['campaignAdmin.files.'+k]||fallback[k];
+  let genre,suggestions=null,pool=null,poolNext=null,poolBusy=false,poolRevision=0;
+  const t=k=>labels['campaignAdmin.files.'+k];
   const rendered=new WeakMap(),saving=new Set();
   const seatRows=new Map();
   let targetSeat=null,drag=null;
@@ -139,7 +52,7 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
   function previewButton(i,iconOnly=false,poster,observerTarget){
     const open=node('button');
     open.type='button';open.className=iconOnly?'file-play':'file-preview';
-    const playable=['video','audio'].includes(i.mediaType),type=kindName[i.mediaType]||i.mediaType;
+    const playable=['video','audio'].includes(i.mediaType),type=kindName(labels,i.mediaType);
     open.title=t(playable?'play':'preview')+' · '+i.name;
     open.setAttribute('aria-label',open.title);open.setAttribute('aria-haspopup','dialog');
     const tile=iconOnly?undefined:node('span');
@@ -153,14 +66,14 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
   function fileRow(i,mode){
     const row=node('div'),copy=node('span'),pick=mode==='pick';
     row.className='file-row';
-    const open=previewButton(i,pick),type=kindName[i.mediaType]||i.mediaType;
-    const name=node('strong',i.name),meta=node('small',[type,i.owner,mode==='pool'&&genres.find(g=>g.id===i.genre)?.name].filter(Boolean).join(' · '));
+    const open=previewButton(i,pick),type=kindName(labels,i.mediaType);
+    const name=node('strong',i.name),meta=node('small',[type,i.owner,mode==='pool'&&genreName(i.genre,labels)].filter(Boolean).join(' · '));
     copy.className='file-copy';copy.append(name,meta);
     if(pick){
       const action=button('',()=>assignMarked(i,targetSeat)),place=node('small');
       action.className='file-pick';action.draggable=true;action.append(copy);place.className='file-place';
       row.append(open,action,place);row.draggable=true;
-      const history=pastCampaigns(i);if(history)row.append(history);
+      const history=pastCampaigns(i,labels);if(history)row.append(history);
       row.ondragstart=event=>startDrag(event,i,null);
       row.ondragend=endDrag;
       return {row,action,place,open};
@@ -175,7 +88,7 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
       }else if(mode==='pool')return chooseFromRound(i);
     });
     action.className='file-action';row.append(action);
-    const history=pastCampaigns(i);if(history)row.append(history);
+    const history=pastCampaigns(i,labels);if(history)row.append(history);
     if(mode==='pool'&&i.interested)copy.append(node('small',t('interested')));
     return {row,action,open};
   }
@@ -194,7 +107,7 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
         const row=node('div'),copy=node('span');row.className='file-row';
         copy.className='file-copy';copy.append(node('strong',file.name),node('small',file.positions.map(seatName).join(' · ')||t('standby')));
         row.append(previewButton(file,true),copy);
-        const history=pastCampaigns(file);if(history)row.append(history);
+        const history=pastCampaigns(file,labels);if(history)row.append(history);
         section.append(row);
       }
       if(el('paid').checked){
@@ -303,7 +216,7 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
         draftMedia.moveSeat(source.seat,n);targetSeat=null;changed();seatRows.get(n)?.action.focus();return;
       }
       const medium=marks.get(source.key);
-      if(medium)try{assignMarked(medium,n);}catch(error){status(error.message);}
+      if(medium)try{assignMarked(medium,n);}catch(error){status(adminError(error));}
     };
     return {row,item,open,action,label};
   }
@@ -361,7 +274,7 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
     const round=roundToken,kind=el('suggestKind').value;
     aiBusy=true;ai.textContent=t('suggesting');
     try{
-      const result=await invoke('suggestCampaignCandidates',{kind,exclude:[]});
+      const result=await invoke('suggestCampaignCandidates',{kind,genre,exclude:[]});
       if(round===roundToken&&kind===el('suggestKind').value)suggestions=result.items;
     }finally{aiBusy=false;ai.textContent=t('suggest');draw();}
   });
@@ -372,15 +285,14 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
     poolBusy=true;
     const revision=poolRevision;
     try{
-      const result=await call('candidatePool',{genre:'all',after:more?poolNext:null});
+      const [result]=await Promise.all([call('candidatePool',{genre:'all',after:more?poolNext:null}),prepareCampaign()]);
       if(revision!==poolRevision)return;
       pool=[...(more?pool:[]),...result.items];poolNext=result.next;draw();
       el('poolPages').replaceChildren(...(poolNext?[button(t('more'),()=>loadPool(true))]:[]));
-    }catch(e){el('poolPages').replaceChildren(node('p',e.message),button(t('retry'),()=>loadPool(more)));}
+    }catch(e){el('poolPages').replaceChildren(node('p',adminError(e)),button(t('retry'),()=>loadPool(more)));}
     finally{poolBusy=false;}
   }
   async function localize(){
-    labels=await curationLabels();
     for(const n of document.querySelectorAll('[data-curation]'))n.textContent=t(n.dataset.curation);
     el('suggestKind').setAttribute('aria-label',t('kind'));if(!aiBusy)ai.textContent=t('suggest');
   }
@@ -388,7 +300,7 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
     await localize();
     const box=el('markedList');box.setAttribute('aria-busy','true');
     try{await loadMarks();draw();}
-    catch(error){for(const id of ['markedList','savedFiles'])el(id).replaceChildren(node('p',error.message),button(t('retry'),lists));}
+    catch(error){for(const id of ['markedList','savedFiles'])el(id).replaceChildren(node('p',adminError(error)),button(t('retry'),lists));}
     finally{box.setAttribute('aria-busy','false');}
   }
   el('poolDrawer').ontoggle=()=>{if(el('poolDrawer').open){draw();loadPool();}};
@@ -403,21 +315,21 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
     const pane=node('div'), list=node('div'), footer=node('div'),actions=new Map();
     pane.className='artist-pane';list.className='artist-media-list';pane.append(list,footer);
     let next,started=false,busy=false;
-    function sync(){for(const [id,b] of actions){const saved=marks.has(id);b.textContent=saved?(labels['campaignAdmin.remembered']||'Gemerkt'):(labels['campaignAdmin.remember']||'Merken');b.setAttribute('aria-pressed',String(saved));}}
+    function sync(){for(const [id,b] of actions){const saved=marks.has(id);b.textContent=saved?labels['campaignAdmin.remembered']:labels['campaignAdmin.remember'];b.setAttribute('aria-pressed',String(saved));}}
     function add(i,prepared,listScope,requestedAt){
-      const row=node('div'),type=kindName[i.mediaType]||i.mediaType;
+      const row=node('div'),type=kindName(labels,i.mediaType);
       row.className='artist-medium';
       const open=node('button');open.type='button';open.className='medium-name';open.setAttribute('aria-haspopup','dialog');
       open.append(node('small',type),node('span',i.name));
       viewer.bind(open,i,mediaRef(i),type,prepared,listScope,requestedAt);
       const id=key(i),mark=button('',()=>toggleMark(i));
       actions.set(id,mark);mark.className='medium-mark';row.append(open,mark);
-      const history=pastCampaigns(i);if(history)row.append(history);
+      const history=pastCampaigns(i,labels);if(history)row.append(history);
       sync();list.append(row);
     }
     async function more(){
       if(busy||started&&!next)return;
-      busy=true;footer.textContent='Medien werden geladen …';
+      busy=true;footer.textContent=t('loading');
       try{
         let count=0;
         do{
@@ -428,10 +340,10 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
           for(const item of p.items)add(item,previews.get(item.documentId),listScope,requestedAt);
           count+=p.items.length;next=p.next;started=true;
         }while(!count&&next);
-        footer.replaceChildren(...(next?[button('Mehr Medien',more)]:[]));
-        if(!list.children.length)footer.textContent='Dieser Avatar hat keine verfügbaren Medien.';
+        footer.replaceChildren(...(next?[button(t('more'),more)]:[]));
+        if(!list.children.length)footer.textContent=labels['campaignAdmin.noMedia'];
         viewer.warmVisible(pane);
-      }catch(e){footer.replaceChildren(node('p',e.message),button('Erneut laden',more));}finally{busy=false;}
+      }catch(e){footer.replaceChildren(node('p',adminError(e)),button(t('retry'),more));}finally{busy=false;}
     }
     return {pane,load:()=>started?viewer.warmVisible(pane):more(),sync,time:Date.now()};
   }
@@ -449,15 +361,15 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
     let profile=profiles.get(id);
     if(!profile||profile.time<Date.now()-120000){profile=mediaPanel(avatar);profiles.set(id,profile);}
     host.replaceChildren(profile.pane);
-    try{[labels]=await Promise.all([curationLabels(),loadMarks()]);if(expanded===entry){profile.sync();await profile.load();}}
-    catch(e){if(expanded===entry)host.replaceChildren(node('p',e.message),button('Erneut laden',()=>{collapse();return expand(entry);}));}
+    try{await loadMarks();if(expanded===entry){profile.sync();await profile.load();}}
+    catch(e){if(expanded===entry)host.replaceChildren(node('p',adminError(e)),button(t('retry'),()=>{collapse();return expand(entry);}));}
   }
   function disclosure(avatar,trigger){
     const host=node('div');host.id='media-'+crypto.randomUUID();host.hidden=true;
     trigger.type='button';trigger.setAttribute('aria-controls',host.id);trigger.setAttribute('aria-expanded','false');
     const entry={avatar,trigger,host};trigger.onclick=()=>expand(entry);return entry;
   }
-  const discover=artistSearch({collapse,createRow(avatar,metrics){
+  const discover=artistSearch({collapse,adminError,locale:labels,createRow(avatar,metrics){
     const row=node('div'),trigger=node('button'),entry=disclosure(avatar,trigger),info=node('span');
     row.className='artist-result';trigger.className='artist-row';info.className='artist-metrics';
     info.append(node('strong',avatar.owner),node('small',metrics));trigger.append(portrait(avatar),info);
@@ -468,24 +380,27 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
     const rows=await pages('applications',{});
     box.replaceChildren(...rows.sort((a,b)=>a.at-b.at).map(i=>{
       const actions=node('div');actions.className='actions';
-      const view=node('button','Medien ansehen'),entry=disclosure(i,view),group=node('div');
-      actions.append(view,button('Für Kampagne auswählen',()=>open(i)));
-      group.append(compact(i,actions),entry.host);return group;
+      const view=node('button',labels['gallery.title']),entry=disclosure(i,view),group=node('div');
+      actions.append(view,button(labels['campaignAdmin.choose'],()=>open(i)));
+      group.append(compact(i,actions,labels),entry.host);return group;
     }));
-    if(!rows.length)box.append(node('p','Es liegen keine offenen Anfragen vor.'));
+    if(!rows.length)box.append(node('p',labels['campaignAdmin.noRequests']));
+  },setGenre(value){
+    if(value===genre)return;
+    genre=value;roundToken++;suggestions=null;draw();
   },async discover(){await Promise.all([discover(),el('savedDrawer').open||el('suggestDrawer').open?lists():localize()]);
     if(el('poolDrawer').open)await loadPool();
   },async remaining(c,box,refresh){
     const [rows,{items}]=await Promise.all([pages('bookmarks',{}),call('placements',{id:c.id})]);
     const invited=new Set(items.map(i=>i.ownerId)), picks=new Map(), capacity=10-c.invitedCount;
-    const eligible=rows.filter(i=>!invited.has(i.ownerId));box.replaceChildren(node('h3','Weitere gemerkte Owner einladen'));
-    if(!eligible.length){box.append(node('p','Merke zuerst ein Medium eines weiteren Owners unter „Avatare finden“.'));return;}
+    const eligible=rows.filter(i=>!invited.has(i.ownerId));box.replaceChildren(node('h3',labels['campaignAdmin.moreSaved']));
+    if(!eligible.length){box.append(node('p',labels['campaignAdmin.otherOwner']));return;}
     for(const i of eligible){
       const input=node('input'),label=node('label');input.type='checkbox';
-      input.onchange=()=>{if(input.checked&&(picks.has(i.ownerId)||picks.size>=capacity)){input.checked=false;status('Ein Medium je Owner, bis zu zehn Einladungen pro Kampagne.');return;}
-        if(input.checked)picks.set(i.ownerId,i);else picks.delete(i.ownerId);send.textContent=ownerCount(picks.size)+' einladen';send.disabled=!picks.size;};
+      input.onchange=()=>{if(input.checked&&(picks.has(i.ownerId)||picks.size>=capacity)){input.checked=false;status(labels['campaignAdmin.limit']);return;}
+        if(input.checked)picks.set(i.ownerId,i);else picks.delete(i.ownerId);send.textContent=t('sendMany').replace('{count}',picks.size);send.disabled=!picks.size;};
       label.className='toggle-label';label.append(input,document.createTextNode(i.owner+' · '+i.name));box.append(label);
     }
-    const send=button('Owner einladen',async()=>{await call('inviteMore',{id:c.id,items:[...picks.values()].map(mediaRef)});consumed(picks.values());await refresh();});send.disabled=true;box.append(send);
+    const send=button(labels['campaignAdmin.inviteOwner'],async()=>{await call('inviteMore',{id:c.id,items:[...picks.values()].map(mediaRef)});consumed(picks.values());await refresh();});send.disabled=true;box.append(send);
   }};
 }

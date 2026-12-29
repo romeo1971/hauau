@@ -830,7 +830,8 @@ def _maybe_rolling_summary(index_name, namespace, vectors, source, uid, revision
             if action == "append":
                 if valid[-1]["revision"] != revision:
                     return
-                tx.set(ledger, {"uid": uid, "writer": writer, "window": valid}, merge=True)
+                targets = list(dict.fromkeys([*record.get("removeIndexes", []), index_name]))
+                tx.set(ledger, {"uid": uid, "writer": writer, "window": valid, "removeIndexes": targets}, merge=True)
             if action == "publish":
                 tx.update(ledger, {"window": [], "revision": writer, "index": index_name,
                                    "summary_seq": record.get("summary_seq", 0) + 1,
@@ -1489,13 +1490,13 @@ def _process_memory_insert(payload: InsertRequest) -> InsertResponse:
     origin = payload.source or ("file_upload" if payload.file_url else "text")
     identity = path or name or source_id(payload.full_text)
     key = source_id(json.dumps(["raw", origin, identity], ensure_ascii=False))
+    primary = _pinecone_index_for(uid, aid)
+    candidates = list(dict.fromkeys([primary, PINECONE_INDEX]))
     version = source_id(json.dumps([payload.full_text, payload.target_tokens, payload.overlap,
-                                    payload.min_chunk_tokens, EMBEDDING_MODEL, EMBEDDING_DIM, "range-merge-v2"]))
+                                    payload.min_chunk_tokens, EMBEDDING_MODEL, EMBEDDING_DIM, "range-merge-v2", candidates]))
     root = db.collection("avatars").document(aid)
     source = root.collection("memorySources").document(key)
     guards = [source.parent.document(boundary) for boundary in raw_guards(path, name)]
-    primary = _pinecone_index_for(uid, aid)
-    candidates = list(dict.fromkeys([primary, PINECONE_INDEX]))
     writer = uuid.uuid4().hex
     lease_seconds = 180
     marker = root.collection("imports").document(writer)
@@ -1514,25 +1515,44 @@ def _process_memory_insert(payload: InsertRequest) -> InsertResponse:
     @firestore.transactional
     def claim(tx):
         state, epoch = owned_state(tx)
+        if state and state.get("uid") != uid:
+            raise HTTPException(403, "Avatar access denied")
         pending = state.get("pending") or {}
-        if state.get("key") == version and not state.get("revoked") and not pending and state.get("rawGeneration", 0) >= epoch:
+        if (state.get("key") == version and state.get("index") in candidates
+                and not state.get("revoked") and not pending and state.get("rawGeneration", 0) == epoch):
             return None, state["index"], state.get("cleanup", []), epoch
         now = time.time()
         if pending.get("rawGeneration", 0) >= epoch and pending.get("writer") != writer and pending.get("leaseUntil", 0) > now:
             raise HTTPException(409, "Import already processing")
-        reuse = pending.get("key") == version and pending.get("rawGeneration", 0) >= epoch
+        reuse = (pending.get("key") == version
+                 and pending.get("index") in candidates and pending.get("rawGeneration", 0) == epoch)
         revision = pending["revision"] if reuse else uuid.uuid4().hex
+        # Never strand the previous attempt when replacing the pending record.
+        # An interrupted fallback may have written to both indexes.
+        cleanup = list(state.get("cleanup", []))
+        if pending and not reuse:
+            for target in pending.get("indexes", [pending.get("index")]):
+                task = {"index": target, "revision": pending["revision"]}
+                if target and task not in cleanup:
+                    cleanup.append(task)
+        indexes = pending.get("indexes", [primary]) if reuse else [primary]
         # eraseOwnedAvatar checks this deadline in milliseconds. Use a
         # per-writer marker so a late release cannot unblock another import.
         tx.create(marker, {"until": int((now + lease_seconds) * 1000)})
-        tx.set(source, {"uid": uid, "pending": {"revision": revision, "key": version, "writer": writer,
-                                                "leaseUntil": now + lease_seconds, "rawGeneration": epoch}}, merge=True)
+        # A timed-out upsert may reach the provider after an earlier sweep.
+        # Keep the history for file, avatar and account erasure.
+        recorded = list(dict.fromkeys(filter(None, [*state.get("removeIndexes", []), state.get("index"),
+                                                     *(item["index"] for item in cleanup), *indexes])))
+        tx.set(source, {"uid": uid, "cleanup": cleanup, "removeIndexes": recorded, "pending": {
+            "revision": revision, "key": version, "writer": writer, "index": primary, "indexes": indexes,
+            "leaseUntil": now + lease_seconds, "rawGeneration": epoch}}, merge=True)
         return revision, None, [], epoch
 
     def check_writer(tx):
         state, epoch = owned_state(tx)
         pending = state.get("pending") or {}
-        if pending.get("writer") != writer or pending.get("rawGeneration", 0) < epoch:
+        if (pending.get("writer") != writer or pending.get("revision") != revision
+                or pending.get("key") != version or pending.get("rawGeneration") != epoch):
             raise HTTPException(409, "Import superseded")
         return state
 
@@ -1542,22 +1562,34 @@ def _process_memory_insert(payload: InsertRequest) -> InsertResponse:
         return until
 
     @firestore.transactional
-    def renew(tx):
-        check_writer(tx)
-        tx.update(source, {"pending.leaseUntil": renew_marker(tx)})
+    def renew(tx, target=None):
+        state = check_writer(tx)
+        pending = state["pending"]
+        until = renew_marker(tx)
+        if target and pending["index"] != target:
+            tx.update(source, {"removeIndexes": list(dict.fromkeys([*state["removeIndexes"], target])),
+                               "pending": {**pending, "leaseUntil": until, "index": target,
+                                          "indexes": list(dict.fromkeys([*pending["indexes"], target]))}})
+        else:
+            tx.update(source, {"pending.leaseUntil": until})
 
     @firestore.transactional
     def release(tx):
         state = source.get(transaction=tx).to_dict() or {}
         states = {ref.id: ref.get(transaction=tx).to_dict() or {} for ref in guards}
         updates = {}
-        if (state.get("pending") or {}).get("writer") == writer:
+        pending = state.get("pending") or {}
+        if pending.get("writer") == writer:
             updates["pending.leaseUntil"] = 0
-        retired = []
-        if not owner_active(tx) or raw_epoch(states, path, name, uid) > generation:
-            retired = [{"index": index, "revision": revision} for index in attempted]
-            if retired and state:
-                updates["cleanup"] = firestore.ArrayUnion(retired)
+        # A previous sweep can finish while this provider request is in flight.
+        # Keep a revision still owned by a retry, or already published despite
+        # a lost transaction response. Sweep only superseded writes.
+        revoked = not owner_active(tx) or raw_epoch(states, path, name, uid) > generation
+        retired = [{"index": index, "revision": revision} for index in attempted
+                   if revoked or (pending.get("revision") != revision and
+                                  (state.get("revision"), state.get("index")) != (revision, index))]
+        if retired and state:
+            updates["cleanup"] = firestore.ArrayUnion(retired)
         if updates:
             tx.update(source, updates)
         return retired
@@ -1565,9 +1597,11 @@ def _process_memory_insert(payload: InsertRequest) -> InsertResponse:
     @firestore.transactional
     def publish(tx, revision, index_name):
         state = check_writer(tx)
+        if state["pending"]["index"] != index_name:
+            raise HTTPException(409, "Import target changed")
         # Record outstanding deletes in the same commit that makes the new revision visible.
         cleanup = list(state.get("cleanup", []))
-        for failed in attempted:
+        for failed in state["pending"]["indexes"]:
             if failed != index_name:
                 cleanup.append({"index": failed, "revision": revision})
         previous = state.get("revision")
@@ -1604,7 +1638,7 @@ def _process_memory_insert(payload: InsertRequest) -> InsertResponse:
                     vectors.append({"id": f"{revision}-{i}", "values": values,
                                     "metadata": {k: v for k, v in meta.items() if v is not None}})
                 try:
-                    renew(db.transaction())
+                    renew(db.transaction(), index_name)
                 except HTTPException:
                     raise
                 except Exception:
@@ -1689,6 +1723,8 @@ class DeleteByFileRequest(BaseModel):
 
 
 def _delete_raw_file(uid, aid, path, name, url):
+    from google.cloud.firestore_v1.base_query import FieldFilter
+
     root = db.collection("avatars").document(aid)
     sources = root.collection("memorySources")
     paths = set(filter(None, (path, storage_path(url))))
@@ -1716,13 +1752,26 @@ def _delete_raw_file(uid, aid, path, name, url):
         if current.get("remaining") and current.get("uid") == uid:
             return current["epoch"], current["remaining"]
         epoch = (clock.get(transaction=tx).to_dict() or {}).get("epoch", 0) + 1
+        # Snapshot all previous destinations with the revocation boundary.
+        # Retries use this same list even after another configuration change.
+        targets = set(indexes)
+        recorded = sources.where(filter=FieldFilter("uid", "==", uid)).select(
+            ["index", "pending.index", "pending.indexes", "cleanup", "removeIndexes", "remaining"])
+        for snapshot in recorded.stream(transaction=tx):
+            entry = snapshot.to_dict()
+            pending = entry.get("pending") or {}
+            names = [entry.get("index"), pending.get("index"), *pending.get("indexes", []),
+                     *entry.get("removeIndexes", []), *entry.get("remaining", []),
+                     *(item.get("index") for item in entry.get("cleanup", []))]
+            targets.update(value for value in names if isinstance(value, str) and value)
+        remaining = sorted(targets)
         tx.set(clock, {"epoch": epoch})
         # A file deletion has no origin field. A file boundary covers all raw
         # source IDs derived from that path or legacy filename, even pre-ledger data.
         for key in guards:
             tx.set(sources.document(key), {"uid": uid, "epoch": epoch})
-        tx.set(job, {"uid": uid, "epoch": epoch, "remaining": indexes})
-        return epoch, indexes
+        tx.set(job, {"uid": uid, "epoch": epoch, "remaining": remaining})
+        return epoch, remaining
 
     @firestore.transactional
     def acknowledge(tx, epoch, index):
@@ -1733,7 +1782,7 @@ def _delete_raw_file(uid, aid, path, name, url):
     epoch, remaining = revoke(db.transaction())
     before = {"$or": [{"raw_generation": {"$exists": False}}, {"raw_generation": {"$lt": epoch}}]}
     for index in remaining:
-        delete_by_filter(pc, index, f"{uid}_{aid}", {"$and": [match, before]})
+        delete_by_filter(pc, index, f"{uid}_{aid}", {"$and": [match, before, {"managed_epoch": {"$exists": False}}]})
         acknowledge(db.transaction(), epoch, index)
 
 
@@ -1819,15 +1868,16 @@ def memory_query(payload: QueryRequest, request: Request = None) -> QueryRespons
         partial = any(group is None for group in by_index)
         if partial:
             logger.warning("Memory search partial: index not found")
-        rows = []
+        rows, origins = [], []
         for name, group in zip(targets, by_index):
             for row in group or ():
                 meta = row.get("metadata") or {}
                 if legacy_base or name == primary or meta.get("source_id") or meta.get("source") == "avatar_profile":
                     rows.append(row)
+                    origins.append(name)
         # Only the owner-only search endpoint needs raw chat excerpts. The
         # internal prompt lookup must not replay messages or daily summaries.
-        rows = visible_matches(db, uid, aid, rows, include_chat=request is not None)
+        rows = visible_matches(db, uid, aid, rows, include_chat=request is not None, origins=origins)
         by_id, chunks = {}, set()
         for row in sorted(rows, key=lambda r: r.get("score") or 0, reverse=True):
             if row["id"] in by_id:
@@ -1844,6 +1894,18 @@ def memory_query(payload: QueryRequest, request: Request = None) -> QueryRespons
         logger.warning("Memory query unavailable")
         raise HTTPException(503, "Memory search unavailable") from None
 
+# Match the app's supported locale tags, including both Chinese scripts.
+_CHAT_LANGUAGES = {tag.lower(): tag for tag in (
+    "en de es fr it pt ro ru sv pl cs da fi nl no hu el he ar fa hi bn id ms te th tr uk vi ja ko pa mr tl zh-Hans zh-Hant"
+).split()}
+
+
+def _chat_language(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 7 or not value.isascii():
+        return None
+    return _CHAT_LANGUAGES.get(value.lower())
+
+
 class ChatRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
@@ -1855,6 +1917,11 @@ class ChatRequest(BaseModel):
             raise HTTPException(400, "Invalid turn ID")
         if any(not isinstance(data.get(key), str) for key in ("circle_id", "revision")):
             raise HTTPException(403, "Circle required")
+        if data.get("target_language") is not None:
+            language = _chat_language(data["target_language"])
+            if not language:
+                raise HTTPException(400, "Unsupported chat language")
+            return {**data, "target_language": language}
         return data
 
     request_audio: bool = True
@@ -2230,6 +2297,7 @@ def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
 
 
 def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_message_id) -> ChatResponse:
+    user_lang = _chat_language(payload.target_language)
     # 0) Sprache klassifizieren: klare Fremdsprache vs. gemischt (unter Berücksichtigung der Nutzer-Sprache)
     def _classify_language(text: str, user_lang_hint: str | None) -> dict:
         try:
@@ -2255,7 +2323,9 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
             )
             raw = (comp.choices[0].message.content or "").strip()
             data = json.loads(raw)
-            lang = str(data.get("lang", "")).lower()[:5]
+            lang = _chat_language(data.get("lang"))
+            if data.get("lang") == "zh":
+                lang = user_lang_hint if user_lang_hint in ("zh-Hans", "zh-Hant") else "zh-Hans"
             is_mixed = bool(data.get("is_mixed", False))
             return {"lang": lang, "is_mixed": is_mixed, "depth": data.get("depth")}
         except Exception:
@@ -2285,7 +2355,7 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
     # Daily Summary (gestern) ggf. generieren (asynchron, blockiert Chat nicht)
     def _run_daily_summary():
         try:
-            _maybe_generate_yesterday_summary(payload.user_id, payload.avatar_id, payload.target_language)
+            _maybe_generate_yesterday_summary(payload.user_id, payload.avatar_id, user_lang)
         except Exception:
             pass
     if not _submit_chat_work(_run_daily_summary):
@@ -2306,7 +2376,7 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
         ))
     
     def _run_language_classification():
-        return _classify_language(payload.message, payload.target_language)
+        return _classify_language(payload.message, user_lang)
     
     with ThreadPoolExecutor(max_workers=2) as executor:
         rag_future = executor.submit(_run_rag_query)
@@ -2357,12 +2427,10 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
     except Exception:
         pass
 
+    cls = {"lang": reply_lang, "is_mixed": False} if reply_lang == 'ar' else cls_result
+    detected = cls.get("lang")
+    is_mixed = bool(cls.get("is_mixed"))
     try:
-        # Nutze bereits parallel berechnetes Ergebnis
-        cls = {"lang": reply_lang, "is_mixed": False} if reply_lang == 'ar' else cls_result
-        user_lang = (payload.target_language or "").strip().lower()
-        detected = (cls.get("lang") or "").strip().lower()
-        is_mixed = bool(cls.get("is_mixed"))
         # Spezifische Korrektur für Spanisch: Satzzeichen/Diakritika erzwingen klares 'es'
         try:
             _txt = (payload.message or "")
@@ -2383,18 +2451,10 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
         elif user_lang:
             reply_lang = user_lang
     except Exception:
-        reply_lang = (payload.target_language or "").strip().lower() or None
-    # Debug-Log für Sprachentscheidung
-    try:
-        logger.info(
-            f"CHAT_LANG_DECISION user_lang='{(payload.target_language or '').strip().lower()}' "
-            f"detected='{(cls.get('lang') if 'cls' in locals() else None)}' "
-            f"is_mixed='{(cls.get('is_mixed') if 'cls' in locals() else None)}' "
-            f"reply_lang='{reply_lang}'"
-        )
-    except Exception:
-        pass
-    if reply_lang and re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*", reply_lang):
+        reply_lang = user_lang
+    logger.info("CHAT_LANG_DECISION user_lang=%s detected=%s is_mixed=%s reply_lang=%s",
+                user_lang, detected, is_mixed, reply_lang)
+    if reply_lang:
         system += f" Antworte stets in der Sprache '{reply_lang}'. Übersetze Inhalte falls nötig."
     try:
         known_user_name = _read_known_user_name(payload.user_id, payload.avatar_id)

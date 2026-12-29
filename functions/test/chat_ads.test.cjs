@@ -84,6 +84,7 @@ test('real-turn gate, duplicate callbacks and monthly statement reconciliation',
   const run = (extra = {}, user = auth) => chatAdPlacement.run({auth:user, data:{...data, ...extra}});
   mockKey(t,'AGENTADS_PUBLISHER_KEY');
   mockKey(t,'HAUAU_AGENTADS_ENABLED','true');
+  mockKey(t,'FUNCTIONS_EMULATOR','false');
   const bids = [], displays = [];
   let nextBid;
   t.mock.method(globalThis, 'fetch', async (url, init) => {
@@ -148,6 +149,38 @@ test('real-turn gate, duplicate callbacks and monthly statement reconciliation',
     assert.equal(row.get('providerAttempted'), true);
     for (const [field, value] of Object.entries(expected)) assert.equal(row.get(field), value);
   }
+  nextBid = undefined;
+  const lastId = randomUUID();
+  const last = await beginChatTurn(chat, uid, avatarId, lastId, question, 'first', 'v1');
+  await last.finish(answer, [], 1, false);
+  const first = avatar.collection('circles').doc('first');
+  const revocations = [
+    [first, {active:false}],
+    [first, {revision:'v2'}],
+    [first.collection('members').doc(uid), {next:0}],
+    [avatar.collection('avatarMembers').doc(uid), {blocked:true}],
+    [db.doc('ownerStorage/'+uid), {paidUntil:0}],
+    [db.doc('creditPackageOrders/'+uid), {deletionUntil:Date.now()+60_000}],
+    [db.doc('accountErasures/'+uid), {pending:true}],
+  ];
+  async function checkRevoked(extra) {
+    const attempts = [bids.length, displays.length];
+    for (const [ref, patch] of revocations) {
+      const old = await ref.get();
+      await ref.set(patch, {merge:true});
+      assert.deepEqual(await run({turnId:lastId,...extra}), {});
+      assert.deepEqual([bids.length, displays.length], attempts, ref.path);
+      if (old.exists) await ref.set(old.data());
+      else await ref.delete();
+    }
+  }
+  await checkRevoked({});
+  const fifth = await run({turnId:lastId});
+  assert.ok(fifth.ticket);
+  const impression = {action:'displayed',ticket:fifth.ticket};
+  await checkRevoked(impression);
+  await run({turnId:lastId,...impression});
+  assert.equal(displays.length, 2);
   const requestsBefore = (await chatAdReport(period)).requests;
   const bidCount = bids.length;
   await completeCircle('second');

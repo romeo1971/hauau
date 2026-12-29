@@ -1,7 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import {onDocumentWritten} from 'firebase-functions/v2/firestore';
 import {isEditorialCampaign,ownerInvitation} from './campaignOffers';
-import {isRound} from './campaignSeats';
+import {isRound,invitationRecipients} from './campaignSeats';
 
 const source='ownerCampaigns/{campaignId}';
 const options={region:'us-central1',retry:true};
@@ -18,8 +18,10 @@ export const notifyCampaignInvitationChange=onDocumentWritten({...options,docume
   if(!changed.length)return;
   await after.ref.firestore.runTransaction(async tx=>{
     const [current,...messages]=await tx.getAll(after.ref,...changed.map(uid=>inbox(after,uid)));
+    const recipients=await invitationRecipients(tx,after.ref.firestore,changed);
     const allowed=new Set(owners(current));
     for(const [i,uid] of changed.entries()){
+      if(!recipients.has(uid))continue;
       const message=messages[i],member=allowed.has(uid);
       // A notification created/updated with the original campaign write
       // already woke this listener. Compare at Firestore timestamp precision.
@@ -42,7 +44,11 @@ export const notifyCampaignInvitationChange=onDocumentWritten({...options,docume
 // campaign itself. Only this recipient's receipt existence affects the card.
 export const notifyCampaignConsentChange=onDocumentWritten({...options,document:source+'/consents/{uid}'},async event=>{
   if(!event.data||event.data.before.exists===event.data.after.exists)return;
-  const campaign=await event.data.after.ref.parent.parent!.get(),uid=event.params.uid;
-  if(!owners(campaign).includes(uid)||isRound(campaign)||campaign.get('status')!=='invited'||campaign.get('confirmed').includes(uid))return;
-  await inbox(campaign,uid).set({consentChange:event.id},{merge:true});
+  const ref=event.data.after.ref.parent.parent!,uid=event.params.uid;
+  await ref.firestore.runTransaction(async tx=>{
+    const campaign=await tx.get(ref);
+    if(!owners(campaign).includes(uid)||isRound(campaign)||campaign.get('status')!=='invited'||campaign.get('confirmed').includes(uid))return;
+    if((await invitationRecipients(tx,ref.firestore,[uid])).has(uid))
+      tx.set(inbox(campaign,uid),{consentChange:event.id},{merge:true});
+  });
 });

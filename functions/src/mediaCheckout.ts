@@ -4,18 +4,20 @@ import {authenticateMediaCheckout} from './mediaCardAuthentication';
 import {bookMediaSale, digitalConsent} from './marketWallet';
 import {invoiceBasis} from './invoiceBasis';
 import * as functions from 'firebase-functions/v1';
+import {revokedPurchase} from './mediaBuyerAccess';
 import Stripe from 'stripe';
 import * as admin from 'firebase-admin';
 import {settleCampaignCart} from './campaignCart';
 import { checkMediaQuote,currentMediaCurrency,mediaCurrency,historicalMatch, legacyOwnership, MediaOffer, mediaKey, readMediaOffer, requireSingleOffer, runMediaTransaction, scopedReceipt, stripeUnitAmount } from './mediaPricing';
 import { copyPurchasedAsset, invoicePreviewPath, managedOriginal,missingPaidOriginal,purchasedMoment, releaseCheckoutFiles, sourcePath } from './mediaMoment';
-import { closeOrder, currentOrder, markExpired, orderRef, prepareOrder, reserveOrder, stripeSession, StripeClient } from './mediaCheckoutReservation';
+import { closeOrder, currentOrder, markExpired, orderRef, prepareOrder, reserveOrder, stripeSession, StripeClient, withCartCheck } from './mediaCheckoutReservation';
 import { publishedItems, requireReadySeller } from './mediaTimeline';
 import {quotedSeller} from './sellerDisclosure';
 import {confirmationId,confirmedOrderAddress,purchaseContract,queueSingleConfirmation} from './purchaseConfirmation';
 import {campaignAccess,campaignRef} from './campaignOffers';
 import { storageObjectPath } from './mediaDeletion';
-import { refundDuplicate,refundMusicCheckout } from './mediaDuplicatePayment';
+import { refundDuplicate,refundMusicCheckout,refundInProgress } from './mediaDuplicatePayment';
+import {appOrigin} from './sellerOnboarding';
 import {reconcileSaleEvent} from './mediaSettlementAdjustments';
 import {checkDirectSaleCountry,directSaleTerritories,needsMusicTariff,permitsMusicSample,quoteMusicLicense,settleMusicLicense} from './mediaMusicLicense';
 import {checkoutScope,matchesCheckoutScope,sellerCheckoutAccount} from './mediaCheckoutScope';
@@ -39,15 +41,39 @@ export const createMediaCheckoutSession = functions
 
     if (data?.expectedBuyerId !== undefined && data.expectedBuyerId !== context.auth.uid)
       throw new functions.https.HttpsError('permission-denied', 'Account changed');
-    return startMediaCheckout(context.auth.uid, data, getMediaStripe,confirmedOrderAddress(context.auth.token));
+    return startMediaCheckout(context.auth.uid, data, getMediaStripe,confirmedOrderAddress(context.auth.token),
+      context.rawRequest?.get?.('origin'));
   });
+
+// Older return links have no buyer binding on this device. Only confirm
+// a relationship with the caller's own order or ledger, without touching Stripe.
+export const verifyMediaCheckoutReturn = functions.region('us-central1').https.onCall(async (data,context)=>{
+  const uid=context.auth?.uid, id=data?.sessionId;
+  if(!uid || context.auth?.token?.firebase?.sign_in_provider==='anonymous' || data?.expectedBuyerId!==uid)
+    throw new functions.https.HttpsError('permission-denied','Account changed');
+  if(typeof id!=='string' || !/^cs_[A-Za-z0-9_]{1,250}$/.test(id))
+    throw new functions.https.HttpsError('invalid-argument','Invalid checkout');
+  const db=admin.firestore();
+  const owned=await db.runTransaction(async tx=>{
+    if(await accountDeletionPending(tx,uid))return false;
+    const receipt=await tx.get(db.collection('users').doc(uid).collection('transactions').doc(id));
+    if(receipt.exists)return receipt.get('stripeSessionId')===id &&
+      (receipt.get('userId')==null || receipt.get('userId')===uid) &&
+      ['media_purchase','media_payment_declined','media_purchase_duplicate','media_purchase_refund'].includes(receipt.get('type'));
+    const orders=await tx.get(db.collection('mediaCheckoutOrders').where('sessionId','==',id)
+      .where('userId','==',uid).select('expired').limit(1));
+    return !orders.empty && !orders.docs[0].get('expired');
+  },{readOnly:true});
+  return {owned};
+});
 
 // An unpaid order created before music-rights classification may still point to
 // a staged older file. Check the original it will actually deliver.
 async function mayDeliverEarlierSingle(tx:FirebaseFirestore.Transaction,saved:FirebaseFirestore.DocumentData,known?:MediaOffer) {
   try {
     const offer=known??await readMediaOffer(tx,saved,'historical');
-    if(!saved.sourceCreatedAt||offer.sellerId!==saved.sellerId||offer.mediaUrl!==saved.mediaUrl||
+    if(!saved.sourceCreatedAt||offer.sellerId!==saved.sellerId||
+       (offer.sourceIdentityUrl ?? offer.mediaUrl)!==(saved.sourceIdentityUrl ?? saved.mediaUrl)||
        !offer.sourceCreatedAt.isEqual(saved.sourceCreatedAt)||!await permitsMusicSample(offer))return false;
     if(!saved.staged)return true;
     const path=sourcePath(offer,offer.mediaUrl);
@@ -64,10 +90,24 @@ async function mayDeliverEarlierSingle(tx:FirebaseFirestore.Transaction,saved:Fi
   }
 }
 
-export async function startMediaCheckout(uid: string, data: any, client: StripeClient,orderEmail?:string) {
+// A refund may still be pending after the duplicate receipt was committed.
+// Only the interactive return can use that receipt. The Stripe webhook must
+// keep failing and retrying until the refund has actually been reconciled.
+async function settleReturnedSession(uid:string, session:Stripe.Checkout.Session, client:StripeClient, account?:string) {
+  try {
+    await handleMediaPurchaseWebhook(session, admin, client, account);
+  } catch (error) {
+    const receipt = await admin.firestore().collection('users').doc(uid)
+      .collection('transactions').doc(session.id).get();
+    if (receipt.get('type') !== 'media_purchase_duplicate' || receipt.get('userId') !== uid ||
+        receipt.get('stripeSessionId') !== session.id || !matchesCheckoutScope(receipt.data(), account)) throw error;
+  }
+}
+
+export async function startMediaCheckout(uid: string, data: any, client: StripeClient,orderEmail?:string,origin?:string) {
   const db = admin.firestore();
   for (let attempt = 0; attempt < 5; attempt++) {
-    const action = await runMediaTransaction(db, async tx => {
+    const action = await withCartCheck(client,()=>runMediaTransaction(db, async tx => {
       const offer = await readMediaOffer(tx, data ?? {},'historical');
       const promoted=await campaignAccess(tx,data.campaignId,offer);
       if (data.campaignId && !promoted) throw new functions.https.HttpsError('failed-precondition','Kampagnenangebot nicht verfügbar.');
@@ -101,21 +141,22 @@ export async function startMediaCheckout(uid: string, data: any, client: StripeC
         const musicLicense=await quoteMusicLicense(tx,[offer],{buyerId:uid,grossCents:offer.cents,currency:offer.currency,method:'stripe',bundle:false,sellerAccount:seller!.stripeConnectAccountId});
         if(!managedOriginal(offer))throw new functions.https.HttpsError('failed-precondition',missingPaidOriginal);
         const order=await reserveOrder(tx,uid,offer,amount,campaignEndsAt,promoted?data.campaignId:undefined,consent,data.returnToLanding===true,
-          {stripeAccount:sellerCheckoutAccount(seller),musicLicense,contractSnapshot:purchaseContract(orderEmail)});
+          {stripeAccount:sellerCheckoutAccount(seller),musicLicense,contractSnapshot:purchaseContract(orderEmail)},
+          typeof data.origin==='string'?appOrigin(data.origin,origin,'mediaCheckout'):undefined);
         return {open:order} as const;
       }
       if (active.campaignId !== (promoted ? data.campaignId : undefined) || !!active.returnToLanding !== (promoted && data.returnToLanding===true) ||
           (!active.requireCardChallenge || !active.directFees||active.stripeAccount!==seller?.stripeDirectChargeAccountId) ||
           (!('musicLicense' in active)&&!await mayDeliverEarlierSingle(tx,active,offer)) || active.musicRights?.receiptId!==offer.musicRights?.receiptId ||
           (campaignEndsAt !== undefined && active.expires > Math.floor(campaignEndsAt / 1000)) || active.deliveryConsent?.seller?.revision!==consent.seller.revision || active.closing || active.amount !== amount || active.currency !== offer.currency ||
-          active.mediaUrl !== offer.mediaUrl || active.sourceCreated !== offer.sourceCreated ||
+          (active.sourceIdentityUrl ?? active.mediaUrl) !== (offer.sourceIdentityUrl ?? offer.mediaUrl) || active.sourceCreated !== offer.sourceCreated ||
           (active.sourceCreatedAt && !offer.sourceCreatedAt.isEqual(active.sourceCreatedAt)) ||
           active.mediaId !== offer.mediaId || active.sellerId !== offer.sellerId) {
         tx.update(orderRef(active.orderKey), {closing:true});
         return {close:active.orderKey} as const;
       }
       return {open:active} as const;
-    });
+    }));
     if (action.paid) return {sessionId:action.paid, url:null, alreadyPaid:true, orderKey:null};
     if (action.close) {
       await closeOrder(action.close, client, (session,account) => handleMediaPurchaseWebhook(session, admin, client,account));
@@ -129,7 +170,7 @@ export async function startMediaCheckout(uid: string, data: any, client: StripeC
       continue;
     }
     if (session.payment_status === 'paid' || order.requireCardChallenge && session.status==='complete') {
-      await handleMediaPurchaseWebhook(session, admin, client,order.stripeAccount);
+      await settleReturnedSession(uid, session, client, order.stripeAccount);
       const completed=await orderRef(order.orderKey).get();
       if(completed.get('expired')&&completed.get('reason')==='seller_tax_review')throw new functions.https.HttpsError('failed-precondition',
         'Für dieses Rechnungsland oder diese Steuerangaben ist der Download nicht verfügbar.',{reason:'seller_tax_review'});
@@ -159,8 +200,12 @@ export async function cancelReservedCheckout(uid: string, data: any, client: Str
   if (!row || row.userId !== uid || !data.sessionId || row.sessionId !== data.sessionId) {
     throw new functions.https.HttpsError('permission-denied', 'Unknown checkout');
   }
-  await closeOrder(order.id, client, (session,account) => handleMediaPurchaseWebhook(session, admin, client,account));
-  const final = (await order.get()).data()!;
+  await closeOrder(order.id, client, (session,account) => settleReturnedSession(uid, session, client, account));
+  const final = (await order.get()).data();
+  if (!final || final.userId !== uid || final.sessionId !== data.sessionId) {
+    throw new functions.https.HttpsError('permission-denied', 'Checkout changed');
+  }
+  if (final.duplicate === true) return {paid:false, duplicate:true};
   return {paid:final.fulfilled === true && final.duplicate !== true && !final.musicRefundState,
     ...(final.expired && ['card_authorization_declined','seller_tax_review'].includes(final.reason) && {reason:final.reason})};
 }
@@ -237,13 +282,20 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
   const moment = buyer.collection('moments').doc(session.id);
   const currency = (session.currency ?? 'eur').toLowerCase();
   const amount = (session.amount_total ?? 0) * (currency === 'jpy' ? 100 : 1);
-  const intent = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id;
   const order = md.orderKey ? db.collection('mediaCheckoutOrders').doc(md.orderKey) : null;
   // Stripe can attach the balance transaction after checkout completes. Retry the
   // webhook when it is pending. Never estimate the seller's processing fee.
   const snapshot = order ? await order.get() : undefined;
   if(!matchesCheckoutScope(snapshot?.data(),account)||account&&snapshot?.get('sessionId')!==session.id)return;
   const scope=checkoutScope(account);
+  if(snapshot?.get('requireCardChallenge')&&snapshot.get('fulfilled')&&
+      snapshot.get('sessionId')===session.id&&session.status==='complete'&&session.payment_status!=='paid'){
+    const paid=await client().checkout.sessions.retrieve(session.id,{},scope);
+    if(paid.id!==session.id||paid.metadata?.orderKey!==md.orderKey||paid.metadata?.type!=='media_purchase'||
+        paid.payment_status!=='paid'||paid.currency!==currency||paid.amount_total!==session.amount_total)
+      throw Error('Awaiting matching paid media checkout for completion');
+    session=paid;
+  }
   if(snapshot?.get('requireCardChallenge') && !snapshot.get('fulfilled')){
     if(snapshot.get('sessionId')!==session.id || snapshot.get('userId')!==md.userId ||
         snapshot.get('avatarId')!==md.avatarId || snapshot.get('mediaId')!==md.mediaId)throw Error('Mismatched media authorization');
@@ -263,6 +315,7 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
     if(session.payment_status!=='paid')throw Error('Awaiting paid checkout after capture');
   }
   if(session.payment_status!=='paid')return;
+  const intent = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id;
   let paymentDate=Date.now();
   let confirmedPaymentDate:number|undefined;
   let settlement: {gross:number; stripeFee:number; balanceTransaction:string; chargeId:string;chargeCurrency:string;exchangeRate:number|null} | undefined;
@@ -310,6 +363,7 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
       const existingMoment = await tx.get(moment);
       if (order) tx.update(order, {fulfilled:true, sessionId:session.id});
       if(gateway)return {};
+      if(saved?.buyerAccessRevoked)return {staged};
       return {asset:existingMoment.data()?.copyPending ? asset : undefined, staged} as const;
     }
     const purchases = buyer.collection('purchased_media');
@@ -322,7 +376,7 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
       historicalMatch({...old, recordedAt:legacy.createTime}, documentId, saved?.sourceCreated, [asset.mediaUrl, ...(saved?.historicalUrls || [])], saved?.sourceCreatedAt) !== false &&
       (old.documentId || !old.mediaUrl || old.mediaUrl === asset.mediaUrl || (saved?.historicalUrls || []).includes(old.mediaUrl) ||
         (saved?.sourceCreated != null && old.purchasedAt != null));
-    const prior = owned.data() ?? (oldMatch ? old : undefined);
+    const prior = owned.data() ?? (oldMatch && !await revokedPurchase(tx,old!,legacy.id,undefined,md.userId) ? old : undefined);
     const timestamp = firebase.firestore.FieldValue.serverTimestamp();
     const ledger = {userId:md.userId, receiptId:ref.id, amount, currency, priceIncludesVat:true, createdAt:timestamp,
       mediaId:md.mediaId, documentId, mediaType:md.mediaType, mediaUrl:delivery.mediaUrl, mediaName:asset.mediaName,
@@ -387,7 +441,7 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
       ...(saved?.sourceCreated != null && {sourceCreated:saved.sourceCreated}),
       ...(gateway?{cartOrder:md.orderKey,storedUrl:gateway}:{stagedOrderKey:staged??null,...(staged&&{deliveryEvidenceVersion:1})}), delivery});
     if (!savedMoment.exists) tx.create(moment, {...purchasedMoment(md.userId, moment.id, delivery, 'stripe'),
-      ...(gateway&&{copyPending:false,cartOrder:md.orderKey}),receiptId:ref.id});
+      ...(gateway?{copyPending:false,cartOrder:md.orderKey}:staged?{stagedOrderKey:staged}:{}),receiptId:ref.id});
     if (order) tx.update(order, {fulfilled:true, sessionId:session.id,...(musicLicense&&saved?.musicLicense?.schema==='society-download-v1'&&
       {licenseCountry:musicLicense.territory,licensePaidAt:musicLicense.paidAt})});
     return gateway?{}:{asset,staged} as const;
@@ -397,7 +451,7 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
       let refund:Stripe.Refund|undefined;
       try{refund=await refundMusicCheckout(client(),session.id,intent,session.amount_total!,currency,account);}
       catch(error){if((error as {code?:string}).code!=='music_refund_review')throw error;}
-      const state=refund?.status==='succeeded'?'refunded':refund?.status==='pending'?'pending':'review';
+      const state=refund?.status==='succeeded'?'refunded':refundInProgress(refund?.status)?'pending':'review';
       await db.runTransaction(async tx=>{
         const current=await tx.get(txRef);
         if(current.get('status')==='refunded')return;
@@ -435,6 +489,9 @@ export const copyMediaToMoments = functions
       throw new functions.https.HttpsError('invalid-argument', 'Invalid avatar');
     }
     const sellerId = await admin.firestore().runTransaction(async tx => {
+      if (await accountDeletionPending(tx,userId)) {
+        throw new functions.https.HttpsError('permission-denied','Account unavailable');
+      }
       const avatar = admin.firestore().collection('avatars').doc(avatarId);
       const matches = await Promise.all((['image','video','audio','document'] as const).map(async type => {
         const docs = await tx.get(avatar.collection(type + 's').where('url', '==', mediaUrl).limit(2));
@@ -475,8 +532,12 @@ export const copyMediaToMoments = functions
         expires: Date.now() + 30 * 24 * 3600 * 1000,
         responseDisposition: `attachment; filename="${baseName}"`,
       } as any);
+      if ((await admin.firestore().doc('accountErasures/'+userId).get()).exists) {
+        throw new functions.https.HttpsError('permission-denied','Account unavailable');
+      }
       return { storagePath: destPath, downloadUrl: signedUrl };
     } catch (e: any) {
+      if (e instanceof functions.https.HttpsError) throw e;
       throw new functions.https.HttpsError('internal', e?.message || 'Copy fehlgeschlagen');
     }
   });

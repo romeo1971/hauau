@@ -37,6 +37,7 @@ exports.resolveReportedAuthor = exports.moderateAvatar = void 0;
 exports.finishReportDeletion = finishReportDeletion;
 exports.legacyDigestMatches = legacyDigestMatches;
 exports.removeFanActivity = removeFanActivity;
+exports.checkPlatformAdmin = checkPlatformAdmin;
 const admin = __importStar(require("firebase-admin"));
 const firestore_1 = require("firebase-admin/firestore");
 const https_1 = require("firebase-functions/v2/https");
@@ -46,6 +47,8 @@ const avatarCommunity_1 = require("./avatarCommunity");
 const commentNames_1 = require("./commentNames");
 const mediaPricing_1 = require("./mediaPricing");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
+const campaignCatalog_1 = require("./campaignCatalog");
+const commentErasure_1 = require("./commentErasure");
 const denied = () => new https_1.HttpsError('permission-denied', 'Moderation unavailable.');
 // Firestore does not delete subcollections with their parent. Most reports
 // fit in the moderation transaction. Larger sets drain on the delete event.
@@ -91,22 +94,108 @@ async function removeFanActivity(tx, avatar, row, hold) {
     tx.update(row.ref, { state: hold ? 'held' : 'removed', queue: firestore_1.FieldValue.delete(), publishedFeed: firestore_1.FieldValue.delete(),
         expires: hold ? firestore_1.FieldValue.delete() : Date.now(), ...(!hold && { thumb: firestore_1.FieldValue.delete() }) });
 }
+async function deleteText(tx, feed, comment, archived, ticket, proof) {
+    const receipt = proof !== null && proof !== void 0 ? proof : await tx.get(feed.collection('receipts').doc(comment.id));
+    await removeReporters(tx, ticket);
+    if (comment.exists) {
+        tx.delete(comment.ref);
+        tx.set(feed, { comments: firestore_1.FieldValue.increment(-1) }, { merge: true });
+    }
+    tx.delete(archived);
+    tx.delete(feed.collection('authorChecks').doc(comment.id));
+    // Only keep the retry proof. A delayed submission must not recreate text.
+    if (receipt.exists) {
+        const digest = receipt.get('digest');
+        tx.set(receipt.ref, digest ? { digest } : { deleted: true });
+    }
+    tx.delete(ticket);
+}
+// Same platform authority as account erasure. Campaign staff and avatar
+// owners do not receive platform authority by virtue of their role.
+async function checkPlatformAdmin(tx, uid) {
+    var _a;
+    if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+        throw denied();
+    const operator = await admin.auth().getUser(uid);
+    if (operator.disabled || (((_a = operator.customClaims) === null || _a === void 0 ? void 0 : _a.isAdmin) !== true && await (0, campaignCatalog_1.campaignRole)(uid, tx) !== 'principal'))
+        throw denied();
+}
+function deletedPath(path, collection) {
+    if (typeof path !== 'string')
+        throw denied();
+    const parts = path.split('/');
+    if (parts.length !== 6 || parts[0] !== 'avatars' || !(0, mediaPricing_1.validMediaId)(parts[1]) || parts[2] !== 'community' ||
+        !/^(feed|post-[a-f0-9]{64})$/.test(parts[3]) || parts[4] !== collection || !/^[A-Za-z0-9]{20}$/.test(parts[5]))
+        throw denied();
+    return path;
+}
+async function manageDeletedText(db, uid, data) {
+    const collection = data.held === true ? 'heldComments' : 'threads';
+    return db.runTransaction(async (tx) => {
+        var _a;
+        await checkPlatformAdmin(tx, uid);
+        if (data.action === 'listDeleted') {
+            let query = db.collectionGroup(collection).where('authorDeleted', '==', true)
+                .orderBy(firestore_1.FieldPath.documentId()).limit(26);
+            if (data.after != null)
+                query = query.startAfter(deletedPath(data.after, collection));
+            const page = await tx.get(query);
+            const items = page.docs.slice(0, 25).map(doc => {
+                var _a, _b, _c, _d, _e, _f;
+                return ({
+                    path: deletedPath(doc.ref.path, collection), text: (_a = doc.get('comment')) !== null && _a !== void 0 ? _a : '',
+                    createdAt: (_d = (_c = (_b = doc.get('createdAt')) === null || _b === void 0 ? void 0 : _b.toMillis) === null || _c === void 0 ? void 0 : _c.call(_b)) !== null && _d !== void 0 ? _d : null,
+                    note: (_e = doc.get('adminNote')) !== null && _e !== void 0 ? _e : '', version: (_f = doc.get('adminNoteVersion')) !== null && _f !== void 0 ? _f : 0,
+                });
+            });
+            return { items, next: page.size > 25 ? items[24].path : null };
+        }
+        const ref = db.doc(deletedPath(data.path, collection));
+        const feed = ref.parent.parent;
+        const publicRef = feed.collection('threads').doc(ref.id);
+        const archive = feed.collection('heldComments').doc(ref.id);
+        const ticket = (0, commentErasure_1.textReport)(feed, ref.id);
+        const [post, held, avatar, report] = await tx.getAll(publicRef, archive, feed.parent.parent, ticket);
+        const target = data.held === true ? held : post;
+        if (avatar.get('deleting') || !target.exists || target.get('authorDeleted') !== true || (post.exists && held.exists))
+            throw denied();
+        const version = (_a = target.get('adminNoteVersion')) !== null && _a !== void 0 ? _a : 0;
+        if (data.version !== version)
+            throw new https_1.HttpsError('aborted', 'Comment changed.');
+        if (data.action === 'deleteDeleted') {
+            await deleteText(tx, feed, post, archive, ticket);
+            return { ok: true };
+        }
+        if (data.action !== 'noteDeleted' || typeof data.note !== 'string' || data.note.trim().length > 1200)
+            throw new https_1.HttpsError('invalid-argument', 'Invalid note.');
+        const note = data.note.trim();
+        tx.update(ref, { adminNote: note || firestore_1.FieldValue.delete(), adminNoteVersion: version + 1 });
+        if (report.exists)
+            tx.update(ticket, { adminNote: note || firestore_1.FieldValue.delete() });
+        return { ok: true, version: version + 1 };
+    });
+}
 exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({ auth, data }) => {
     var _a;
     if (!auth || ((_a = auth.token.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) === 'anonymous')
         throw denied();
     const uid = auth.uid, { avatarId, kind, id, action } = data !== null && data !== void 0 ? data : {};
+    if (['listDeleted', 'noteDeleted', 'deleteDeleted'].includes(action))
+        return manageDeletedText(admin.firestore(), uid, data);
     if (!(0, mediaPricing_1.validMediaId)(avatarId) || !(0, mediaPricing_1.validMediaId)(id) || !['text', 'video'].includes(kind))
         throw denied();
     const db = admin.firestore(), ref = db.collection('avatars').doc(avatarId);
     const scope = kind === 'text' ? (0, avatarCommunity_1.discussionScope)(data) : 'feed';
     const feed = ref.collection('community').doc(scope);
     const target = kind === 'text' ? feed.collection('threads').doc(id) : ref.collection('fanVideos').doc(id);
-    const ticket = ref.collection('commentReports').doc((scope === 'feed' ? '' : scope + '-') + kind + '-' + id);
+    const ticket = kind === 'text' ? (0, commentErasure_1.textReport)(feed, id) : ref.collection('commentReports').doc('video-' + id);
     await db.runTransaction(async (tx) => {
         var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
-        const [avatar, comment, report] = await tx.getAll(ref, target, ticket);
+        const [avatar, comment, report, receipt] = await tx.getAll(ref, target, ticket, ...(kind === 'text' ? [feed.collection('receipts').doc(id)] : []));
         if (!avatar.exists || avatar.get('deleting'))
+            throw denied();
+        if (kind === 'text' && (comment.get('authorDeleted') === true || report.get('authorDeleted') === true ||
+            await (0, commentErasure_1.commentAuthorRetiring)(tx, receipt)))
             throw denied();
         if (action === 'report') {
             await (0, avatarAccess_1.assertCanParticipate)(tx, avatar, uid);
@@ -133,14 +222,11 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
             else {
                 if ((await tx.get(feed)).get('visible') === false)
                     throw denied();
-                const receipt = await tx.get(feed.collection('receipts').doc(id));
-                const deleted = comment.get('authorDeleted') === true;
-                author = deleted ? null : (_b = receipt.get('uid')) !== null && _b !== void 0 ? _b : await legacyAuthor(tx, avatar, comment, receipt.get('digest'));
-                name = (0, commentNames_1.commentName)(author ? (await tx.get(db.doc('users/' + author))).get('displayName') :
-                    deleted ? comment.get('displayName') : null);
+                author = (_b = receipt.get('uid')) !== null && _b !== void 0 ? _b : await legacyAuthor(tx, avatar, comment, receipt.get('digest'));
+                name = (0, commentNames_1.commentName)(author ? (await tx.get(db.doc('users/' + author))).get('displayName') : null);
                 if (author && !receipt.get('uid'))
                     tx.set(receipt.ref, { uid: author }, { merge: true });
-                if (!deleted && !author && receipt.get('digest')) {
+                if (!author && receipt.get('digest')) {
                     const check = feed.collection('authorChecks').doc(id);
                     if (!(await tx.get(check)).exists)
                         tx.create(check, { comment: comment.get('comment'), parentCommentId: (_c = comment.get('parentCommentId')) !== null && _c !== void 0 ? _c : '', cursor: null });
@@ -200,8 +286,8 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
             throw denied();
         if (status === 'held' && action === 'hold')
             return;
-        const receipt = kind === 'text' && action === 'delete'
-            ? await tx.get(feed.collection('receipts').doc(id)) : undefined;
+        if (kind === 'text' && action === 'delete')
+            return deleteText(tx, feed, comment, archived, ticket, receipt);
         if (action === 'delete')
             await removeReporters(tx, ticket);
         if (kind === 'text') {
@@ -210,15 +296,6 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
                     tx.set(archived, comment.data());
                 tx.delete(target);
                 tx.set(feed, { comments: firestore_1.FieldValue.increment(-1) }, { merge: true });
-            }
-            if (action === 'delete') {
-                tx.delete(archived);
-                tx.delete(feed.collection('authorChecks').doc(id));
-                // Keep only the retry digest so a delayed send cannot recreate the text.
-                if (receipt === null || receipt === void 0 ? void 0 : receipt.exists) {
-                    const digest = receipt.get('digest');
-                    tx.set(receipt.ref, digest ? { digest } : { deleted: true });
-                }
             }
         }
         else if (comment.exists)
@@ -237,9 +314,9 @@ exports.resolveReportedAuthor = (0, firestore_2.onDocumentWritten)({ document: '
     const check = (_a = event.data) === null || _a === void 0 ? void 0 : _a.after;
     if (!(check === null || check === void 0 ? void 0 : check.exists))
         return;
-    const { aid, scope, id } = event.params, feed = check.ref.parent.parent;
+    const { aid, id } = event.params, feed = check.ref.parent.parent;
     const receipt = feed.collection('receipts').doc(id);
-    const ticket = feed.parent.parent.collection('commentReports').doc((scope === 'feed' ? '' : scope + '-') + 'text-' + id);
+    const ticket = (0, commentErasure_1.textReport)(feed, id);
     const proof = await receipt.get();
     if (proof.get('authorDeleted'))
         return;

@@ -161,6 +161,7 @@ class GuestLanding extends StatelessWidget {
 }
 
 void openOwnerMenuPage(Uri destination) {}
+void closeLandingSignIn() {}
 
 class BrowserTextSelection {
   void update(String? text) {}
@@ -201,12 +202,15 @@ class OwnerToolFrame extends StatelessWidget {
     required this.onOpen,
     required this.onLocation,
     required this.onFileFaq,
+    required this.onMediaUpload,
   });
   final Uri page;
   final bool active, interactive;
   final VoidCallback onMenu, onHeaderReady;
   final ValueChanged<Uri> onOpen, onLocation;
   final Future<void> Function(Map<String, String>) onFileFaq;
+  final Future<List<Map<String, String>>> Function(Map<String, String>)
+  onMediaUpload;
   @override
   Widget build(BuildContext context) => const SizedBox.shrink();
 }
@@ -585,7 +589,10 @@ Future<void> openNewTab(String url) async {
   }
 }
 
-void replaceWithAdminPage({bool verifyEmail = false}) {}
+void replaceWithAdminPage({
+  required String language,
+  bool verifyEmail = false,
+}) {}
 
 Future<void> navigateTo(String url) async {
   await openNewTab(url);

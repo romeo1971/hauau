@@ -1,5 +1,7 @@
 {
   "indexes": [
+    {"collectionGroup":"mediaSellerTransfers","queryScope":"COLLECTION","fields":[{"fieldPath":"destination","order":"ASCENDING"},{"fieldPath":"nextAttemptAt","order":"ASCENDING"}]},
+    {"collectionGroup":"campaignMediaOrders","queryScope":"COLLECTION","fields":[{"fieldPath":"sellerDestinations","arrayConfig":"CONTAINS"},{"fieldPath":"state","order":"ASCENDING"}]},
     {"collectionGroup":"cards","queryScope":"COLLECTION","fields":[{"fieldPath":"ready","order":"ASCENDING"},{"fieldPath":"createdAt","order":"DESCENDING"}]},
     {"collectionGroup":"cards","queryScope":"COLLECTION","fields":[{"fieldPath":"ready","order":"ASCENDING"},{"fieldPath":"terms","arrayConfig":"CONTAINS"},{"fieldPath":"createdAt","order":"DESCENDING"}]},
     {"collectionGroup":"avatarMembers","queryScope":"COLLECTION","fields":[{"fieldPath":"following","order":"ASCENDING"},{"fieldPath":"blocked","order":"ASCENDING"},{"fieldPath":"passwordJoined","order":"ASCENDING"}]},
@@ -96,8 +98,15 @@
     }
   ],
   "fieldOverrides": [
+    {"collectionGroup":"media","fieldPath":"item.ownerId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"avatarShareRoutes","fieldPath":"code","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"sharePreview","fieldPath":"jpeg","indexes":[]},
+    {"collectionGroup":"receipts","fieldPath":"authorAvatarId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"threads","fieldPath":"authorDeleted","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"heldComments","fieldPath":"authorDeleted","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"avatars","fieldPath":"id","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"arrayConfig":"CONTAINS","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"views","fieldPath":"uid","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"visits","fieldPath":"uid","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"messages","fieldPath":"userId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"fanVideos","fieldPath":"expires","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"fanVideos","fieldPath":"thumb","indexes":[]},
@@ -116,6 +125,8 @@
     {"collectionGroup":"requests","fieldPath":"state","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"messages","fieldPath":"avatar_id","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"purchased_media","fieldPath":"avatarId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup": "legalDeclarationLimits", "fieldPath": "expiresAt", "ttl": true, "indexes": []},
+    {"collectionGroup": "visits", "fieldPath": "expiresAt", "ttl": true, "indexes": []},
     {"collectionGroup": "creditMediaStages", "fieldPath": "expiresAt", "ttl": true, "indexes": []},
     {"collectionGroup": "galleryUploads", "fieldPath": "expiresAt", "ttl": true, "indexes": []},
     {"collectionGroup": "videoTrimProgress", "fieldPath": "expiresAt", "ttl": true, "indexes": []},

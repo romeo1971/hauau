@@ -5,14 +5,53 @@ import {mediaKey,sourceVersion} from './mediaPricing';
 
 export {sourceVersion};
 export const reservationDay = 24 * 60 * 60 * 1000;
-export const campaignGenres = ['pop','hiphop','electronic','rock','jazz','classical'];
+// Stable IDs are persisted on requests, seats and future-round candidates.
+// Keep this set within one Firestore "in" query for the complete pool.
+export const campaignGenreTerms: Record<string, string[]> = {
+  pop: ['pop', 'synthpop', 'kpop', 'k pop'],
+  hiphop: ['hip hop', 'hiphop', 'rap', 'trap'],
+  electronic: ['elektro', 'electro', 'elektronik', 'electronic', 'electronica', 'edm', 'techno'],
+  rock: ['rock', 'indie', 'alternative', 'hardrock'],
+  jazz: ['jazz', 'soul', 'swing'],
+  classical: ['klassik', 'classical', 'orchestra', 'orchester', 'kammermusik', 'symphony', 'sinfonie'],
+  schlager: ['schlager', 'partyschlager'], disco: ['disco', 'nu disco', 'italodisco'],
+  dance: ['dance', 'eurodance', 'dancepop'], house: ['house', 'deep house', 'tech house'],
+  techno: ['techno', 'hardtechno'], trance: ['trance', 'psytrance'],
+  drumandbass: ['drum and bass', 'drum bass', 'drum n bass', 'dnb', 'drumandbass'],
+  metal: ['metal', 'heavy metal', 'metalcore'], punk: ['punk', 'punkrock'],
+  blues: ['blues'], country: ['country', 'americana'], reggae: ['reggae', 'dub'],
+  reggaeton: ['reggaeton'], latin: ['latin', 'latino', 'salsa', 'bachata', 'merengue'],
+  afrobeat: ['afrobeat', 'afrobeats', 'afro beat'], rnb: ['rnb', 'r b', 'rhythm and blues'],
+  funk: ['funk'], gospel: ['gospel'], folk: ['folk', 'folklore'],
+  ambient: ['ambient', 'soundscape'], soundtrack: ['filmmusik', 'film score', 'soundtrack', 'ost'],
+  other: [],
+};
+export const campaignGenres = Object.keys(campaignGenreTerms);
 type State = 'invited'|'waiting'|'reserved'|'paid'|'declined'|'expired'|'pool';
-export interface Seat {uid:string; state:State; until:number; sequence:number; nextRound:boolean; positions?:number[]}
+export interface Seat {uid:string; state:State; until:number; sequence:number; nextRound:boolean; positions?:number[];
+  onDeadline?:{at:number;position:number}}
 export interface Candidate {avatarId:string; mediaId:string; documentId:string; mediaType:string; ownerId:string;
   name:string; owner:string; version:string; positions?:number[]; picture?:string; tags?:string[]}
 export const initialSeat=(uid:string):Seat=>({uid,state:'invited',until:0,sequence:0,nextRound:false});
 export const isRound=(c:FirebaseFirestore.DocumentSnapshot)=>Number.isInteger(c.get('seatLimit'));
-export const seatsOf=(c:FirebaseFirestore.DocumentSnapshot)=>(c.get('seats') as Seat[]).map(s=>({...s}));
+export function seatsOf(c:FirebaseFirestore.DocumentSnapshot,now=Date.now()){
+  const seats=(c.get('seats') as Seat[]).map(s=>({...s}));
+  // The FIFO successor was fixed before the deadline. Invitations and
+  // checkout can therefore use the entire day even before the next cron run.
+  const deadline=c.get('deadline');
+  if(c.get('status')==='recruiting'&&c.get('paid')&&c.get('positioned')&&
+      deadline+reservationDay===c.get('start')&&now>=deadline){
+    for(const seat of seats){
+      const plan=seat.onDeadline;
+      if(seat.state!=='waiting'||!plan||plan.at!==deadline)continue;
+      const owner=candidatesOf(c).find(item=>item.positions?.includes(plan.position))?.ownerId;
+      if(!seats.some(s=>s.uid===owner&&s.state==='invited')||
+         seats.some(s=>['reserved','paid'].includes(s.state)&&s.positions?.includes(plan.position)))continue;
+      seat.state='reserved';seat.positions=[plan.position];seat.until=deadline+reservationDay;
+    }
+  }
+  return seats;
+}
 export const candidatesOf=(c:FirebaseFirestore.DocumentSnapshot)=>c.get('candidates') as Candidate[];
 export const poolKey=(campaign:string,uid:string)=>mediaKey([campaign,uid]);
 export const poolCollection=()=>admin.firestore().collection('campaignCandidatePool');
@@ -65,19 +104,28 @@ export function invitationMedia(items:Candidate[]){
 export function occupyPositions(seats:Seat[],items:Candidate[],limit:number,now:number,paid:boolean,start:number,deadline:number){
   if(now>=start||(paid&&now+reservationDay>start))return;
   const free=new Set(Array.from({length:limit},(_,n)=>n+1));
+  const unanswered:number[]=[];
   const proposals=(uid:string)=>items.filter(i=>i.ownerId===uid).flatMap(i=>i.positions||[]);
   for(const seat of seats){
     if(seat.state==='paid'||seat.state==='reserved'){
       for(const n of seat.positions||[])free.delete(n);
     }else if(seat.state==='waiting'||(seat.state==='invited'&&now<deadline)){
-      for(const n of proposals(seat.uid))free.delete(n);
+      for(const n of proposals(seat.uid)){
+        free.delete(n);
+        if(seat.state==='invited'&&paid&&deadline+reservationDay===start)unanswered.push(n);
+      }
     }
   }
+  unanswered.sort((a,b)=>a-b);
   for(const seat of seats.filter(s=>s.state==='waiting').sort((a,b)=>a.sequence-b.sequence)){
     const assigned=proposals(seat.uid);
     if(!assigned.length){
       const next=free.values().next();
-      if(next.done)continue;
+      if(next.done){
+        const position=unanswered.shift();
+        if(position!==undefined)seat.onDeadline={at:deadline,position};
+        continue;
+      }
       assigned.push(next.value);free.delete(next.value);
     }
     seat.positions=assigned.sort((a,b)=>a-b);
@@ -108,10 +156,28 @@ function writePool(tx:FirebaseFirestore.Transaction,c:FirebaseFirestore.Document
       interested:seat.nextRound,updatedAt:admin.firestore.FieldValue.serverTimestamp()});
   }
 }
+// Only a confirmed erasure removes someone from an existing waitlist. A
+// short-lived deletion reservation may still be cancelled by the applicant.
+export async function invitationRecipients(tx:FirebaseFirestore.Transaction,db:FirebaseFirestore.Firestore,owners:string[]){
+  const ids=[...new Set(owners)];
+  const jobs=ids.length?await tx.getAll(...ids.map(uid=>db.collection('accountErasures').doc(uid)),{fieldMask:['phase']}):[];
+  return new Set(ids.filter((_,i)=>!jobs[i].exists));
+}
 // One transaction owns availability, inbox updates, pool membership and the public lineup.
-export function writeSeats(tx:FirebaseFirestore.Transaction,c:FirebaseFirestore.DocumentSnapshot,seats:Seat[],now:number,close=false){
-  const limit=capacity(c.get('seatLimit')),items=candidatesOf(c),was=seatsOf(c);
+export function writeSeats(tx:FirebaseFirestore.Transaction,c:FirebaseFirestore.DocumentSnapshot,seats:Seat[],now:number,recipients:Set<string>,close=false){
+  const limit=capacity(c.get('seatLimit')),items=candidatesOf(c),was=c.get('seats') as Seat[];
   const positioned=c.get('positioned')===true;
+  // An erased applicant cannot move off the waitlist into a new reservation.
+  // Keep paid seats and outstanding reservations for payment reconciliation.
+  for(const seat of seats){
+    // Recompute on every pre-deadline answer. A deleted standby owner
+    // cannot acquire a new seat from a provisional assignment.
+    if(seat.onDeadline&&seat.state==='reserved'&&!recipients.has(seat.uid)){
+      seat.state='expired';seat.until=0;delete seat.positions;
+    }
+    delete seat.onDeadline;
+    if(!recipients.has(seat.uid)&&['invited','waiting'].includes(seat.state))seat.state='expired';
+  }
   if(positioned)occupyPositions(seats,items,limit,now,c.get('paid'),c.get('start'),c.get('deadline'));
   else occupy(seats,limit,now,c.get('paid'),c.get('start'));
   const confirmed=seats.filter(s=>s.state==='paid').sort((a,b)=>a.sequence-b.sequence).map(s=>s.uid);
@@ -119,6 +185,7 @@ export function writeSeats(tx:FirebaseFirestore.Transaction,c:FirebaseFirestore.
   const creatorOrder=!!c.get('creatorLandingId');
   const filled=lineup.length===limit, closed=!filled&&close&&(creatorOrder||now>=c.get('start'))&&!seats.some(s=>s.state==='reserved');
   for(const s of creatorOrder?[]:seats){
+    if(!recipients.has(s.uid))continue;
     if((filled||closed)&&s.state!=='declined'&&s.state!=='paid'){
       s.state='pool';s.until=0;writePool(tx,c,s);
     }

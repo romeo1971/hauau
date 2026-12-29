@@ -116,6 +116,50 @@ test('private sample removal commits first, resumes after failure and protects a
   assert.equal((await legacy.exists())[0],true);
   assert.equal((await avatar.get()).get('training.voice.activeUrl'),kept);
   assert.equal((await jobs.get()).size,0);
+  for(const changed of [false,true]){
+    const requestId='faq-late-'+changed, answerUpload='upload-'+requestId;
+    const path=avatar.path+'/voice_previews/'+mediaKey([uid,requestId])+'.mp3';
+    const late=bucket.file(path);
+    await db.doc('avatarTrainingPayments/'+uid+'/requests/'+requestId).set({
+      avatarId:avatar.id,previewPath:path,state:'refunded',answerUpload,
+    });
+    const removal=await jobs.add({ownerUid:uid,requestId,path,answerUpload});
+    const pending=await removal.get();
+    await assert.rejects(release(pending),/Awaiting FAQ upload/);
+    assert.ok((await removal.get()).exists);
+    await late.save('audio',{metadata:{metadata:{answerUpload:changed?'newer':answerUpload}}});
+    await release(pending);
+    await release(pending);
+    assert.equal((await late.exists())[0],changed);
+    assert.equal((await removal.get()).exists,false);
+  }
+  const requestId='refund-interrupted-'+avatar.id, answerUpload='upload-'+requestId;
+  const preview=avatar.path+'/voice_previews/'+mediaKey([uid,requestId])+'.mp3';
+  const order=db.doc('avatarTrainingPayments/'+uid+'/requests/'+requestId);
+  await order.set({avatarId:avatar.id,previewPath:preview,state:'refunded',answerUpload});
+  const interrupted=await jobs.add({ownerUid:uid,requestId,path:preview,answerUpload});
+  const originalEvent=await interrupted.get();
+  await bucket.file(preview).save('audio',{metadata:{metadata:{answerUpload}}});
+  const prefix='protectedMediaCleanup/'+mediaKey([interrupted.path,'refund',answerUpload])+'/';
+  const proto=Object.getPrototypeOf(file), originalDelete=proto.delete;
+  const fail=t.mock.method(proto,'delete',async function(...args) {
+    if (this.name.startsWith(prefix)) throw Error('lost cleanup');
+    return originalDelete.apply(this,args);
+  });
+  try { await assert.rejects(release(originalEvent),/lost cleanup/); }
+  finally { fail.mock.restore(); }
+  assert.equal((await bucket.file(preview).exists())[0],false);
+  assert.equal((await bucket.getFiles({prefix}))[0].length,1);
+  await order.update({previewPath:admin.firestore.FieldValue.delete()});
+  await interrupted.delete();
+  await avatar.set({deletionReceipt:mediaKey([uid,avatar.id])});
+  const now=Date.now();
+  const clock=t.mock.method(Date,'now',()=>now+660_000);
+  try { await release(originalEvent); await release(originalEvent); }
+  finally { clock.mock.restore(); }
+  assert.equal((await bucket.getFiles({prefix}))[0].length,0);
+  assert.equal((await bucket.file(preview).exists())[0],false);
+  assert.equal(String((await legacy.download())[0]),'shared');
 });
 
 test('private recording keeps its reserved generation and never creates a gallery or a second charge', {
@@ -588,7 +632,7 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
     const provider = t.mock.method(global,'fetch',async () => new Response(ok?'mp3':null,{
       status:ok?200:502, headers:{'content-type':'audio/mpeg'}
     }));
-    t.mock.method(Object.getPrototypeOf(app.storage().bucket().file('x')),'save',async()=>{});
+    const upload=t.mock.method(Object.getPrototypeOf(app.storage().bucket().file('x')),'save',async()=>{});
     const generate = (requestId, quote, maxCredits, extra={}) => f.run({
       requestId, service:'voiceClonePreview', maxCredits,
       parameters:{answerId,voiceId:quote.voice,text:quote.text,stability:quote.stability,similarity:quote.similarity,renderKey:quote.renderKey,...extra}
@@ -608,6 +652,38 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
     assert.equal((await generate('refund-six',replacement,6,{replaceVersion:replacement.version})).status,'refunded');
     assert.equal(await f.balance(),94);
     assert.equal((await call('status')).version,replacement.version);
+    ok=true;
+    const scope={documentId:'source',mediaId:'file',mediaType:'video'};
+    await f.avatar.collection('videos').doc('source').set({id:'file',price:1,url:'https://example.invalid/video'});
+    const paths=(await f.avatar.collection('preparedAudio').get()).docs.map(row=>row.get('path'));
+    for (const change of ['edit','delete','recreate']) {
+      const requestId='pending-'+change;
+      const entry={scope,answerId:requestId,question:'Question?',answer:'Spoken text',revision:0};
+      await call('save',entry);
+      const current=await call('status',entry);
+      const send=()=>generate(requestId,current,current.credits,{answerId:entry.answerId});
+      let tag;
+      upload.mock.mockImplementation(async(_bytes,options)=>{
+        tag=options.metadata.metadata.answerUpload;
+        if (change==='edit') await call('save',{...entry,answer:'Updated',revision:1});
+        else {
+          await call('delete',{...entry,revision:1});
+          if (change==='recreate') await call('save',entry);
+        }
+      });
+      assert.equal((await send()).reason,'answer_changed');
+      assert.equal((await send()).status,'refunded');
+      assert.equal(await f.balance(),94);
+      const order=await f.receipt(requestId).get();
+      const events=(await f.ledger()).filter(row=>row.get('generationRequestId')===requestId);
+      assert.equal(events.filter(row=>row.get('type')==='service_refund').length,1);
+      assert.equal(events.find(row=>row.id===order.get('transactionId')).get('status'),'refunded');
+      assert.deepEqual((await f.avatar.collection('preparedAudio').get()).docs.map(row=>row.get('path')),paths);
+      const jobs=await f.avatar.collection('voiceSampleRemovals').where('path','==',order.get('previewPath')).get();
+      assert.equal(jobs.size,1);
+      assert.ok(tag);
+      assert.equal(jobs.docs[0].get('answerUpload'),tag);
+    }
   });
   await t.test('prepared answers and recordings follow the avatar, current text and media purchase',async t=>{
     const f=await fixture({voice:{cloneVoiceId:'voice'}});
@@ -738,12 +814,20 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
     const store=t.mock.method(PineconeService.prototype,'storeDocumentWithIndex',async()=>{});
     const remove=t.mock.method(PineconeService.prototype,'deleteFactVector',async()=>{});
     const event={params:{avatarId,answerId},data:{after:stale}};
+    await Promise.all([syncPreparedAnswer.run(event),syncPreparedAnswer.run(event)]);
     await syncPreparedAnswer.run(event);
+    assert.equal(store.mock.callCount(),1);
     const [,id,content,metadata,namespace]=store.mock.calls[0].arguments;
     assert.equal(content,'Where?\nFinal location');
     assert.equal(id,answerId);
     assert.equal(metadata.revision,2);
     assert.equal(namespace,'prepared/v1/'+avatarId);
+    await save('Another location',2);
+    store.mock.mockImplementationOnce(async()=>{throw Error('temporary provider error');});
+    await assert.rejects(syncPreparedAnswer.run(event),/temporary provider error/);
+    await syncPreparedAnswer.run(event);
+    await syncPreparedAnswer.run(event);
+    assert.equal(store.mock.callCount(),3);
     await ref.delete();
     await syncPreparedAnswer.run(event);
     assert.equal(remove.mock.calls[0].arguments[2],answerId);

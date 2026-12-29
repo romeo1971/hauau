@@ -153,8 +153,10 @@ export async function settleStorageInvoice(stripe:Stripe, incoming:Stripe.Invoic
 export const manageStorageSubscription=onCall({region:'us-central1',timeoutSeconds:300},async req=>{
   const uid=req.auth?.uid;
   if(!uid)throw new HttpsError('unauthenticated','Sign in.');
+  if(req.data?.expectedUserId !== undefined && req.data.expectedUserId !== uid)
+    throw new HttpsError('permission-denied','Account changed.');
   const {action,plan}=req.data??{};
-  if(!['status','start','cancel','accountDeletion'].includes(action)||(action==='start'&&!validPlan(plan)))throw invalid();
+  if(!['status','start','cancel','cancelSubscription','accountDeletion'].includes(action)||(action==='start'&&!validPlan(plan)))throw invalid();
   const slot=rootFor(uid);
   const summary=async()=>{
     if(action==='accountDeletion')return {};
@@ -183,7 +185,7 @@ export const manageStorageSubscription=onCall({region:'us-central1',timeoutSecon
   }
   const order=await slot.collection('orders').doc(orderId).get();
   if(!order.exists||order.get('uid')!==uid||(action==='start'&&plan!==order.get('plan'))||
-      (action==='cancel'&&req.data.orderId!==orderId))throw invalid();
+      ((action==='cancel'||action==='cancelSubscription')&&req.data.orderId!==orderId))throw invalid();
   const session=await sessionFor(stripe,order);
   if(!session||session.status==='expired'){
     await releaseOrder(order);
@@ -230,8 +232,14 @@ export const manageStorageSubscription=onCall({region:'us-central1',timeoutSecon
     await releaseOrder(order);
     return {status:'none',...await summary()};
   }
-  if(action==='cancel'&&!subscription.cancel_at_period_end)
+  // An old "cancel" confirms only the open checkout, even if another tab paid.
+  const before = subscription.latest_invoice;
+  if(action==='cancelSubscription'&&!subscription.cancel_at_period_end)
     subscription=await stripe.subscriptions.update(subscriptionId,{cancel_at_period_end:true},{idempotencyKey:'end-storage-'+order.id});
-  return {status:subscription.cancel_at_period_end?'ending':subscription.status==='active'?'active':'paymentPending',
+  const latest = typeof subscription.latest_invoice==='string' && refId(before)===subscription.latest_invoice
+    ? before : subscription.latest_invoice;
+  const paymentPending = subscription.status!=='active' ||
+    (!!latest && typeof latest!=='string' && latest.status==='open' && latest.amount_remaining>0);
+  return {status:subscription.cancel_at_period_end?'ending':paymentPending?'paymentPending':'active',paymentPending,
     plan:order.get('plan'),orderId,periodEnd:subscription.items.data[0]?.current_period_end,...await summary()};
 });

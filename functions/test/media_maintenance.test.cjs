@@ -73,9 +73,15 @@ function fixture() {
   }
   const bucket = {
     name: bucketName,
-    file(name) {
+    file(name, options) {
       const metadata = files.get(name);
-      return {name, metadata,
+      return {name, bucket, metadata,
+        async setMetadata(update) {
+          assert.deepEqual(options.preconditionOpts, {
+            ifGenerationMatch: metadata.generation, ifMetagenerationMatch: metadata.metageneration,
+          });
+          Object.assign(metadata.metadata, update.metadata);
+        },
         async getMetadata() {
           statReads.push(name);
           if (!metadata) throw Object.assign(Error('absent'), {code: 404});
@@ -88,7 +94,9 @@ function fixture() {
       return [[...files.keys()].filter(key => key.startsWith(prefix)).map(key => this.file(key))];
     },
   };
-  const addFile = (name, metadata = {}) => files.set(name, {timeCreated: '2020-06-01T00:00:00Z', metadata});
+  const addFile = (name, metadata = {}) => files.set(name, {
+    timeCreated: '2020-06-01T00:00:00Z', generation:'42', metageneration:'7', metadata,
+  });
   return {rows, files, statReads, put, ref, addFile, avatar: ref(base), bucket,
     race(action) {beforeTransaction = action;}};
 }
@@ -177,6 +185,7 @@ test('only one old document thumbnail with a unique owner is attached; all objec
     'busy_12345Abcde12345Abcde.png', 'competing_1.png', 'competing_2.png', 'x/y_4.png',
     'old_4.png', 'claimed_1.jpg', 'unrelated_1.png', 'cross-type_1.jpg'];
   names.forEach(name => f.addFile(prefix + name));
+  f.addFile(prefix + names[0], {firebaseStorageDownloadTokens:'fixture'});
   f.files.set(prefix + 'old_4.png', {timeCreated: '1970-01-01T00:00:00Z'});
   f.put(base + '/media/legacy-other', {thumbUrl: url(prefix + 'claimed_1.jpg')});
   f.put(base + '/audios/cover-owner', {coverImages: [{thumbUrl: signed(prefix + 'cross-type_1.jpg')}]});
@@ -184,7 +193,7 @@ test('only one old document thumbnail with a unique owner is attached; all objec
   assert.equal(await repairDocumentThumbs(f.avatar, f.bucket, await mediaDocuments(f.avatar)), 1);
   assert.deepEqual(f.rows.get(base + '/documents/canonical').data, {
     id: 'business-id', type: 'audio', url: 'https://example.test/book.pdf', aspectRatio: 2,
-    thumbUrl: signed(prefix + names[0]),
+    thumbUrl: url(prefix + names[0]),
   });
   for (const id of rows.slice(1)) assert.equal(f.rows.get(base + '/documents/' + id).data.thumbUrl, undefined, id);
   assert(!f.rows.has(base + '/audios/business-id'));
@@ -317,6 +326,34 @@ for (const state of ['success','deleted','manual crop','invalid project','create
     if(state==='deleted')assert.equal(f.rows.has(path),false);
   });
 }
+
+test('repair creates a protected JPEG for missing or original-image previews only',async t=>{
+  const {repairImageThumbnail}=require('../lib/mediaMaintenance'),sharp=require('sharp');
+  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+  const f=fixture(),path=base+'/images/photo',source=path+'.png';
+  const bytes=await sharp({create:{width:160,height:90,channels:3,background:'white'}}).png().toBuffer();
+  let downloads=0,saves=0;
+  const bucket={name:bucketName,file(name,options){
+    if(name===source)return {getMetadata:async()=>[{generation:'123'}],download:async()=>{
+      assert.equal(options.generation,'123');downloads++;return [bytes];
+    }};
+    assert.match(name,/images\/thumbs\/photo_/);
+    return {metadata:{generation:'345'},async save(jpeg){
+      assert.equal((await sharp(jpeg).metadata()).format,'jpeg');saves++;
+    }};
+  }};
+  for(const thumbUrl of [undefined,url(source),signed(source)]){
+    f.put(path,{url:url(source),thumbUrl,price:25});
+    assert.equal(await repairImageThumbnail(f.ref(path).get(),bucket),true);
+    const saved=f.rows.get(path).data;
+    assert.match(saved.thumbUrl,/imageThumbnail\?/);assert.equal(saved.thumbnailSource,url(source));
+    assert.equal(saved.price,25);
+    assert.equal(await repairImageThumbnail(f.ref(path).get(),bucket),false);
+  }
+  f.put(path,{url:url(source),thumbUrl:url(base+'/images/custom.jpg')});
+  assert.equal(await repairImageThumbnail(f.ref(path).get(),bucket),false);
+  assert.deepEqual([downloads,saves],[3,3]);
+});
 
 test('dimension repair updates its inspected source and preserves the aspect ratio of a concurrent trim', async () => {
   const f = fixture(), path = base + '/videos/id';

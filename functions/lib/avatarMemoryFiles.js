@@ -12,6 +12,8 @@ const mediaDeletion_1 = require("./mediaDeletion");
 const memorySourceVisibility_1 = require("./memorySourceVisibility");
 const pinecone_service_1 = require("./pinecone_service");
 const ownerStorage_1 = require("./ownerStorage");
+const avatarMemoryText_1 = require("./avatarMemoryText");
+const preparedAnswerIndex_1 = require("./preparedAnswerIndex");
 const maxCharacters = 5000000;
 const maxChunks = 5120;
 function importSettings(data, direct = false) {
@@ -82,8 +84,11 @@ function urls(root) {
     const list = root.get('textFileUrls');
     return Array.isArray(list) ? list.filter((value) => typeof value === 'string') : [];
 }
+function profilePath(root, separate = false) {
+    return root.path + (separate ? '/texts/system/profile.txt' : '/texts/profile.txt');
+}
 function selected(root, path, bucket) {
-    return path === 'avatars/' + root.id + '/texts/profile.txt' ||
+    return path === profilePath(root.ref) || path === profilePath(root.ref, true) ||
         urls(root).some(url => (0, mediaDeletion_1.storageObjectPath)(url, bucket) === path);
 }
 function profileVersion(avatar) {
@@ -115,7 +120,7 @@ function profileBytes(avatar, offsets) {
         .filter(Boolean).join('\n'));
 }
 async function saveProfile(request, initial, run, path) {
-    var _a, _b;
+    var _a, _b, _c;
     const uid = request.auth.uid, root = initial.ref, version = profileVersion(initial);
     const bytes = profileBytes(initial, request.data.profileDateOffsets);
     const file = (0, storage_1.getStorage)().bucket().file(path);
@@ -124,7 +129,10 @@ async function saveProfile(request, initial, run, path) {
             return [null];
         throw error;
     });
-    if (((_a = previous === null || previous === void 0 ? void 0 : previous.metadata) === null || _a === void 0 ? void 0 : _a.profileVersion) === version &&
+    if (previous && !((_a = previous.metadata) === null || _a === void 0 ? void 0 : _a.profileVersion)) {
+        throw new https_1.HttpsError('aborted', 'Profile path already contains an unmanaged file.');
+    }
+    if (((_b = previous === null || previous === void 0 ? void 0 : previous.metadata) === null || _b === void 0 ? void 0 : _b.profileVersion) === version &&
         previous.md5Hash === (0, node_crypto_1.createHash)('md5').update(bytes).digest('base64'))
         return;
     // Serialize transfers even when an object store does not enforce generation
@@ -142,7 +150,7 @@ async function saveProfile(request, initial, run, path) {
         const permit = await ownerStorage_1.reserveOwnerStorage.run({ ...request, data: { path, size: bytes.length } });
         await file.save(bytes, {
             resumable: false,
-            preconditionOpts: { ifGenerationMatch: (_b = previous === null || previous === void 0 ? void 0 : previous.generation) !== null && _b !== void 0 ? _b : 0 },
+            preconditionOpts: { ifGenerationMatch: (_c = previous === null || previous === void 0 ? void 0 : previous.generation) !== null && _c !== void 0 ? _c : 0 },
             metadata: { contentType: 'text/plain', metadata: {
                     storageOwner: uid, storageToken: permit.token, storageKey: permit.key, profileVersion: version,
                 } },
@@ -179,12 +187,13 @@ async function indexFile(root, uid, path, settings, service, budget) {
     const bucket = (0, storage_1.getStorage)().bucket(), file = bucket.file(path);
     const sourceId = (0, memorySourceVisibility_1.memorySourceId)(path), source = root.collection('memorySources').doc(sourceId);
     const [metadata] = await file.getMetadata(), generation = String(metadata.generation);
-    const profile = path === 'avatars/' + root.id + '/texts/profile.txt' && ((_a = metadata.metadata) === null || _a === void 0 ? void 0 : _a.profileVersion);
+    const profile = (path === profilePath(root) || path === profilePath(root, true)) && ((_a = metadata.metadata) === null || _a === void 0 ? void 0 : _a.profileVersion);
     const currentFile = (avatar) => selected(avatar, path, bucket.name) &&
         (!profile || profileVersion(avatar) === profile);
     if (Number(metadata.size) > 4 * maxCharacters || metadata.contentEncoding === 'gzip')
         throw oversized();
-    const key = (0, memorySourceVisibility_1.memorySourceId)(JSON.stringify([metadata.md5Hash || generation, embeddingConfiguration(settings)]));
+    const key = (0, memorySourceVisibility_1.memorySourceId)(JSON.stringify([metadata.md5Hash || generation, embeddingConfiguration(settings),
+        ...(/\.rtf(?:\.txt)?$/i.test(path) ? ['rtf-body-v1'] : [])]));
     const writer = (0, node_crypto_1.randomUUID)();
     const marker = root.collection('imports').doc(writer);
     const index = process.env.PINECONE_INDEX || 'avatars-index';
@@ -206,7 +215,7 @@ async function indexFile(root, uid, path, settings, service, budget) {
         }
     }
     const claim = await root.firestore.runTransaction(async (tx) => {
-        var _a, _b;
+        var _a, _b, _c, _d, _e;
         const [avatar, previous, removed] = await tx.getAll(root, source, erasure);
         owned(avatar, uid);
         if (removed.exists)
@@ -214,7 +223,7 @@ async function indexFile(root, uid, path, settings, service, budget) {
         if (!currentFile(avatar))
             throw new https_1.HttpsError('aborted', 'File selection changed.');
         const current = previous.data();
-        if ((current === null || current === void 0 ? void 0 : current.revoked) && (!current.removalComplete || current.generation === generation) ||
+        if ((current === null || current === void 0 ? void 0 : current.revoked) && (!current.removalComplete || current.generation === generation && !current.pending) ||
             (current === null || current === void 0 ? void 0 : current.generation) && BigInt(current.generation) > BigInt(generation)) {
             throw new https_1.HttpsError('aborted', 'File has been removed or replaced.');
         }
@@ -227,11 +236,15 @@ async function indexFile(root, uid, path, settings, service, budget) {
         const resume = (prior === null || prior === void 0 ? void 0 : prior.key) === key;
         if (resume && prior.leaseUntil > Date.now())
             throw new https_1.HttpsError('aborted', 'Import already in progress.');
-        const pending = { key, generation, writer, leaseUntil: Date.now() + leaseMs,
+        const pending = { key, index, generation, writer, leaseUntil: Date.now() + leaseMs,
             revision: resume ? prior.revision : (0, node_crypto_1.randomUUID)(), confirmed: resume ? (_b = prior.confirmed) !== null && _b !== void 0 ? _b : 0 : 0 };
         tx.create(marker, { until: Date.now() + 540000 });
-        tx.set(source, { uid, path, generation, pending }, { merge: true });
-        return { ...pending, resume, kind: 'staged' };
+        // Keep an interrupted upload discoverable even if a different split or
+        // embedding model supersedes it and that replacement also fails.
+        const retired = prior && !resume && { revision: prior.revision, index: (_d = (_c = prior.index) !== null && _c !== void 0 ? _c : current === null || current === void 0 ? void 0 : current.index) !== null && _d !== void 0 ? _d : index };
+        tx.set(source, { uid, path, generation, pending,
+            ...(retired && { cleanup: firestore_1.FieldValue.arrayUnion(retired) }) }, { merge: true });
+        return { ...pending, resume, epoch: (_e = current === null || current === void 0 ? void 0 : current.removalEpoch) !== null && _e !== void 0 ? _e : 0, kind: 'staged' };
     });
     if (claim.kind === 'unchanged') {
         await clearRetired(claim.cleanup);
@@ -240,10 +253,10 @@ async function indexFile(root, uid, path, settings, service, budget) {
     let cleanup;
     try {
         const [bytes] = await bucket.file(path, { generation }).download({ decompress: false });
-        const chunks = fileChunks(new TextDecoder('utf-8', { fatal: true }).decode(bytes), settings);
-        budget.remaining -= chunks.length - claim.confirmed;
-        if (budget.remaining < 0)
+        const chunks = fileChunks((0, avatarMemoryText_1.decodeMemoryText)(bytes, path), settings);
+        if (chunks.length - claim.confirmed > budget.remaining)
             throw oversized();
+        budget.remaining -= chunks.length - claim.confirmed;
         const ns = await service.memoryNamespace(uid, root.id);
         stagedNamespace = ns;
         // Stage under immutable IDs. Readers check the Firestore revision before using a hit.
@@ -265,7 +278,7 @@ async function indexFile(root, uid, path, settings, service, budget) {
                 }
                 await ns.upsert(missing.map((row, k) => ({
                     id: row.id, values: vectors[k], metadata: {
-                        source_id: sourceId, revision: claim.revision, text: row.text, file_path: path,
+                        source_id: sourceId, revision: claim.revision, managed_epoch: claim.epoch, text: row.text, file_path: path,
                         file_name: path.split('/').pop(), chunk_index: row.offset, user_id: uid, avatar_id: root.id,
                         source: path.endsWith('/profile.txt') ? 'profile' : 'avatar_file',
                     },
@@ -299,7 +312,7 @@ async function indexFile(root, uid, path, settings, service, budget) {
             if (previous)
                 retired.push({ revision: previous, index: (_b = state.get('index')) !== null && _b !== void 0 ? _b : index });
             tx.set(source, { uid, path, generation, key, index, revision: claim.revision, revoked: false, cleanup: retired,
-                pending: firestore_1.FieldValue.delete(), removeRevisions: firestore_1.FieldValue.delete() }, { merge: true });
+                pending: firestore_1.FieldValue.delete(), removeRevisions: firestore_1.FieldValue.delete(), removeIndexes: firestore_1.FieldValue.delete() }, { merge: true });
             return retired;
         });
     }
@@ -309,7 +322,8 @@ async function indexFile(root, uid, path, settings, service, budget) {
             const stale = removed.exists || avatar.get('userId') !== uid || avatar.get('deleting') === true ||
                 !currentFile(avatar);
             if (state.get('pending.writer') === writer) {
-                tx.update(source, stale ? { pending: firestore_1.FieldValue.delete() } : { 'pending.leaseUntil': 0 });
+                tx.update(source, stale ? { pending: firestore_1.FieldValue.delete(),
+                    cleanup: firestore_1.FieldValue.arrayUnion({ revision: claim.revision, index }) } : { 'pending.leaseUntil': 0 });
             }
             return stale || (state.get('revision') !== claim.revision && state.get('pending.revision') !== claim.revision);
         });
@@ -323,13 +337,30 @@ async function indexFile(root, uid, path, settings, service, budget) {
     }
     await clearRetired(cleanup);
 }
+// A bad file must not block other sources. Shared provider, authorization and
+// concurrency failures still stop the run immediately.
+async function indexSelection(root, uid, paths, settings, service, budget) {
+    const failures = [];
+    for (const path of paths) {
+        try {
+            await indexFile(root, uid, path, settings, service, budget);
+        }
+        catch (error) {
+            if ((error === null || error === void 0 ? void 0 : error.code) !== 404 && !(error instanceof https_1.HttpsError &&
+                (error.code === 'invalid-argument' || error.code === 'resource-exhausted')))
+                throw error;
+            failures.push(path.split('/').pop().replace(/^import_[A-Za-z0-9]{20}_/, '')
+                .replace(/[\\\r\n\u202a-\u202e\u2066-\u2069]/g, '').slice(0, 255));
+        }
+    }
+    return failures;
+}
 async function revokeFile(root, uid, url, settings, service) {
-    var _a, _b;
+    var _a;
     const bucket = (0, storage_1.getStorage)().bucket(), path = filePath(root.id, uid, url, bucket.name);
     const ownerUpload = path.startsWith('users/');
-    if (path === 'avatars/' + root.id + '/texts/profile.txt')
-        throw new https_1.HttpsError('invalid-argument', 'Profile data is managed separately.');
     const sourceId = (0, memorySourceVisibility_1.memorySourceId)(path), sources = root.collection('memorySources'), source = sources.doc(sourceId);
+    const configuration = 'rtf-body-v1:' + embeddingConfiguration(settings);
     const file = bucket.file(path);
     const [metadata] = await file.getMetadata().catch((error) => {
         if (error.code === 404)
@@ -338,70 +369,109 @@ async function revokeFile(root, uid, url, settings, service) {
     });
     const generation = metadata ? String(metadata.generation) : null;
     const removal = await root.firestore.runTransaction(async (tx) => {
-        var _a, _b, _c, _d, _e;
+        var _a, _b, _c, _d, _e, _f, _g;
         const clock = sources.doc('rawFileDeletionClock');
         const [avatar, state, legacy, tick] = await tx.getAll(root, source, sources.doc('legacy'), clock);
         owned(avatar, uid);
         const files = urls(avatar);
+        if (path === profilePath(root)) {
+            // Some old clients uploaded a selected document over the profile slot.
+            // Never delete a server-generated profile as though it were that file.
+            if ((_a = metadata === null || metadata === void 0 ? void 0 : metadata.metadata) === null || _a === void 0 ? void 0 : _a.profileVersion)
+                throw new https_1.HttpsError('invalid-argument', 'Profile data is managed separately.');
+            if (state.get('removalComplete') && state.get('revoked') && !generation && !files.includes(url)) {
+                return { done: true, retry: legacy.get('rebuilt') === false };
+            }
+            if (!files.includes(url))
+                throw new https_1.HttpsError('failed-precondition', 'File selection changed.');
+        }
         if (ownerUpload && !files.includes(url) && !(state.get('uid') === uid && state.get('revoked'))) {
             throw new https_1.HttpsError('failed-precondition', 'File is not selected by this avatar.');
         }
         if (!files.includes(url) && selected(avatar, path, bucket.name)) {
             throw new https_1.HttpsError('failed-precondition', 'File selection changed.');
         }
-        if (!selected(avatar, path, bucket.name) && state.get('removalComplete') && state.get('revoked') && !generation)
-            return null;
+        if (!selected(avatar, path, bucket.name) && state.get('removalComplete') && state.get('revoked') && !generation) {
+            return { done: true, retry: legacy.get('rebuilt') === false };
+        }
         if (state.get('revoked') && state.get('generation') && generation && state.get('generation') !== generation) {
             throw new https_1.HttpsError('aborted', 'File changed during removal.');
         }
-        const retired = (_a = state.get('cleanup')) !== null && _a !== void 0 ? _a : [];
-        const revisions = (_b = state.get('removeRevisions')) !== null && _b !== void 0 ? _b : [...new Set([state.get('revision'), (_c = state.get('pending')) === null || _c === void 0 ? void 0 : _c.revision, ...retired.map(item => item.revision)].filter(Boolean))];
+        const retired = (_b = state.get('cleanup')) !== null && _b !== void 0 ? _b : [];
+        const revisions = [...new Set([...((_c = state.get('removeRevisions')) !== null && _c !== void 0 ? _c : []),
+                state.get('revision'), state.get('pending.revision'), ...retired.map(item => item.revision)].filter(Boolean))];
+        const sourceIndexes = [...new Set([...((_d = state.get('removeIndexes')) !== null && _d !== void 0 ? _d : []),
+                state.get('index'), state.get('pending.index'), ...retired.map(item => item.index)].filter(Boolean))];
         // Share the raw import clock with the Python writers. A file in another
         // directory with the same basename has its own path guard.
-        const epoch = ((_d = tick.get('epoch')) !== null && _d !== void 0 ? _d : 0) + 1;
+        const epoch = ((_e = tick.get('epoch')) !== null && _e !== void 0 ? _e : 0) + 1;
         tx.set(clock, { epoch });
         tx.set(sources.doc('rawFile-path-' + sourceId), { uid, epoch });
         tx.set(sources.doc('rawFile-nameOnly-' + (0, memorySourceVisibility_1.memorySourceId)(path.split('/').pop())), { uid, epoch });
-        tx.set(source, { uid, path, generation: (_e = generation !== null && generation !== void 0 ? generation : state.get('generation')) !== null && _e !== void 0 ? _e : null,
-            revoked: true, removalComplete: false, revision: null, removeRevisions: revisions, pending: firestore_1.FieldValue.delete() }, { merge: true });
-        tx.set(sources.doc('legacy'), { suppressMixed: true }, { merge: true });
+        tx.set(source, { uid, path, generation: (_f = generation !== null && generation !== void 0 ? generation : state.get('generation')) !== null && _f !== void 0 ? _f : null,
+            revoked: true, removalComplete: false, revision: null, removalEpoch: epoch, removeIndexes: sourceIndexes,
+            removeRevisions: revisions, pending: firestore_1.FieldValue.delete() }, { merge: true });
+        const separate = path === profilePath(root) || legacy.get('separateProfile') === true;
+        tx.set(sources.doc('legacy'), { suppressMixed: true, ...(separate && { separateProfile: true }) }, { merge: true });
         // Legacy mixed chunks lack per-file provenance. Restore from each surviving original
         // before reporting completion. A retry resumes via each file's active revision.
-        return { epoch, revisions, sourceIndexes: [state.get('index'), ...retired.map(item => item.index)].filter(Boolean),
-            rebuild: !legacy.get('rebuilt'), remaining: legacy.get('rebuilt') ? [] : files.filter(other => (0, mediaDeletion_1.storageObjectPath)(other, bucket.name) !== path) };
+        const remaining = files.filter(other => (0, mediaDeletion_1.storageObjectPath)(other, bucket.name) !== path);
+        const covered = new Set((_g = legacy.get('sourceIds')) !== null && _g !== void 0 ? _g : []);
+        const rebuild = !legacy.get('rebuilt') || legacy.get('configuration') !== configuration ||
+            remaining.some(other => !covered.has((0, memorySourceVisibility_1.memorySourceId)(filePath(root.id, uid, other, bucket.name))));
+        return { done: false, epoch, revisions, separate, sourceIndexes, rebuild, remaining };
     });
-    if (!removal)
-        return;
+    if (removal.done)
+        return removal.retry ? [] : undefined;
     const { revisions, remaining } = removal;
     const budget = { remaining: maxChunks };
+    const rebuild = new Set();
     if (removal.rebuild) {
-        const profile = 'avatars/' + root.id + '/texts/profile.txt';
+        const profile = profilePath(root, removal.separate);
         if ((await bucket.file(profile).exists())[0])
-            await indexFile(root, uid, profile, settings, service, budget);
+            rebuild.add(profile);
+        for (const other of new Set(remaining)) {
+            const otherPath = filePath(root.id, uid, other, bucket.name);
+            if ((await sources.doc((0, memorySourceVisibility_1.memorySourceId)(otherPath)).get()).get('revoked'))
+                continue;
+            rebuild.add(otherPath);
+        }
     }
-    for (const other of new Set(remaining)) {
-        const otherPath = filePath(root.id, uid, other, bucket.name);
-        if ((await sources.doc((0, memorySourceVisibility_1.memorySourceId)(otherPath)).get()).get('revoked'))
-            continue;
-        await indexFile(root, uid, otherPath, settings, service, budget);
-    }
+    const failures = await indexSelection(root, uid, rebuild, settings, service, budget);
     const pc = new pinecone_1.Pinecone({ apiKey: process.env.PINECONE_API_KEY });
-    const indexes = new Set((_a = (await pc.listIndexes()).indexes) === null || _a === void 0 ? void 0 : _a.map(index => index.name));
+    const inventory = (await pc.listIndexes()).indexes;
+    if (!Array.isArray(inventory) || inventory.some(index => !(index === null || index === void 0 ? void 0 : index.name)))
+        throw Error('Memory index list incomplete');
+    const indexes = new Set(inventory.map(index => index.name));
     const base = process.env.PINECONE_INDEX || 'avatars-index';
     const part = (s) => s.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 24);
     const historical = new Set([base, [base, part(uid), part(root.id)].join('-').slice(0, 45),
         process.env.PINECONE_INDEX || 'sunriza', process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data']);
-    for (const name of new Set([...historical, ...removal.sourceIndexes])) {
-        if (!indexes.has(name))
+    // Raw imports have separate source IDs, including filename-only legacy
+    // entries. Their destinations cannot be inferred from this file's ledger.
+    const recorded = await (0, memorySourceVisibility_1.recordedIndexes)(root, uid);
+    for (const name of new Set([...historical, ...removal.sourceIndexes, ...recorded])) {
+        // Recorded writes take precedence over a delayed provider inventory.
+        const required = recorded.has(name) || removal.sourceIndexes.includes(name);
+        if (!required && !indexes.has(name))
             continue;
         const index = pc.index(name);
-        if (!((_b = (await index.describeIndexStats()).namespaces) === null || _b === void 0 ? void 0 : _b[uid + '_' + root.id]))
+        if (!required && !((_a = (await index.describeIndexStats()).namespaces) === null || _a === void 0 ? void 0 : _a[uid + '_' + root.id]))
             continue;
         const ns = index.namespace(uid + '_' + root.id);
-        if (revisions.length)
-            await ns.deleteMany({ source_id: { $eq: sourceId }, revision: { $in: revisions } });
-        if (!historical.has(name))
-            continue;
+        try {
+            if (revisions.length)
+                await ns.deleteMany({ source_id: { $eq: sourceId }, revision: { $in: revisions } });
+            // Include pre-ledger fragments whose revision was already lost. An old
+            // invocation cannot sweep a later reimport at the same path.
+            await ns.deleteMany({ $and: [{ source_id: { $eq: sourceId } },
+                    { $or: [{ managed_epoch: { $exists: false } }, { managed_epoch: { $lt: removal.epoch } }] }] });
+        }
+        catch (error) {
+            if (error instanceof pinecone_1.Errors.PineconeNotFoundError)
+                continue;
+            throw error;
+        }
         await ns.deleteMany({ $and: [{ $or: [{ raw_generation: { $exists: false } }, { raw_generation: { $lt: removal.epoch } }] },
                 { $or: [{ source_id: { $exists: false } }, { source_id: { $ne: sourceId } }] }, { $or: [
                         { file_path: { $eq: path } }, { file_url: { $eq: url } },
@@ -413,21 +483,11 @@ async function revokeFile(root, uid, url, settings, service) {
                 { $and: [{ type: { $eq: 'text' } }, { description: { $eq: 'app' } }] },
             ] });
     }
-    // Generation precondition protects a new upload to the same historical object path.
-    let preserveShared = false;
-    if (ownerUpload && generation) {
-        // Onboarding historically uploaded before the avatar ID existed. Another
-        // avatar of the same owner can still link to the same underlying object.
-        const ownedProfiles = await root.parent.where('userId', '==', uid).select('textFileUrls').get();
-        preserveShared = ownedProfiles.docs.some(other => other.id !== root.id &&
-            urls(other).some(value => (0, mediaDeletion_1.storageObjectPath)(value, bucket.name) === path));
-    }
-    if (generation && !preserveShared)
-        await file.delete({ ifGenerationMatch: generation, ignoreNotFound: true });
-    await root.firestore.runTransaction(async (tx) => {
+    await (0, mediaDeletion_1.releaseMemoryFile)(root, uid, bucket, path, metadata, source, removal.epoch);
+    return root.firestore.runTransaction(async (tx) => {
         const [avatar, state] = await tx.getAll(root, source);
         owned(avatar, uid);
-        if (!state.get('revoked'))
+        if (!state.get('revoked') || state.get('removalEpoch') !== removal.epoch)
             throw new https_1.HttpsError('aborted', 'File was replaced.');
         const list = urls(avatar), after = list.filter(value => (0, mediaDeletion_1.storageObjectPath)(value, bucket.name) !== path);
         const removed = list.length - after.length, updates = { textFileUrls: after };
@@ -439,8 +499,13 @@ async function revokeFile(root, uid, url, settings, service) {
         tx.set(source, { removalComplete: true, cleanup: firestore_1.FieldValue.delete() }, { merge: true });
         // A concurrently added file may also originate from an old client. A future
         // removal will reconsider any new members before declaring the rebuild complete.
-        tx.set(sources.doc('legacy'), { sourceIds: firestore_1.FieldValue.arrayRemove(sourceId),
-            ...(after.every(item => remaining.includes(item)) ? { rebuilt: true } : {}) }, { merge: true });
+        const rebuilt = !failures.length && after.every(item => remaining.includes(item));
+        const sourceIds = rebuilt ? after.map(value => (0, memorySourceVisibility_1.memorySourceId)(filePath(root.id, uid, value, bucket.name))) :
+            firestore_1.FieldValue.arrayRemove(sourceId);
+        tx.set(sources.doc('legacy'), { rebuilt, sourceIds, ...(rebuilt && { configuration }) }, { merge: true });
+        // The requested deletion succeeded independently of the rebuild. Never
+        // undo it or claim full coverage when an original could not be restored.
+        return rebuilt ? undefined : failures;
     });
 }
 exports.manageAvatarMemoryFiles = (0, https_1.onCall)({ region: 'us-central1', timeoutSeconds: 540,
@@ -458,7 +523,9 @@ exports.manageAvatarMemoryFiles = (0, https_1.onCall)({ region: 'us-central1', t
         throw new https_1.HttpsError('permission-denied', 'Avatar access denied.');
     const service = new pinecone_service_1.PineconeService(), bucket = (0, storage_1.getStorage)().bucket();
     if (data.action === 'delete' && typeof data.url === 'string') {
-        await revokeFile(root, auth.uid, data.url, settings, service);
+        const failed = await revokeFile(root, auth.uid, data.url, settings, service);
+        if (failed)
+            return { complete: false, removed: true, reason: 'text-import', files: failed };
     }
     else if (data.action === 'syncAll') {
         const paths = new Set(urls(initial).map(url => filePath(root.id, auth.uid, url, bucket.name)));
@@ -477,29 +544,48 @@ exports.manageAvatarMemoryFiles = (0, https_1.onCall)({ region: 'us-central1', t
         const sameProfile = (avatar) => data.profileDateOffsets === undefined ||
             profileVersion(initial) === profileVersion(avatar);
         const run = (0, node_crypto_1.randomUUID)();
-        const configuration = embeddingConfiguration(settings);
-        const oldPaths = await root.firestore.runTransaction(async (tx) => {
+        const configuration = 'rtf-body-v1:' + embeddingConfiguration(settings);
+        // Keep an imported profile.txt in place. The managed profile gets a
+        // separate, non-importable path that survives removal of the user file.
+        // Older clients could stop between Storage and the Firestore selection.
+        // Preserve such bytes even when no URL has been committed yet.
+        const listed = paths.has(profilePath(root));
+        const collision = (listed || data.profileDateOffsets !== undefined) &&
+            await bucket.file(profilePath(root)).getMetadata()
+                .then(([metadata]) => { var _a; return !((_a = metadata.metadata) === null || _a === void 0 ? void 0 : _a.profileVersion); }).catch(error => {
+                if (error.code === 404)
+                    return listed;
+                throw error;
+            });
+        const { oldPaths, profile } = await root.firestore.runTransaction(async (tx) => {
             const [avatar, state] = await tx.getAll(root, ledger);
             owned(avatar, auth.uid);
             if (!sameProfile(avatar) || JSON.stringify(urls(avatar)) !== JSON.stringify(urls(initial))) {
                 throw new https_1.HttpsError('aborted', 'File selection changed.');
             }
-            tx.set(ledger, { syncRun: run }, { merge: true });
+            const separate = collision || state.get('separateProfile') === true;
+            tx.set(ledger, { syncRun: run, ...(separate && { separateProfile: true }) }, { merge: true });
             // Missing coverage, interrupted sync and an explicit retry recheck all selected files.
-            if (!data.changedUrls || state.get('syncRun') || state.get('configuration') !== configuration)
-                return null;
             const covered = state.get('sourceIds');
-            return Array.isArray(covered) ? new Set(covered) : null;
+            const reuse = data.changedUrls && state.get('rebuilt') && !state.get('syncRun') && state.get('configuration') === configuration;
+            return { oldPaths: reuse && Array.isArray(covered) ? new Set(covered) : null, profile: profilePath(root, separate) };
         });
         const sourceIds = Array.from(paths, memorySourceVisibility_1.memorySourceId);
         const work = new Set([...paths].filter(path => !(oldPaths === null || oldPaths === void 0 ? void 0 : oldPaths.has((0, memorySourceVisibility_1.memorySourceId)(path))) || changed.has(path)));
-        const profile = 'avatars/' + root.id + '/texts/profile.txt';
         if (data.profileDateOffsets !== undefined)
             await saveProfile(request, initial, run, profile);
         if ((await bucket.file(profile).exists())[0])
             work.add(profile);
-        for (const path of work)
-            await indexFile(root, auth.uid, path, settings, service, budget);
+        const failures = await indexSelection(root, auth.uid, work, settings, service, budget);
+        if (failures.length)
+            throw new https_1.HttpsError('invalid-argument', 'Some text files could not be imported.', { reason: 'text-import', files: failures });
+        // A changed target does not itself produce a Firestore FAQ write.
+        // Reuse the trigger's lease, fingerprint and retirement on full rebuilds.
+        if (!oldPaths) {
+            const answers = await root.collection('preparedAnswers').select().get();
+            for (const answer of answers.docs)
+                await (0, preparedAnswerIndex_1.indexPreparedAnswer)(answer.ref, run, service);
+        }
         await root.firestore.runTransaction(async (tx) => {
             const [current, state] = await tx.getAll(root, ledger);
             owned(current, auth.uid);
@@ -510,7 +596,8 @@ exports.manageAvatarMemoryFiles = (0, https_1.onCall)({ region: 'us-central1', t
         });
     }
     else if (data.action === 'sync') {
-        const path = data.url ? filePath(root.id, auth.uid, data.url, bucket.name) : 'avatars/' + root.id + '/texts/profile.txt';
+        const path = data.url ? filePath(root.id, auth.uid, data.url, bucket.name) :
+            profilePath(root, (await root.collection('memorySources').doc('legacy').get()).get('separateProfile') === true);
         if (!selected(initial, path, bucket.name))
             throw new https_1.HttpsError('failed-precondition', 'Unpublished file.');
         await indexFile(root, auth.uid, path, settings, service, budget);

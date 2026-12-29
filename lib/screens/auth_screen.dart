@@ -28,10 +28,12 @@ class AuthScreen extends StatefulWidget {
     this.fromFeed = false,
     this.fromGuestLike = false,
     this.showForm = false,
+    this.onClose,
   });
   final bool fromFeed;
   final bool fromGuestLike;
   final bool showForm;
+  final VoidCallback? onClose;
   static const votePrompt = 'feed.signInToLike';
   static const avatarMenuEntry = 'avatar-menu';
   static const discoverySignIn = 'explore-menu';
@@ -137,7 +139,7 @@ class _AuthScreenState extends State<AuthScreen> {
   void initState() {
     super.initState();
     if (widget.showForm) homeLoginForm(opened: true);
-    _initializeLanguage();
+    if (widget.onClose == null) _initializeLanguage();
     // Schließt jedes offene Auth-Dialog-Fenster sofort, sobald ein User eingeloggt ist
     _authSubscription = FirebaseAuth.instance.authStateChanges().listen((
       User? user,
@@ -157,11 +159,18 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   void _closeAuthDialogs() {
+    widget.onClose?.call();
     final dialog = _authDialog;
     if (dialog != null && dialog.isActive) {
       dialog.navigator!.removeRoute(dialog);
     }
   }
+
+  // An embedded landing page uses its own selected locale. Opening the form
+  // must not change the app-wide language preference.
+  String? get _registrationLanguage => widget.onClose == null
+      ? context.read<LanguageService>().languageCode
+      : context.read<LocalizationService>().activeCode;
 
   // Device-Locale als Startsprache setzen (falls noch keine gesetzt)
   void _initializeLanguage() {
@@ -784,14 +793,19 @@ class _AuthScreenState extends State<AuthScreen> {
                         tooltip: MaterialLocalizations.of(
                           dialogContext,
                         ).closeButtonLabel,
-                        onPressed: () {
-                          final navigator = Navigator.of(dialogContext);
-                          if (navigator.canPop()) {
-                            navigator.pop();
-                          } else {
-                            navigator.pushReplacementNamed('/');
-                          }
-                        },
+                        onPressed: widget.onClose != null && _isLoading
+                            ? null
+                            : widget.onClose ??
+                                  () {
+                                    final navigator = Navigator.of(
+                                      dialogContext,
+                                    );
+                                    if (navigator.canPop()) {
+                                      navigator.pop();
+                                    } else {
+                                      navigator.pushReplacementNamed('/');
+                                    }
+                                  },
                         style: IconButton.styleFrom(
                           fixedSize: const Size.square(48),
                           backgroundColor: Colors.black.withValues(alpha: 0.5),
@@ -837,6 +851,9 @@ class _AuthScreenState extends State<AuthScreen> {
 
         String errorMessage;
         switch (error.code) {
+          case 'email-not-verified':
+            errorMessage = loc.t('seller.verifyAccountEmail');
+            break;
           case 'invalid-email':
             errorMessage = loc.t('auth.errorInvalidEmail');
             break;
@@ -882,7 +899,7 @@ class _AuthScreenState extends State<AuthScreen> {
       await _authService.createUserWithEmailAndPassword(
         email: _emailController.text.trim(),
         password: _passwordController.text,
-        registrationLanguage: context.read<LanguageService>().languageCode,
+        registrationLanguage: _registrationLanguage,
       );
 
       if (mounted) {
@@ -955,7 +972,7 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   void _handleGoogleSignIn() async {
-    final registrationLanguage = context.read<LanguageService>().languageCode;
+    final registrationLanguage = _registrationLanguage;
     if (_isLoading) return;
     _formError = null;
     _submitting.value = true;

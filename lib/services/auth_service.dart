@@ -173,11 +173,21 @@ class AuthService {
 
   /// User ausloggen
   Future<void> signOut() async {
+    // A provider error must never leave the Firebase session signed in.
+    final owner = ownerLoginFor(_auth.currentUser, _auth);
+    await Future.wait<void>([
+      _auth.signOut().then((_) {
+        if (owner != null) clearAdminUserView(owner);
+      }),
+      if (!kIsWeb) _signOutGoogle(),
+    ]);
+  }
+
+  Future<void> _signOutGoogle() async {
     try {
-      if (!kIsWeb) await _googleSignIn.signOut();
-      await _auth.signOut();
-    } catch (e) {
-      rethrow;
+      await _googleSignIn.signOut();
+    } catch (_) {
+      // The app session is owned by Firebase, including password-only logins.
     }
   }
 
@@ -292,8 +302,7 @@ class AuthService {
     final user = currentUser;
     if (user == null) return;
     final profile = _firestore.collection('users').doc(user.uid);
-    // Keep the profile intact if Auth requires reauthentication. The Auth
-    // deletion handler captures the last display name before removing it.
+    // Keep the profile intact if Auth requires reauthentication.
     Future<void> checkDeletion() async {
       await profile
           .collection('accountChecks')

@@ -52,10 +52,16 @@ test('only the verified bound principal can grant registered members Premium, at
   };
   t.mock.method(auth,'getUser',async id=>users[id]);
   t.mock.method(auth,'getUserByEmail',async address=>{
+    if(address==='role-change@example.test'){
+      await db.doc('campaignSettings/principal').set({uid:'replacement'});
+      return {uid:member.id,email:address,emailVerified:true};
+    }
     if(address===email)return {uid:member.id};
+    if(address==='reassigned@example.test')return {uid:recipient};
     if(address==='disabled@example.test')return {uid:member.id,disabled:true};
     throw Object.assign(Error(),{code:'auth/user-not-found'});
   });
+  let recipient=member.id;
   const input={action:'giftCredits',operation:'premium',email,months:2,credits:0,id:randomUUID()};
   const call=(uid,data=input)=>promotionAction.run({auth:uid?{uid}:undefined,data});
   await Promise.all([db.doc('campaignSettings/principal').set({uid:'principal'}),db.doc('campaignAdmins/assistant').set({}),
@@ -64,7 +70,39 @@ test('only the verified bound principal can grant registered members Premium, at
   for(const months of [0,-1,1.5,'1'])await assert.rejects(call('principal',{...input,months}),{code:'invalid-argument'});
   await assert.rejects(call('principal',{...input,email:'unknown@example.test'}),{code:'not-found'});
   await assert.rejects(call('principal',{...input,email:'disabled@example.test'}),{code:'failed-precondition'});
+  for(const operation of ['premium','gift','debit','freeze','holdPayout']){
+    const id=randomUUID();
+    await assert.rejects(call('principal',{action:'giftCredits',operation,id,email:'role-change@example.test',
+      reason:'test',credits:['gift','debit'].includes(operation)?1:0,...(operation==='premium'&&{months:1})}),{code:'permission-denied'});
+    assert.equal((await db.doc('adminCreditGifts/'+id).get()).exists,false);
+    await db.doc('campaignSettings/principal').set({uid:'principal'});
+  }
+  await assert.rejects(call('principal',{action:'appoint',email:'role-change@example.test'}),{code:'permission-denied'});
+  assert.equal((await db.doc('campaignAdmins/'+member.id).get()).exists,false);
+  await db.doc('campaignSettings/principal').set({uid:'principal'});
+  await assert.rejects(call('principal',{action:'walletStatus',email:'role-change@example.test'}),{code:'permission-denied'});
+  assert.deepEqual((await member.get()).data(),{credits:123});
+  const fee={direct:false,fixedCents:7,basisPoints:5};
+  const policy=db.doc('campaignSettings/payoutFees');
+  const write=()=>require('../lib/sellerWithdrawal').setPayoutTariff('principal',fee);
+  await assert.rejects(write(),{code:'permission-denied'});
+  await assert.rejects(require('../lib/timelineAds').timelinePackagePrice('principal',{action:'setTimelinePackagePrice',cents:100}),{code:'permission-denied'});
+  await assert.rejects(require('../lib/fanVideos').fanVideoSettings({action:'setFanVideoSettings'},'principal'),{code:'permission-denied'});
+  assert.equal((await policy.get()).exists,false);
+  assert.equal((await policy.collection('changes').get()).size,0);
+  await db.doc('campaignSettings/principal').set({uid:'principal'});
+  await write();
+  assert.equal((await policy.get()).get('fixedCents'),7);
+  assert.equal((await policy.collection('changes').get()).size,1);
   assert.equal((await owner.get()).get('paidUntil'),undefined);
+  const address='reassigned@example.test';
+  const binding=await call('principal',{action:'walletStatus',email:address,recipientOnly:true});
+  assert.ok(binding.recipientKey);
+  const retry={...input,...binding,id:randomUUID(),email:address};
+  recipient=db.collection('users').doc().id;
+  await db.doc('users/'+recipient).set({credits:0});
+  await assert.rejects(call('principal',retry),{code:'failed-precondition'});
+  assert.equal((await db.doc('adminCreditGifts/'+retry.id).get()).exists,false);
   const [a,b]=await Promise.all([call('principal'),call('principal')]);
   assert.deepEqual(a,b);
   await assert.rejects(call('principal',{...input,months:1}),{code:'already-exists'});
@@ -152,6 +190,7 @@ test('only the verified bound principal can grant registered members Premium, at
     assert.equal(records.length,total);
     assert.equal(new Set(records.map(r=>r.id)).size,total);
     assert.ok(records.every(row=>row.action===operation));
+    assert.ok(records.every(row=>!['issuer','reason','balanceAfter','userId'].some(key=>key in row)));
     if(operation==='gift')assert.equal(records.at(-1).id,legacy.id);
   }
   await assert.rejects(historyFor('other'),{code:'invalid-argument'});

@@ -61,13 +61,31 @@ test('name search uses real cursors, indexes legacy pages once and honors curren
   const nameRef = db.collection('publicAvatarNameSearch').doc(profile.id);
   const nameIndexTime = (await nameRef.get()).updateTime;
   const changes = db.doc('publicAvatarDirectory/changes');
-  const directoryTime = (await changes.get()).updateTime;
+  const firstMarker = await changes.get();
+  const directoryTime = firstMarker.updateTime;
   await profile.update({'dynamics.basic.idleVideoUrl':'playback-fixture'});
   await changed(latest, await profile.get());
   assert.ok((await nameRef.get()).updateTime.isEqual(nameIndexTime));
-  assert.ok(!(await changes.get()).updateTime.isEqual(directoryTime));
+  const secondMarker = await changes.get();
+  assert.ok(!secondMarker.updateTime.isEqual(directoryTime));
+  assert.equal(secondMarker.get('profileGroup'),44); // legacy-000, shared with the Dart consumer
+  assert.ok(secondMarker.get('previousRevision').isEqual(firstMarker.get('revision')));
+  assert.ok(secondMarker.get('profileRevision').isEqual(secondMarker.get('revision')));
+  // An older event for a different group still has to notify its listeners.
+  const other=avatars.doc(insertedId);
+  const earlier=await other.get();
+  await other.update({firstName:'Visible Other'});
+  const later=await other.get();
+  await profile.update({'dynamics.basic.idleVideoUrl':'updated-playback-fixture'});
+  await changed(latest, await profile.get());
+  const thirdMarker=await changes.get();
+  await notifyPublicAvatarChange.run({params:{avatarId:other.id},data:{before:earlier,after:later}});
+  const fourthMarker=await changes.get();
+  assert.notEqual(fourthMarker.get('profileGroup'),44);
+  assert.ok(fourthMarker.get('previousRevision').isEqual(thirdMarker.get('revision')));
   await profile.update({isPublic:false});
   await changed(latest, await profile.get());
+  assert.equal((await changes.get()).get('profileGroup'),undefined);
   await changed(old, latest); // old deliveries cannot bring the previous name back
   const visible = (await query('named')).items;
   assert.deepEqual(visible,[{id:profile.id,isPublic:false,guestVisible:true,firstName:'Renamed Name',firstNamePublic:true}]);

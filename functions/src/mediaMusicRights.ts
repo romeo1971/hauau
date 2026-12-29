@@ -1,6 +1,6 @@
 import * as admin from 'firebase-admin';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
-import {mediaFolders, mediaKey, MediaType, runMediaTransaction, sourceVersion, validMediaId} from './mediaPricing';
+import {identityUrl, mediaFolders, mediaKey, MediaType, runMediaTransaction, sourceVersion, validMediaId} from './mediaPricing';
 import {currentMusicRights, musicClaim, musicRightsSchema} from './musicRightsDeclaration';
 import {sourcePath} from './mediaMoment';
 import {storageObjectPath,verifyPendingTrack} from './mediaDeletion';
@@ -37,8 +37,8 @@ export const manageMediaMusicRights = onCall({region:'us-central1',memory:'512Mi
     const raw = snapshot.data()!;
     if (expectedUrl !== raw.url) throw new HttpsError('aborted', 'The source file changed.');
     const key = mediaKey([avatarId, mediaType, documentId]);
-    const version = sourceVersion({key, sellerId: auth.uid, mediaUrl: raw.url, sourceCreatedAt: snapshot.createTime!});
-    const path = raw.storagePath || raw.url;
+    const version = sourceVersion({key, sellerId: auth.uid, mediaUrl: identityUrl(raw), sourceCreatedAt: snapshot.createTime!});
+    const path = raw.storagePath || identityUrl(raw);
     const bucketName = admin.app().options.storageBucket;
     const managedPath = bucketName ? sourcePath({avatarId, sellerId:auth.uid}, raw.url) : null;
     if (bucketName && !managedPath && storageObjectPath(raw.url,bucketName) != null) {

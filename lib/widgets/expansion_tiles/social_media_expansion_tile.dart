@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -6,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:provider/provider.dart';
 import '../../services/localization_service.dart';
+import '../../services/avatar_section_session.dart';
 import '../../services/owner_start_session.dart';
 import '../../theme/app_layout.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -100,9 +102,30 @@ class _SimpleManualUrlsEditorState extends State<_SimpleManualUrlsEditor>
   int _page = 0;
   final Map<String, String> _thumbByUrl = <String, String>{};
   final Map<String, String> _titleByUrl = <String, String>{};
+  StreamSubscription<void>? _closed;
+  ModalRoute<dynamic>? _xPreview;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.providerId != 'x') return;
+    final session = AvatarSectionSession.forCurrentOwner(widget.avatarId);
+    _closed = session?.closed.listen((_) {
+      if (!mounted) return;
+      final editor = ModalRoute.of(context);
+      final preview = _xPreview;
+      if (preview != null && preview.isActive) {
+        preview.navigator?.removeRoute(preview);
+      }
+      if (editor != null && editor.isActive) {
+        editor.navigator?.removeRoute(editor);
+      }
+    });
+  }
 
   @override
   void dispose() {
+    unawaited(_closed?.cancel());
     _addCtrl.dispose();
     super.dispose();
   }
@@ -351,6 +374,7 @@ class _SimpleManualUrlsEditorState extends State<_SimpleManualUrlsEditor>
                           final u = _extractXStatusUrl(url) ?? url;
                           final html = _buildTwitterEmbedDoc(u);
                           return InAppWebView(
+                            key: ValueKey((widget.avatarId, u)),
                             initialData: InAppWebViewInitialData(
                               data: html,
                               mimeType: 'text/html',
@@ -467,26 +491,34 @@ class _SimpleManualUrlsEditorState extends State<_SimpleManualUrlsEditor>
                 right: 4,
                 child: InkWell(
                   onTap: () async {
+                    final strings = context.read<LocalizationService>();
                     final confirm = await showDialog<bool>(
                       context: context,
                       builder: (_) => AlertDialog(
                         backgroundColor: const Color(0xFF1E1E1E),
-                        title: const Text(
-                          'Löschen?',
-                          style: TextStyle(color: Colors.white),
+                        title: Text(
+                          strings.t('avatars.details.delete'),
+                          style: const TextStyle(color: Colors.white),
                         ),
                         content: Text(
-                          'Diesen ${widget.providerId == 'x' ? 'X' : 'LinkedIn'}‑Eintrag wirklich entfernen?',
+                          strings.t(
+                            'common.removePost',
+                            params: {
+                              'network': widget.providerId == 'x'
+                                  ? 'X'
+                                  : 'LinkedIn',
+                            },
+                          ),
                           style: const TextStyle(color: Colors.white70),
                         ),
                         actions: [
                           TextButton(
                             onPressed: () => Navigator.pop(context, false),
-                            child: const Text('Abbrechen'),
+                            child: Text(strings.t('buttons.cancel')),
                           ),
                           TextButton(
                             onPressed: () => Navigator.pop(context, true),
-                            child: const Text('Löschen'),
+                            child: Text(strings.t('avatars.details.delete')),
                           ),
                         ],
                       ),
@@ -528,6 +560,7 @@ class _SimpleManualUrlsEditorState extends State<_SimpleManualUrlsEditor>
       isScrollControlled: true,
       backgroundColor: Colors.black,
       builder: (ctx) {
+        _xPreview = ModalRoute.of(ctx);
         InAppWebViewController? controller;
         return SafeArea(
           child: Stack(
@@ -590,6 +623,7 @@ class _SimpleManualUrlsEditorState extends State<_SimpleManualUrlsEditor>
         );
       },
     );
+    _xPreview = null;
   }
 
   Future<void> _openLinkedInPreview(String postUrl) async {
@@ -660,7 +694,7 @@ class _SimpleManualUrlsEditorState extends State<_SimpleManualUrlsEditor>
   }
 
   String _buildTwitterEmbedDoc(String url) {
-    final u = _extractXStatusUrl(url) ?? url.trim();
+    final u = htmlEscape.convert(_extractXStatusUrl(url) ?? url.trim());
     final block =
         '<blockquote class="twitter-tweet"><a href="$u"></a></blockquote>';
     return '''
@@ -701,66 +735,11 @@ class _SimpleManualUrlsEditorState extends State<_SimpleManualUrlsEditor>
   }
 
   Future<void> _fetchThumb(String url) async {
-    if (_thumbByUrl.containsKey(url)) return;
+    // Both X views already render the authorized post as an embed. A second
+    // metadata request would send a private editor URL to an unrelated cache.
+    if (widget.providerId == 'x' || _thumbByUrl.containsKey(url)) return;
     try {
-      // Server-Proxy für X oder LinkedIn
-      if (widget.providerId == 'x') {
-        final effective = _extractXStatusUrl(url) ?? url;
-        final cf = await http.get(
-          Uri.parse(
-            '${EnvService.cloudFunctionsBaseUrl()}/xThumb?url=${Uri.encodeComponent(effective)}',
-          ),
-          headers: const {'Accept': 'application/json'},
-        );
-        if (cf.statusCode == 200) {
-          final m = jsonDecode(cf.body) as Map<String, dynamic>;
-          final t = (m['thumb'] as String?) ?? '';
-          final s = (m['title'] as String?) ?? '';
-          if (t.isNotEmpty && mounted) {
-            final cleaned = t.replaceAll('&amp;', '&');
-            // Für X immer über CF-Bild-Proxy laden, um 403 zu vermeiden
-            final proxied =
-                '${EnvService.cloudFunctionsBaseUrl()}/xThumb?img=${Uri.encodeComponent(cleaned)}';
-            setState(() {
-              _thumbByUrl[url] = proxied;
-              if (s.isNotEmpty) _titleByUrl[url] = s;
-            });
-            return;
-          }
-          // Auch wenn kein Bild kam: versuche Titel aus oEmbed zu ziehen
-          if (s.isEmpty) {
-            try {
-              final o = await http.get(
-                Uri.parse(
-                  'https://publish.twitter.com/oembed?url=${Uri.encodeComponent(effective)}',
-                ),
-                headers: const {
-                  'User-Agent':
-                      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-                  'Accept': 'application/json',
-                },
-              );
-              if (o.statusCode == 200) {
-                final mo = jsonDecode(o.body) as Map<String, dynamic>;
-                final h = (mo['html'] as String?) ?? '';
-                if (h.isNotEmpty) {
-                  var txt = h.replaceAll(RegExp(r'<[^>]+>'), ' ');
-                  txt = txt
-                      .replaceAll('&amp;', '&')
-                      .replaceAll('&quot;', '"')
-                      .replaceAll('&#39;', "'")
-                      .trim();
-                  if (txt.isNotEmpty && mounted) {
-                    setState(() {
-                      _titleByUrl[url] = txt;
-                    });
-                  }
-                }
-              }
-            } catch (_) {}
-          }
-        }
-      } else if (widget.providerId == 'linkedin') {
+      if (widget.providerId == 'linkedin') {
         final effectiveRaw = _extractLinkedInUrl(url) ?? url;
         // Für Thumbnail immer kanonische Seite nutzen (ohne /embed/ und ohne Query)
         final effective = effectiveRaw
@@ -786,9 +765,7 @@ class _SimpleManualUrlsEditorState extends State<_SimpleManualUrlsEditor>
       }
       // Fallback: direktes HTML scrapen
       final String htmlUrl;
-      if (widget.providerId == 'x') {
-        htmlUrl = _extractXStatusUrl(url) ?? url;
-      } else if (widget.providerId == 'linkedin') {
+      if (widget.providerId == 'linkedin') {
         final lr = _extractLinkedInUrl(url) ?? url;
         htmlUrl = lr.replaceFirst('/embed/', '/').split('?').first;
       } else {
@@ -854,13 +831,14 @@ class _SimpleManualUrlsEditorState extends State<_SimpleManualUrlsEditor>
         .map((e) => e.trim())
         .toList();
     final controller = ScrollController();
+    final strings = context.read<LocalizationService>();
     final result = await showDialog<List<String>>(
       context: context,
       builder: (_) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E1E),
-        title: const Text(
-          'Reihenfolge ändern',
-          style: TextStyle(color: Colors.white),
+        title: Text(
+          strings.t('common.reorder'),
+          style: const TextStyle(color: Colors.white),
         ),
         content: SizedBox(
           width: 400,
@@ -893,11 +871,11 @@ class _SimpleManualUrlsEditorState extends State<_SimpleManualUrlsEditor>
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Abbrechen'),
+            child: Text(strings.t('buttons.cancel')),
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, list),
-            child: const Text('Übernehmen'),
+            child: Text(strings.t('avatars.details.confirmApply')),
           ),
         ],
       ),
@@ -1269,6 +1247,11 @@ class _SocialMediaExpansionTileState extends State<SocialMediaExpansionTile> {
     required List<String> initial,
     required String title,
   }) {
+    if (providerId == 'x' &&
+        (_scope != (currentOwnerLogin(), widget.avatarId) ||
+            _scope?.$1 == null)) {
+      return;
+    }
     final ctrl = TextEditingController(text: initial.join('\n'));
     showModalBottomSheet(
       context: context,
@@ -1733,26 +1716,30 @@ class _IgEditorState extends State<_IgEditor> {
           right: 4,
           child: InkWell(
             onTap: () async {
+              final strings = context.read<LocalizationService>();
               final confirm = await showDialog<bool>(
                 context: context,
                 builder: (_) => AlertDialog(
                   backgroundColor: const Color(0xFF1E1E1E),
-                  title: const Text(
-                    'Löschen?',
-                    style: TextStyle(color: Colors.white),
+                  title: Text(
+                    strings.t('avatars.details.delete'),
+                    style: const TextStyle(color: Colors.white),
                   ),
-                  content: const Text(
-                    'Diesen Instagram‑Eintrag wirklich entfernen?',
-                    style: TextStyle(color: Colors.white70),
+                  content: Text(
+                    strings.t(
+                      'common.removePost',
+                      params: {'network': 'Instagram'},
+                    ),
+                    style: const TextStyle(color: Colors.white70),
                   ),
                   actions: [
                     TextButton(
                       onPressed: () => Navigator.pop(context, false),
-                      child: const Text('Abbrechen'),
+                      child: Text(strings.t('buttons.cancel')),
                     ),
                     TextButton(
                       onPressed: () => Navigator.pop(context, true),
-                      child: const Text('Löschen'),
+                      child: Text(strings.t('avatars.details.delete')),
                     ),
                   ],
                 ),
@@ -2508,26 +2495,30 @@ class _TikTokEditorState extends State<_TikTokEditor>
                 right: 4,
                 child: InkWell(
                   onTap: () async {
+                    final strings = context.read<LocalizationService>();
                     final confirm = await showDialog<bool>(
                       context: context,
                       builder: (_) => AlertDialog(
                         backgroundColor: const Color(0xFF1E1E1E),
-                        title: const Text(
-                          'Löschen?',
-                          style: TextStyle(color: Colors.white),
+                        title: Text(
+                          strings.t('avatars.details.delete'),
+                          style: const TextStyle(color: Colors.white),
                         ),
-                        content: const Text(
-                          'Diesen TikTok‑Eintrag wirklich entfernen?',
-                          style: TextStyle(color: Colors.white70),
+                        content: Text(
+                          strings.t(
+                            'common.removePost',
+                            params: {'network': 'TikTok'},
+                          ),
+                          style: const TextStyle(color: Colors.white70),
                         ),
                         actions: [
                           TextButton(
                             onPressed: () => Navigator.pop(context, false),
-                            child: const Text('Abbrechen'),
+                            child: Text(strings.t('buttons.cancel')),
                           ),
                           TextButton(
                             onPressed: () => Navigator.pop(context, true),
-                            child: const Text('Löschen'),
+                            child: Text(strings.t('avatars.details.delete')),
                           ),
                         ],
                       ),
@@ -2705,13 +2696,14 @@ class _TikTokEditorState extends State<_TikTokEditor>
         .map((e) => e.trim())
         .toList();
     final controller = ScrollController();
+    final strings = context.read<LocalizationService>();
     final result = await showDialog<List<String>>(
       context: context,
       builder: (_) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E1E),
-        title: const Text(
-          'Reihenfolge ändern',
-          style: TextStyle(color: Colors.white),
+        title: Text(
+          strings.t('common.reorder'),
+          style: const TextStyle(color: Colors.white),
         ),
         content: SizedBox(
           width: 400,
@@ -2744,11 +2736,11 @@ class _TikTokEditorState extends State<_TikTokEditor>
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Abbrechen'),
+            child: Text(strings.t('buttons.cancel')),
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, list),
-            child: const Text('Übernehmen'),
+            child: Text(strings.t('avatars.details.confirmApply')),
           ),
         ],
       ),

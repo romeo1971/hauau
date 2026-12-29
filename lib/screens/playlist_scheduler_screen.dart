@@ -40,6 +40,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
   List<PlaylistItem> _items = [];
   Map<String, AvatarMedia> _mediaMap = {};
   bool _saving = false; // verhindert doppelte Saves/Races beim Navigieren
+  bool _confirmingDetails = false;
 
   late final Map<String, dynamic> _savedFields;
   // UI defaults are not necessarily stored (notably legacy mode and priority).
@@ -706,6 +707,17 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
       ) ??
       (saved ? 'Erfolgreich gespeichert' : 'Speichern fehlgeschlagen');
 
+  bool get _hasUnsavedDetails {
+    if (!_isDirty) return false;
+    final fields = _schedulerFields(includeDetails: true);
+    return fields['name'] != _savedFields['name'] ||
+        fields['priority'] != _savedFields['priority'] ||
+        !mapEquals(
+          fields['targeting'] as Map?,
+          _savedFields['targeting'] as Map?,
+        );
+  }
+
   Future<void> _save({bool includeDetails = true}) async {
     if (_saving) return;
     setState(() => _saving = true);
@@ -716,7 +728,56 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
       } else {
         // Back only commits the scheduled fields. Reuse an in-flight or
         // confirmed write, or flush the debounce immediately.
-        await (_autoWrite ?? _persist(widget.playlist, _autoDraft!));
+        if (_autoDraft != null) {
+          await (_autoWrite ??= _persist(widget.playlist, _autoDraft!));
+        }
+        if (!mounted) return;
+        if (_hasUnsavedDetails) {
+          final loc = context.read<LocalizationService?>();
+          setState(() => _confirmingDetails = true);
+          final save = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: Text(
+                loc?.t('creatorLanding.unsaved') ?? 'Ungespeicherte Änderungen',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: Text(loc?.t('buttons.cancel') ?? 'Abbrechen'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: Text(
+                    loc?.t('gallery.audioPrice.discard') ?? 'Verwerfen',
+                  ),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: Text(loc?.t('creatorLanding.save') ?? 'Sichern'),
+                ),
+              ],
+            ),
+          );
+          if (!mounted) return;
+          setState(() => _confirmingDetails = false);
+          if (save == null) {
+            setState(() {
+              _saving = false;
+              _autoSaving = false;
+            });
+            return;
+          }
+          if (save)
+            await _persist(
+              widget.playlist,
+              _schedulerFields(includeDetails: true),
+            );
+          if (!save && _autoDraft == null && mounted) {
+            Navigator.pop(context, false);
+            return;
+          }
+        }
       }
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
@@ -724,6 +785,8 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
         setState(() {
           _saving = false;
           _autoSaving = false;
+          _confirmingDetails = false;
+          _autoWrite = null;
         });
         ScaffoldMessenger.of(
           context,
@@ -750,6 +813,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
       await write;
       if (!mounted || write != _autoWrite || _saving) return;
       setState(() => _autoSaving = false);
+      if (_hasUnsavedDetails) return;
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text(_saveStatus(true))));
@@ -840,9 +904,9 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
 
   @override
   Widget build(BuildContext context) => PopScope<Object?>(
-    canPop: !_saving && _autoDraft == null,
+    canPop: !_saving && _autoDraft == null && !_hasUnsavedDetails,
     onPopInvokedWithResult: (didPop, _) {
-      if (!didPop && _autoDraft != null) {
+      if (!didPop && (_autoDraft != null || _hasUnsavedDetails)) {
         unawaited(_save(includeDetails: false));
       }
     },
@@ -855,7 +919,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
         title: const Text('Scheduler'),
         iconTheme: const IconThemeData(color: Colors.white),
         actions: [
-          if (_saving || _autoSaving)
+          if ((_saving || _autoSaving) && !_confirmingDetails)
             const Center(
               child: SizedBox.square(
                 dimension: 16,

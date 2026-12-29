@@ -40,7 +40,9 @@ test('admin desk opens ordinary onboarding, activates the selected avatar and ga
       ok(!action('a',labels['avatars.emptyCta']));action('button',labels['ghost.activate']).click();await tick();
       ok(record.avatarId==='same-avatar');ok(action('a',labels['profile.manage']).hash.includes('avatarId=same-avatar'));
       const view=action('a',labels['ghost.userView']);view.addEventListener('click',e=>e.preventDefault());view.click();ok(sessionStorage.getItem(key)==='1');
+      ok(action('article p',labels['offer.open']));
       action('button',labels['campaignAdmin.files.preview']).click();await tick();
+      ok(action('article p',labels['campaignAdmin.previewReady']));
       ok(document.querySelector('a[href="/neutral"]')&&document.querySelector('a[href="/preview"]'));
       const publish=action('button',labels['creatorLanding.publish']);ok(publish.disabled);
       document.querySelector('[type=checkbox]').click();ok(!publish.disabled);publish.click();await tick();

@@ -91,6 +91,13 @@ test('discussion text is visible to registered members of the app', {
   const member = await reader({email:avatar.id+'@example.invalid',password:'local-'+avatar.id});
   assert.equal(await guest(),403);
   assert.equal(await member(),200);
+  for(const [path,value] of [['creditPackageOrders/',{deletionUntil:Date.now()+60000}],['accountErasures/',{active:true}]]){
+    const guard=db.doc(path+'owner-'+avatar.id);
+    await guard.set(value);
+    assert.equal(await member(),403);
+    await guard.delete();
+    assert.equal(await member(),200);
+  }
   await feed.set({visible:false});
   assert.equal(await member(),403);
   await feed.set({visible:true});

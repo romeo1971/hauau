@@ -15,7 +15,7 @@ class FirstAvatarIntro extends StatelessWidget {
   Widget build(BuildContext context) {
     final loc = context.watch<LocalizationService>();
     final language = context.watch<LanguageService>();
-    if (!language.isReady || !loc.hasLoaded(language.languageCode)) {
+    if (!language.isReady || !loc.canDisplay(language.languageCode)) {
       return const Center(child: CircularProgressIndicator());
     }
     final ready = onReady;

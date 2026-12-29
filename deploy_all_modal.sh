@@ -4,7 +4,7 @@
 
 set -e  # Exit on error
 cd "$(dirname "$0")"
-for entry in modal_bithuman_worker_serve.py orchestrator/modal_app.py modal_dynamics.py modal_liveportrait_ws.py; do
+for entry in modal_bithuman_worker_serve.py modal_bithuman_complete_agent.py orchestrator/modal_app.py modal_dynamics.py modal_liveportrait_ws.py; do
   if [ ! -f "$entry" ]; then
     echo "Fehlender Modal-Einstieg $entry" >&2
     exit 1
@@ -17,6 +17,8 @@ echo ""
 echo "1️⃣ BitHuman Worker (MAIN)"
 echo "================================"
 modal deploy modal_bithuman_worker_serve.py
+# Replace an old /join endpoint before the orchestrator sends any requests.
+modal deploy modal_bithuman_complete_agent.py
 echo ""
 
 echo "2️⃣ Lipsync Orchestrator"

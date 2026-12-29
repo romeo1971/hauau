@@ -101,13 +101,31 @@ function settledStatus(job, transferred) {
 }
 class AmbiguousMovement extends Error {
 }
+function stillDue(row, op) {
+    const due = Math.max(0, row.targetNet) - row.transferredCents;
+    return Math.sign(due) === Math.sign(op.amount) && Math.abs(op.amount) <= Math.abs(due);
+}
 const adjustmentReviews = (ref, row) => ref.firestore.collection('mediaChargeSettlements').doc(row.chargeId).collection('adjustmentReviews').limit(1);
 async function reserve(ref) {
     return ref.firestore.runTransaction(async (tx) => {
-        var _a, _b;
+        var _a, _b, _c, _d, _e;
         const row = (await tx.get(ref)).data();
         if (!row)
             return;
+        if (Math.max(0, row.targetNet) > row.transferredCents || ((_b = (_a = row.operation) === null || _a === void 0 ? void 0 : _a.amount) !== null && _b !== void 0 ? _b : 0) > 0) {
+            const binding = await tx.get((0, stripeAccountOwner_1.sellerAccountBinding)(row.destination));
+            if (binding.get('status') === 'disconnected') {
+                // A dispatched operation may already have succeeded. Look it up on
+                // the platform before deciding whether any amount remains unpaid.
+                if (((_c = row.operation) === null || _c === void 0 ? void 0 : _c.dispatched) && row.operation.amount > 0)
+                    return { row, op: row.operation, lookupOnly: true };
+                if (Math.max(0, row.targetNet) > row.transferredCents) {
+                    tx.update(ref, { connectionReview: true, lastError: 'Disconnected Connect recipient', nextAttemptAt: remove(), operation: remove() });
+                    updateSaleStatuses(tx, row, 'review', row.transferredCents, row.lastTransferId);
+                    return;
+                }
+            }
+        }
         if (row.notBefore && Date.now() < row.notBefore) {
             tx.update(ref, { nextAttemptAt: row.notBefore });
             return;
@@ -117,8 +135,21 @@ async function reserve(ref) {
             updateSaleStatuses(tx, row, 'review', row.transferredCents);
             return;
         }
-        if (row.operation)
-            return { row, op: row.operation };
+        // Nothing reached Stripe before dispatch. Recalculate an obsolete plan
+        // without waiting for a provider account that may no longer be reachable.
+        if (row.operation) {
+            if (row.operation.dispatched)
+                return { row, op: row.operation };
+            if (stillDue(row, row.operation) && Date.now() - row.operation.startedAt < 23 * 3600000) {
+                if (!row.operation.chargeScoped) {
+                    row.operation.chargeScoped = true;
+                    tx.update(ref, { 'operation.chargeScoped': true });
+                }
+                return { row, op: row.operation };
+            }
+            tx.update(ref, { operation: remove() });
+            return null;
+        }
         let amount = Math.max(0, row.targetNet) - row.transferredCents;
         if (!amount) {
             tx.update(ref, { nextAttemptAt: remove() });
@@ -145,16 +176,52 @@ async function reserve(ref) {
             transferId = tr.id;
             amount = -Math.min(-amount, tr.get('availableCents'));
         }
-        const kind = amount < 0 ? 'reversal' : !row.lastTransferId && row.targetNet === ((_b = (_a = row.amounts.payout) === null || _a === void 0 ? void 0 : _a.net) !== null && _b !== void 0 ? _b : row.amounts.originalNetCents) ? 'sale' : 'adjustment';
-        const op = { sequence: row.sequence + 1, kind, amount, startedAt: Date.now(), ...(transferId && { transferId }) };
+        const kind = amount < 0 ? 'reversal' : !row.lastTransferId && row.targetNet === ((_e = (_d = row.amounts.payout) === null || _d === void 0 ? void 0 : _d.net) !== null && _e !== void 0 ? _e : row.amounts.originalNetCents) ? 'sale' : 'adjustment';
+        const op = { sequence: row.sequence + 1, kind, amount, startedAt: Date.now(), chargeScoped: true, ...(transferId && { transferId }) };
         tx.update(ref, { operation: op, sequence: op.sequence });
         return { row, op };
     });
 }
-async function issue(stripe, ref, row, op) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
-    const key = 'media-' + ref.id + '-' + op.sequence;
-    const late = Date.now() - op.startedAt >= 23 * 3600000;
+// This is the last local decision before a money movement. A dispatched
+// operation with a changed target may only be looked up, never sent again.
+async function authorizeMovement(ref, op) {
+    return ref.firestore.runTransaction(async (tx) => {
+        var _a;
+        const current = (await tx.get(ref)).data();
+        if (!current || ((_a = current.operation) === null || _a === void 0 ? void 0 : _a.sequence) !== op.sequence || current.manualReview)
+            return 'skip';
+        const sent = current.operation.dispatched;
+        if (!stillDue(current, op)) {
+            if (sent)
+                return 'lookup';
+            tx.update(ref, { operation: remove() });
+            return 'skip';
+        }
+        if (op.amount > 0) {
+            if (current.amounts.platformBasket && !(await tx.get(adjustmentReviews(ref, current))).empty) {
+                if (sent)
+                    return 'lookup';
+                throw Error('Charge adjustment awaiting product assignment');
+            }
+            const [seller, binding] = await tx.getAll(saleRef(current).parent.parent, (0, stripeAccountOwner_1.sellerAccountBinding)(current.destination));
+            if (binding.get('status') === 'disconnected' || !seller.exists || seller.get('payoutsFrozen') || seller.get('creditsFrozen') || seller.get('sellerDisconnecting') ||
+                seller.get('stripeConnectAccountId') !== current.destination && !await (0, stripeAccountOwner_1.isHistoricalSellerAccount)(tx, current.sellerId, current.destination)) {
+                if (sent)
+                    return 'lookup';
+                throw Error('Frozen or changed Connect recipient');
+            }
+        }
+        if (!sent)
+            tx.update(ref, { 'operation.dispatched': true });
+        return 'send';
+    });
+}
+async function issue(stripe, ref, row, op, onlyLookup = false) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o;
+    // Keep the original key on old retries. New groups also distinguish charges
+    // when two projects have the same merchant and receipt in a shared account.
+    const key = 'media-' + (op.chargeScoped ? (0, mediaPricing_1.mediaKey)([ref.id, row.chargeId]) : ref.id) + '-' + op.sequence;
+    const lookupOnly = op.dispatched && (onlyLookup || Date.now() - op.startedAt >= 23 * 3600000 || !stillDue(row, op));
     const amounts = row.amounts;
     const currency = (_b = (_a = amounts.payout) === null || _a === void 0 ? void 0 : _a.currency) !== null && _b !== void 0 ? _b : 'eur';
     const breakdown = { gross_eur_cents: String(amounts.grossCents), platform_fee_eur_cents: String(amounts.platformFeeCents),
@@ -162,22 +229,24 @@ async function issue(stripe, ref, row, op) {
         original_seller_net_eur_cents: String(amounts.originalNetCents), ...(currency === 'eur' && { movement_eur_cents: String(op.amount) }), movement_amount_minor: String(op.amount), movement_currency: currency, movement_type: op.kind };
     if (op.amount > 0) {
         let transfer;
+        const useSource = op.sequence === 1 && (amounts.payout || row.chargeCurrency === 'eur');
+        if (!op.chargeScoped && !useSource)
+            throw new AmbiguousMovement('Legacy transfer has no charge binding');
         const held = row.amounts.platformBasket && !(await adjustmentReviews(ref, row).get()).empty;
-        if (late || held) {
+        const lookup = async () => {
             const existing = await stripe.transfers.list({ transfer_group: key, limit: 2 });
             if (held && !existing.data.length)
                 throw Error('Charge adjustment awaiting product assignment');
             if (existing.data.length !== 1)
                 throw new AmbiguousMovement('Stripe transfer requires reconciliation');
-            transfer = existing.data[0];
+            return existing.data[0];
+        };
+        if (lookupOnly || held) {
+            if (!op.dispatched)
+                throw Error('Charge adjustment awaiting product assignment');
+            transfer = await lookup();
         }
         else {
-            await ref.firestore.runTransaction(async (tx) => {
-                const seller = await tx.get(saleRef(row).parent.parent);
-                if (!seller.exists || seller.get('payoutsFrozen') || seller.get('creditsFrozen') || seller.get('sellerDisconnecting') ||
-                    seller.get('stripeConnectAccountId') !== row.destination && !await (0, stripeAccountOwner_1.isHistoricalSellerAccount)(tx, row.sellerId, row.destination))
-                    throw Error('Frozen or changed Connect recipient');
-            });
             if (row.notBefore) {
                 const account = await (0, stripeAccountOwner_1.ownedStripeAccount)(stripe, row.destination, row.sellerId);
                 if (!account.payouts_enabled || ((_c = account.capabilities) === null || _c === void 0 ? void 0 : _c.transfers) !== 'active' || ((_f = (_e = (_d = account.settings) === null || _d === void 0 ? void 0 : _d.payouts) === null || _e === void 0 ? void 0 : _e.schedule) === null || _f === void 0 ? void 0 : _f.interval) === 'manual')
@@ -190,22 +259,29 @@ async function issue(stripe, ref, row, op) {
                 if (account.type !== 'express' && ((_h = (_g = account.controller) === null || _g === void 0 ? void 0 : _g.stripe_dashboard) === null || _h === void 0 ? void 0 : _h.type) !== 'express')
                     throw new AmbiguousMovement('Recipient is not the expected Express account');
             }
-            transfer = await stripe.transfers.create({ amount: op.amount, currency, destination: row.destination, transfer_group: key,
+            const action = await authorizeMovement(ref, op);
+            if (action === 'skip')
+                return null;
+            transfer = action === 'lookup' ? await lookup() : await stripe.transfers.create({ amount: op.amount, currency, destination: row.destination, transfer_group: key,
                 // A reinstatement or FX sale draws on the platform's EUR balance. It cannot consume the source charge twice.
-                ...(op.sequence === 1 && (amounts.payout || row.chargeCurrency === 'eur') && { source_transaction: row.chargeId }),
+                ...(useSource && { source_transaction: row.chargeId }),
                 metadata: { settlementId: ref.id, saleId: row.saleId, sellerId: row.sellerId, operation: key, ...breakdown } }, { idempotencyKey: key });
         }
         const destination = typeof transfer.destination === 'string' ? transfer.destination : (_j = transfer.destination) === null || _j === void 0 ? void 0 : _j.id;
-        if (transfer.transfer_group !== key || destination !== row.destination || transfer.amount !== op.amount ||
-            transfer.currency !== currency || ((_k = transfer.metadata) === null || _k === void 0 ? void 0 : _k.operation) !== key)
+        const source = typeof transfer.source_transaction === 'string' ? transfer.source_transaction : (_k = transfer.source_transaction) === null || _k === void 0 ? void 0 : _k.id;
+        if ((useSource && source !== row.chargeId) || transfer.transfer_group !== key || destination !== row.destination || transfer.amount !== op.amount ||
+            transfer.currency !== currency || ((_l = transfer.metadata) === null || _l === void 0 ? void 0 : _l.operation) !== key)
             throw new AmbiguousMovement('Unexpected Connect transfer');
         return { transferId: transfer.id, movementId: transfer.id };
     }
     const id = op.transferId;
     let reversal;
-    if (late) {
+    const action = lookupOnly ? 'lookup' : await authorizeMovement(ref, op);
+    if (action === 'skip')
+        return null;
+    if (action === 'lookup') {
         for await (const previous of stripe.transfers.listReversals(id, { limit: 100 })) {
-            if (((_l = previous.metadata) === null || _l === void 0 ? void 0 : _l.operation) === key) {
+            if (((_m = previous.metadata) === null || _m === void 0 ? void 0 : _m.operation) === key) {
                 reversal = previous;
                 break;
             }
@@ -216,7 +292,7 @@ async function issue(stripe, ref, row, op) {
     else {
         reversal = await stripe.transfers.createReversal(id, { amount: -op.amount, metadata: { settlementId: ref.id, operation: key, ...breakdown } }, { idempotencyKey: key });
     }
-    if (reversal.amount !== -op.amount || reversal.currency !== currency || ((_m = reversal.metadata) === null || _m === void 0 ? void 0 : _m.operation) !== key ||
+    if (reversal.amount !== -op.amount || reversal.currency !== currency || ((_o = reversal.metadata) === null || _o === void 0 ? void 0 : _o.operation) !== key ||
         (typeof reversal.transfer === 'string' ? reversal.transfer : reversal.transfer.id) !== id)
         throw new AmbiguousMovement('Unexpected Connect reversal');
     return { transferId: id, movementId: reversal.id };
@@ -227,32 +303,17 @@ async function processConnectSale(ref, stripe, liveMode) {
         // A refund after multiple reinstatements can have to reverse several previous transfers.
         for (let i = 0; i < 8; i++) {
             const plan = await reserve(ref);
+            if (plan === null)
+                continue;
             if (!plan)
                 return;
             const { row, op } = plan;
             sequence = op.sequence;
             if (row.liveMode !== liveMode)
                 throw new AmbiguousMovement('Payment and transfer Stripe modes differ');
-            if (!op.dispatched) {
-                const dispatch = await ref.firestore.runTransaction(async (tx) => {
-                    var _a;
-                    const current = (await tx.get(ref)).data();
-                    if (((_a = current.operation) === null || _a === void 0 ? void 0 : _a.sequence) !== op.sequence)
-                        return false;
-                    if (current.operation.dispatched)
-                        return true;
-                    const due = Math.max(0, current.targetNet) - current.transferredCents;
-                    if (Math.sign(due) !== Math.sign(op.amount) || Math.abs(op.amount) > Math.abs(due)) {
-                        tx.update(ref, { operation: remove() });
-                        return false;
-                    }
-                    tx.update(ref, { 'operation.dispatched': true });
-                    return true;
-                });
-                if (!dispatch)
-                    continue;
-            }
-            const movement = await issue(stripe, ref, row, op);
+            const movement = await issue(stripe, ref, row, op, plan.lookupOnly);
+            if (!movement)
+                continue;
             const remaining = await ref.firestore.runTransaction(async (tx) => {
                 var _a, _b, _c;
                 const job = (await tx.get(ref)).data();
@@ -266,7 +327,7 @@ async function processConnectSale(ref, stripe, liveMode) {
                 else
                     tx.update(ledger, { availableCents: admin.firestore.FieldValue.increment(op.amount) });
                 tx.create(ref.collection('movements').doc(String(op.sequence)), { ...movement, amountCents: op.amount, currency: (_c = (_b = job.amounts.payout) === null || _b === void 0 ? void 0 : _b.currency) !== null && _c !== void 0 ? _c : 'eur', at: admin.firestore.FieldValue.serverTimestamp() });
-                tx.update(ref, { operation: remove(), transferredCents: transferred, lastTransferId: movement.transferId, lastError: remove(),
+                tx.update(ref, { operation: remove(), connectionReview: remove(), transferredCents: transferred, lastTransferId: movement.transferId, lastError: remove(),
                     nextAttemptAt: status === 'pending' ? Date.now() : remove() });
                 updateSaleStatuses(tx, job, status, transferred, movement.transferId);
                 return status === 'pending';
@@ -292,7 +353,9 @@ async function processConnectSale(ref, stripe, liveMode) {
 }
 exports.settleMediaConnectSale = functions.firestore.document('mediaSellerTransfers/{id}').onWrite(async (change) => {
     const after = change.after, at = after.get('nextAttemptAt');
-    if (!after.exists || typeof at !== 'number' || at > Date.now() || change.before.exists && change.before.get('targetNet') === after.get('targetNet'))
+    if (!after.exists || typeof at !== 'number' || change.before.exists && change.before.get('targetNet') === after.get('targetNet'))
+        return;
+    if (at > Date.now() && (!after.get('notBefore') || (await (0, stripeAccountOwner_1.sellerAccountBinding)(after.get('destination')).get()).get('status') !== 'disconnected'))
         return;
     const key = (0, stripeEnvironment_1.stripeKey)();
     await processConnectSale(after.ref, new stripe_1.default(key), /^(sk|rk)_live_/.test(key));

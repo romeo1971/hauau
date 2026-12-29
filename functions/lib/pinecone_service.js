@@ -37,6 +37,7 @@ exports.PineconeService = void 0;
 const avatarPublication_1 = require("./avatarPublication");
 const preparedContent_1 = require("./preparedContent");
 const preparedAdmin = __importStar(require("firebase-admin"));
+const node_crypto_1 = require("node:crypto");
 /// Pinecone Service für RAG-System
 /// Stand: 04.09.2025 - Vektordatenbank für KI-Avatar Training
 const pinecone_1 = require("@pinecone-database/pinecone");
@@ -51,6 +52,9 @@ class PineconeService {
         // PYTHON-KOMPATIBILITÄT: Nutze gleichen Index wie Python-Backend
         this.indexName = process.env.PINECONE_INDEX || 'avatars-index';
         this.embeddingDim = Number(process.env.EMB_DIM || 1536);
+        if (!Number.isSafeInteger(this.embeddingDim) || this.embeddingDim <= 0) {
+            throw new Error('Invalid embedding dimension');
+        }
     }
     /// Initialisiert den Pinecone Index
     async initializeIndex() {
@@ -203,7 +207,7 @@ class PineconeService {
                 console.log('Creating Pinecone index');
                 await this.pinecone.createIndex({
                     name: indexName,
-                    dimension: 1536, // Mistral embed dimension
+                    dimension: this.embeddingDim,
                     metric: 'cosine',
                     spec: {
                         serverless: {
@@ -221,17 +225,82 @@ class PineconeService {
         }
     }
     async indexNames() {
-        var _a;
         const list = await this.pinecone.listIndexes();
-        return new Set((_a = list.indexes) === null || _a === void 0 ? void 0 : _a.map(index => index.name));
+        if (!Array.isArray(list.indexes) || list.indexes.some(index => !(index === null || index === void 0 ? void 0 : index.name)))
+            throw Error('Memory index list incomplete');
+        return new Set(list.indexes.map(index => index.name));
+    }
+    personaMarker(index) {
+        return preparedAdmin.firestore().doc('accountErasures/global/imports/personas-' + index);
+    }
+    // An explicit admin import replaces exactly the tagged persona set, never
+    // other documents in the global namespace. Stage under immutable IDs so
+    // an interrupted upload leaves the last complete set readable.
+    async replacePersonas(rows, seconds) {
+        if (!Array.isArray(rows) || rows.some(row => typeof (row === null || row === void 0 ? void 0 : row.documentId) !== 'string' ||
+            !/^[\w.-]+\.txt#\d+$/.test(row.documentId) || typeof row.content !== 'string' || !row.content.trim() ||
+            !Array.isArray(row.tags) || !row.tags.includes('scope:global_base') || row.tags.some(tag => typeof tag !== 'string')) ||
+            new Set(rows.map(row => row.documentId)).size !== rows.length)
+            throw new https_1.HttpsError('invalid-argument', 'Invalid persona set.');
+        const index = process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data';
+        const ref = this.personaMarker(index), writer = (0, node_crypto_1.randomUUID)();
+        const version = (0, node_crypto_1.createHash)('sha256').update(JSON.stringify([this.embeddingDim, process.env.MISTRAL_EMBED_MODEL,
+            rows.map(row => [row.documentId, row.content, row.tags])])).digest('hex');
+        const alreadyActive = await ref.firestore.runTransaction(async (tx) => {
+            const current = await tx.get(ref);
+            if (current.get('until') > Date.now())
+                throw new https_1.HttpsError('aborted', 'Persona import pending.');
+            tx.set(ref, { writer, until: Date.now() + seconds * 1000 }, { merge: true });
+            return current.get('active') === version;
+        });
+        try {
+            await this.ensureIndexExists(index);
+            const target = this.pinecone.index(index).namespace('global');
+            if (!alreadyActive) {
+                for (let i = 0; i < rows.length; i += 8) {
+                    const batch = rows.slice(i, i + 8), vectors = await this.generateTextEmbeddings(batch.map(row => row.content));
+                    await target.upsert(batch.map(({ documentId, content, tags }, j) => ({
+                        id: version + ':' + documentId, values: vectors[j],
+                        metadata: { type: 'text', userId: 'global', tags, personaRevision: version, description: content,
+                            originalFileName: documentId.split('#')[0], uploadDate: new Date().toISOString(), contentType: 'text/plain', size: content.length },
+                    })));
+                }
+            }
+            await ref.firestore.runTransaction(async (tx) => {
+                const current = await tx.get(ref);
+                if (current.get('writer') !== writer || current.get('until') <= Date.now())
+                    throw Error('Persona import expired');
+                tx.update(ref, { active: version });
+            });
+            await target.deleteMany({ $and: [{ userId: { $eq: 'global' } }, { tags: { $in: ['scope:global_base'] } },
+                    { $or: [{ personaRevision: { $exists: false } }, { personaRevision: { $ne: version } }] }] });
+        }
+        finally {
+            await ref.firestore.runTransaction(async (tx) => {
+                if ((await tx.get(ref)).get('writer') === writer)
+                    tx.update(ref, { until: 0 });
+            });
+        }
     }
     async queryNamespace(indexName, namespace, vector, topK) {
+        const shared = namespace === 'global';
+        const active = shared ? (await this.personaMarker(indexName).get()).get('active') : undefined;
+        // Prior to the first complete import keep legacy rows, but never expose
+        // staged ones. Check hits again while the provider converges on deletes.
+        const filter = active ? { $or: [{ tags: { $exists: false } }, { tags: { $nin: ['scope:global_base'] } },
+                { personaRevision: { $eq: active } }] } : { personaRevision: { $exists: false } };
         const result = await this.pinecone.index(indexName).namespace(namespace).query({
             vector, topK, includeMetadata: true,
+            ...(shared && { filter }),
         });
         if (!Array.isArray(result.matches))
             throw Error('Invalid memory response');
-        return result.matches.map(match => {
+        return result.matches.filter(match => {
+            const meta = match.metadata;
+            if (!shared || !(meta === null || meta === void 0 ? void 0 : meta.personaRevision) && !(Array.isArray(meta === null || meta === void 0 ? void 0 : meta.tags) && meta.tags.includes('scope:global_base')))
+                return true;
+            return (meta === null || meta === void 0 ? void 0 : meta.personaRevision) === active;
+        }).map(match => {
             var _a;
             return ({
                 id: match.id, score: match.score, values: (_a = match.values) !== null && _a !== void 0 ? _a : [], metadata: match.metadata,
@@ -249,14 +318,17 @@ class PineconeService {
         const historical = [this.indexName, part(uid), part(avatar)].join('-').slice(0, 45);
         const indexes = new Set([this.indexName, historical, process.env.PINECONE_INDEX || 'sunriza',
             process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data']);
-        const pages = await Promise.all([...indexes].filter(name => names.has(name)).map(name => this.queryNamespace(name, uid + '_' + avatar, vector, topK)));
+        const targets = [...indexes].filter(name => names.has(name));
+        const pages = await Promise.all(targets.map(name => this.queryNamespace(name, uid + '_' + avatar, vector, topK)));
         if (!pages.length)
             throw Error('No memory index available');
         if (pages.length < indexes.size) {
             onPartial === null || onPartial === void 0 ? void 0 : onPartial();
             console.warn('Memory search partial: index not found');
         }
-        const visible = await (0, memorySourceVisibility_1.visibleAvatarMemory)(uid, avatar, pages.flat());
+        const origins = new Map();
+        pages.forEach((page, i) => page.forEach(row => origins.set(row, targets[i])));
+        const visible = await (0, memorySourceVisibility_1.visibleAvatarMemory)(uid, avatar, pages.flat(), origins);
         const ids = new Set(), chunks = new Set();
         return visible.sort((a, b) => (b.score || 0) - (a.score || 0))
             .filter(row => {
@@ -352,17 +424,26 @@ class PineconeService {
     }
     // Personal imports use the UID itself as their namespace. Scope by both
     // namespace and verified metadata, never by a prefix or the default index.
-    async deleteAccountImports(uid) {
+    async deleteAccountImports(uid, recorded = []) {
+        var _a;
         if (!uid)
             throw Error('Missing document owner');
-        if (!(await this.indexNames()).has(this.indexName))
-            return;
-        try {
-            await this.pinecone.index(this.indexName).namespace(uid).deleteMany({ userId: { $eq: uid } });
-        }
-        catch (error) {
-            if (!(error instanceof pinecone_1.Errors.PineconeNotFoundError))
-                throw error;
+        const inventory = await this.indexNames();
+        const required = new Set(recorded);
+        for (const name of new Set([...required, ...inventory])) {
+            const index = this.pinecone.index(name);
+            try {
+                // Imports predating the destination ledger can live in another index.
+                // An explicitly recorded write wins over stale provider statistics.
+                if (!required.has(name) && name !== this.indexName &&
+                    !Object.prototype.hasOwnProperty.call((_a = (await index.describeIndexStats()).namespaces) !== null && _a !== void 0 ? _a : {}, uid))
+                    continue;
+                await index.namespace(uid).deleteMany({ userId: { $eq: uid } });
+            }
+            catch (error) {
+                if (!(error instanceof pinecone_1.Errors.PineconeNotFoundError))
+                    throw error;
+            }
         }
     }
     /// Löscht alle Dokumente eines Users

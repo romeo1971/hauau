@@ -39,6 +39,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.expireFanVideos = exports.fanVideoAction = void 0;
 exports.fanVideoSettings = fanVideoSettings;
 const admin = __importStar(require("firebase-admin"));
+const campaignCatalog_1 = require("./campaignCatalog");
 const firestore_1 = require("firebase-admin/firestore");
 const https_1 = require("firebase-functions/v2/https");
 const scheduler_1 = require("firebase-functions/v2/scheduler");
@@ -63,11 +64,12 @@ const invalid = () => new https_1.HttpsError('invalid-argument', 'Invalid fan vi
 const inRange = (n, max) => typeof n === 'number' && Number.isSafeInteger(n) && n > 0 && n <= max;
 const run = (0, node_util_1.promisify)(node_child_process_1.execFile);
 const settings = (doc) => { var _a, _b; return ({ seconds: (_a = doc.get('seconds')) !== null && _a !== void 0 ? _a : 7, days: (_b = doc.get('days')) !== null && _b !== void 0 ? _b : 14 }); };
-async function fanVideoSettings(data) {
+async function fanVideoSettings(data, uid) {
     return db().runTransaction(async (tx) => {
         var _a, _b;
         const doc = await tx.get(policy()), old = settings(doc);
         if (data.action === 'setFanVideoSettings') {
+            await (0, campaignCatalog_1.requirePrincipal)(tx, uid);
             if (!inRange(data.seconds, 600) || !inRange(data.days, 365) || old.seconds !== ((_a = data.previous) === null || _a === void 0 ? void 0 : _a.seconds) || old.days !== ((_b = data.previous) === null || _b === void 0 ? void 0 : _b.days))
                 throw invalid();
             tx.set(doc.ref, { seconds: data.seconds, days: data.days });

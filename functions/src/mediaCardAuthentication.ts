@@ -18,7 +18,7 @@ type Expected = {orderKey:string; amount:number; currency:string; account?:strin
 /** Checkout can authorize even when the issuer declines to show a challenge.
  * Inspect the issuing bank's result before capturing or granting any files. */
 export async function authenticateMediaCheckout(stripe:Stripe, session:Stripe.Checkout.Session,
-    expected:Expected,beforeCapture?:(authorizedAtMs:number)=>Promise<void>):Promise<'paid'|'pending'|'declined'> {
+    expected:Expected,beforeCapture?:(authorizedAtMs:number,awaitingCapture:boolean)=>Promise<void>):Promise<'paid'|'pending'|'declined'> {
   if(session.metadata?.orderKey!==expected.orderKey || session.amount_total!==expected.amount ||
       session.currency!==expected.currency || session.mode!=='payment')throw Error('Card checkout differs from the reserved order');
   if(session.status==='expired')return 'declined';
@@ -38,7 +38,7 @@ export async function authenticateMediaCheckout(stripe:Stripe, session:Stripe.Ch
   let verified=details?.type==='card' && details.card?.three_d_secure?.result==='authenticated' &&
     details.card.three_d_secure.authentication_flow==='challenge';
   if(verified && beforeCapture){
-    try {await beforeCapture(charge.created*1000);}
+    try {await beforeCapture(charge.created*1000,intent.status==='requires_capture');}
     catch(error){
       if((error as {details?:{reason?:string}}).details?.reason!=='music_review')throw error;
       verified=false;

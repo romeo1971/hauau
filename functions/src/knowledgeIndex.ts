@@ -1,0 +1,143 @@
+import {createHash, randomUUID} from 'node:crypto';
+import {FieldPath} from 'firebase-admin/firestore';
+import {Errors, Pinecone} from '@pinecone-database/pinecone';
+import type {DocumentMetadata, PineconeService} from './pinecone_service';
+
+type Knowledge = {text:string, metadata:DocumentMetadata};
+const digest = (value:unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const legacyId = (index:string, namespace:string, id:string) => 'knowledge-' + digest([index,namespace,id]);
+
+// Called under the avatar deletion lock before the source and import ledgers
+// disappear. FAQ vectors have their own namespace, outside user_avatar.
+export async function removeKnowledge(root:FirebaseFirestore.DocumentReference, uid:string,
+    pc:Pinecone, inventory:Set<string>, recorded:Set<string>) {
+  const prepared='prepared/v1/'+root.id, personal=uid+'_'+root.id;
+  const targets=new Set<string>();
+  const markers=await root.collection('imports').select('namespace','indexes').get();
+  for(const marker of markers.docs){
+    if(marker.id.startsWith('vector-')){
+      const namespace=marker.get('namespace');
+      if(namespace===personal || namespace===prepared){
+        for(const name of marker.get('indexes') ?? [])(namespace===prepared?targets:recorded).add(name);
+      }
+    }
+  }
+  // Old marker IDs contain only a digest. Match them to available indexes
+  // without enumerating vectors or touching other avatars' namespaces.
+  const legacy=new Set(markers.docs.filter(row=>row.id.startsWith('knowledge-')).map(row=>row.id));
+  if(legacy.size){
+    const answers=await root.collection('preparedAnswers').select().get();
+    for(const name of inventory){
+      if(legacy.delete(legacyId(name,personal,'avatar-profile-v1')))recorded.add(name);
+      for(const row of answers.docs)if(legacy.delete(legacyId(name,prepared,row.id)))targets.add(name);
+    }
+    // A deleted FAQ can leave only an opaque old marker. The exact
+    // per-avatar FAQ namespace remains attributable under the deletion lock.
+    if(legacy.size)for(const name of inventory){
+      if(!targets.has(name) && (await pc.index(name).describeIndexStats()).namespaces?.[prepared])targets.add(name);
+    }
+  }
+  for(const name of targets){
+    try { await pc.index(name).namespace(prepared).deleteAll(); }
+    catch(error){ if(!(error instanceof Errors.PineconeNotFoundError))throw error; }
+  }
+}
+
+// Each target has one writer. Concurrent events can leave reconciliation to it:
+// the final transaction reads the source again before releasing the claim.
+export async function syncKnowledge(
+  root:FirebaseFirestore.DocumentReference, source:FirebaseFirestore.DocumentReference,
+  eventId:string, service:PineconeService, namespace:string, id:string,
+  read:(snapshot:FirebaseFirestore.DocumentSnapshot, owner:string)=>Knowledge | undefined,
+) {
+  const index = process.env.PINECONE_INDEX || 'avatars-index';
+  const imports=root.collection('imports');
+  // A logical vector must have a single lease even while a deployment
+  // changes its index. The old ledger was keyed by the destination, too.
+  const state=imports.doc('vector-'+digest([namespace,id]));
+  let candidates:string[]|undefined;
+  const current = async (tx:FirebaseFirestore.Transaction) => {
+    const [avatar, marker] = await tx.getAll(root, state);
+    if(avatar.get('deleting') || avatar.get('deletionReceipt'))return;
+    const row = source.isEqual(root) ? avatar : await tx.get(source);
+    const owner = avatar.get('userId');
+    const item = !owner || avatar.get('deleting') ? undefined : read(row,owner);
+    if (!item) return {marker, item, fingerprint:null};
+    // A rename or other unrelated update can change the upload timestamp.
+    const {uploadDate:_, ...metadata} = item.metadata;
+    return {marker, item, fingerprint:digest([process.env.MISTRAL_EMBED_MODEL || 'mistral-embed',
+      Number(process.env.EMB_DIM || 1536), avatar.createTime, item.text, metadata])};
+  };
+  for (;;) {
+    const writer = randomUUID();
+    const claim = await root.firestore.runTransaction(async tx => {
+      const now=await current(tx);
+      if(!now)return;
+      const {marker, item, fingerprint}=now;
+      if (marker.get('until') > Date.now()) {
+        // A redelivery after a killed invocation must still be retried after expiry.
+        if (marker.get('target')!==index || eventId && marker.get('eventId') === eventId) throw Error('Knowledge indexing still pending');
+        return;
+      }
+      const indexes=new Set<string>(marker.get('indexes') ?? []);
+      let confirmed=marker.get('target')===index && marker.get('complete')===fingerprint;
+      if(!marker.exists){
+        if(!candidates){
+          const older=await tx.get(imports.orderBy(FieldPath.documentId()).startAt('knowledge-').endAt('knowledge-\uf8ff').limit(1));
+          if(!older.empty)return {migrate:true as const};
+        }else{
+          const legacy=await tx.getAll(...candidates.map(name=>imports.doc(legacyId(name,namespace,id))));
+          for(const [position,row] of legacy.entries()){
+            if(!row.exists)continue;
+            if(row.get('until')>Date.now())throw Error('Knowledge indexing still pending');
+            const name=candidates[position];
+            indexes.add(name);
+            if(name===index && row.get('complete')===fingerprint)confirmed=true;
+            tx.delete(row.ref);
+          }
+        }
+      }
+      if (marker.exists && item && confirmed && indexes.size===1) return;
+      indexes.add(index);
+      // Reuse the import barrier checked by avatar erasure. The lease exceeds
+      // both trigger timeouts and replaces any prior success before writing.
+      tx.set(state,{writer,eventId:eventId || '',until:Date.now()+180_000,namespace,target:index,
+        indexes:[...indexes],complete:confirmed?fingerprint:null});
+      return {migrate:false as const,item,fingerprint,indexes,confirmed};
+    });
+    if (!claim) return;
+    if(claim.migrate){
+      candidates=[...new Set([index,...await service.indexNames()])];
+      continue;
+    }
+    let published=claim.confirmed;
+    try {
+      if (claim.item && !claim.confirmed) {
+        await service.storeDocumentWithIndex(index,id,claim.item.text,claim.item.metadata,namespace);
+        published=true;
+      }
+      for(const name of claim.indexes){
+        if(!claim.item || name!==index)await service.deleteFactVector(name,namespace,id);
+      }
+      const done = await root.firestore.runTransaction(async tx => {
+        const latest=await current(tx);
+        if(!latest)return true;
+        const {marker, fingerprint}=latest;
+        if (marker.get('writer') !== writer) throw Error('Knowledge indexing claim lost');
+        if (claim.item) tx.set(state,{namespace,target:index,indexes:[index],complete:claim.fingerprint});
+        else tx.delete(state);
+        return fingerprint === claim.fingerprint;
+      });
+      if (done) return;
+    } catch (error) {
+      await root.firestore.runTransaction(async tx => {
+        // A provider can commit before a lost reply. Retain all possible
+        // destinations for a retry, an index change or immediate erasure.
+        if ((await tx.get(state)).get('writer') === writer) {
+          tx.update(state,{until:0,complete:published?claim.fingerprint:null});
+        }
+      });
+      throw error;
+    }
+  }
+}

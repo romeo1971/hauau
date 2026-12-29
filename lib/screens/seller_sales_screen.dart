@@ -39,7 +39,14 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
     setState(() {
       _avatars = {
         for (var doc in snapshot.docs)
-          doc.id: doc.data()['name'] as String? ?? 'Unbekannt',
+          doc.id: ['displayName', 'name', 'nickname', 'firstName']
+              .map((key) => doc.data()[key])
+              .whereType<String>()
+              .map((v) => v.trim())
+              .firstWhere(
+                (value) => value.isNotEmpty,
+                orElse: () => 'Unbekannt',
+              ),
       };
     });
   }

@@ -20,8 +20,11 @@ exports.notifyCampaignInvitationChange = (0, firestore_1.onDocumentWritten)({ ..
         return;
     await after.ref.firestore.runTransaction(async (tx) => {
         const [current, ...messages] = await tx.getAll(after.ref, ...changed.map(uid => inbox(after, uid)));
+        const recipients = await (0, campaignSeats_1.invitationRecipients)(tx, after.ref.firestore, changed);
         const allowed = new Set(owners(current));
         for (const [i, uid] of changed.entries()) {
+            if (!recipients.has(uid))
+                continue;
             const message = messages[i], member = allowed.has(uid);
             // A notification created/updated with the original campaign write
             // already woke this listener. Compare at Firestore timestamp precision.
@@ -47,9 +50,13 @@ exports.notifyCampaignInvitationChange = (0, firestore_1.onDocumentWritten)({ ..
 exports.notifyCampaignConsentChange = (0, firestore_1.onDocumentWritten)({ ...options, document: source + '/consents/{uid}' }, async (event) => {
     if (!event.data || event.data.before.exists === event.data.after.exists)
         return;
-    const campaign = await event.data.after.ref.parent.parent.get(), uid = event.params.uid;
-    if (!owners(campaign).includes(uid) || (0, campaignSeats_1.isRound)(campaign) || campaign.get('status') !== 'invited' || campaign.get('confirmed').includes(uid))
-        return;
-    await inbox(campaign, uid).set({ consentChange: event.id }, { merge: true });
+    const ref = event.data.after.ref.parent.parent, uid = event.params.uid;
+    await ref.firestore.runTransaction(async (tx) => {
+        const campaign = await tx.get(ref);
+        if (!owners(campaign).includes(uid) || (0, campaignSeats_1.isRound)(campaign) || campaign.get('status') !== 'invited' || campaign.get('confirmed').includes(uid))
+            return;
+        if ((await (0, campaignSeats_1.invitationRecipients)(tx, ref.firestore, [uid])).has(uid))
+            tx.set(inbox(campaign, uid), { consentChange: event.id }, { merge: true });
+    });
 });
 //# sourceMappingURL=campaignInvitationChanges.js.map

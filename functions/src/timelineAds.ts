@@ -1,10 +1,12 @@
 import * as admin from 'firebase-admin';
+import {requirePrincipal} from './campaignCatalog';
 import {FieldValue} from 'firebase-admin/firestore';
 import {randomUUID} from 'crypto';
 import {HttpsError,onCall} from 'firebase-functions/v2/https';
 import {onSchedule} from 'firebase-functions/v2/scheduler';
 import {isLiveAvatar} from './avatarPublication';
 import {circleCreative} from './circles';
+import {memberRef} from './avatarAccess';
 import {campaignRef,currentItems,isLandingLive,problem,stamp} from './campaignOffers';
 import {campaignSampleVersion,legacyOwnership,mediaKey,offerPreviewPath,readMediaOffer,scopedReceipt,validMediaId} from './mediaPricing';
 import {sourcePath} from './mediaMoment';
@@ -16,6 +18,7 @@ import {publicSeller} from './sellerDisclosure';
 import {separatePreviewUrl,timelineCoverImages} from './mediaTimeline';
 import {projectPublicAvatar} from './publicAvatarDirectory';
 import {runMediaTransaction} from './mediaPricing';
+import {accountDeletionPending,activeAccountOwners} from './stripeAccountOwner';
 import {purchaseContract,confirmedOrderAddress,queueTimelineBookingConfirmation} from './purchaseConfirmation';
 
 type Tx=FirebaseFirestore.Transaction;
@@ -42,6 +45,7 @@ export async function timelinePackagePrice(uid: string, data: any) {
   return db().runTransaction(async tx => {
     const previous = tariff(await tx.get(ref));
     if (data.action === 'timelinePackagePrice') return {quote: previous};
+    await requirePrincipal(tx,uid);
     if (!positive(data.cents)) throw problem('Paketpreis prüfen.');
     if (previous?.cents === data.cents) return {quote: previous};
     if ((previous?.version ?? null) !== data.previous) throw problem('Der Preis wurde inzwischen geändert.');
@@ -92,22 +96,44 @@ function ownerRow(ad:Doc){
     packageSize:d.packageSize??null, remaining:d.remaining??null, creativeRevision:d.creativeRevision??0,
     budget:d.budget,followUp:d.followUp===true,state:d.state,quote:d.quote??null,spent:d.spent??0,metrics:d.metrics??{},returned:d.returned??0};
 }
+// Old Circle packages have no back-reference on the Circle. Read a bounded
+// owner-only page, without loading artwork or historical purchase contracts.
+async function circlePackages(tx:Tx,uid:string,avatar:string,id:string,after:unknown){
+  const scope=ads().where('owner','==',uid).where('pageId','==',avatar).where('circleId','==',id);
+  const pages=await Promise.all(['blocked','paused','active'].map(state=>{
+    const q=scope.where('state','==',state).orderBy(admin.firestore.FieldPath.documentId())
+      .select('kind','state','approvedAt','remaining','packageSize','revision','creativeRevision','item.name');
+    return tx.get((after?q.startAfter(key(after)):q).limit(11));
+  }));
+  const rows=pages.flatMap(page=>page.docs).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+  return {packages:rows.slice(0,10).filter(row=>row.get('kind')==='circle'&&row.get('approvedAt')&&
+      row.get('packageSize')===impressions&&positive(row.get('remaining')))
+    .map(row=>({id:row.id,title:row.get('item.name'),state:row.get('state'),remaining:row.get('remaining'),
+      revision:row.get('revision'),previous:row.get('creativeRevision')??0})),
+    next:rows.length>10?rows[9].id:null};
+}
 async function manage(uid:string,data:any,orderEmail?:string){
   const circle=data.kind==='circle';
   const ref=ads().doc(key(data.id)),pageRef=circle?db().collection('avatars').doc(key(data.avatarId)):campaignRef(data.pageId);
   return db().runTransaction(async tx=>{
     const [ad,page]=await tx.getAll(ref,pageRef);
     if(ad.exists&&(ad.get('owner')!==uid||ad.get('pageId')!==page.id||(ad.get('kind')==='circle')!==circle))throw deny();
-    if(circle && page.get('userId')!==uid)throw deny();
+    if(circle && (page.get('userId')!==uid||ad.exists&&ad.get('circleId')!==data.circleId))throw deny();
+    if(['save','fund','reactivate','resume'].includes(data.action)&&await accountDeletionPending(tx,uid))throw deny();
     if(circle && data.action==='save'){
-      const item=await circleCreative(tx,page,data.circleId,uid);
+      if(ad.get('approvedAt'))return {id:ref.id,approved:true,state:ad.get('state')};
+      if(ad.exists&&ad.get('state')!=='draft')throw problem('Paket bereits gebucht.');
+      const {postTitles,...item}=await circleCreative(tx,page,data.circleId,uid);
+      const contracts=await circlePackages(tx,uid,page.id,item.circle.id,data.after);
       const quote=tariff(await tx.get(settings()));
-      if(!quote)throw problem('Paketpreis prüfen.');
+      if(!quote&&!contracts.packages.length&&!contracts.next)throw problem('Paketpreis prüfen.');
       const signature=mediaKey([uid,page.id,item.circle.id,item.circle.revision]);
-      if(ad.exists && (ad.get('signature')!==signature||ad.get('state')!=='draft'))throw problem('Paket bereits gebucht.');
-      if(!ad.exists)tx.create(ref,{kind:'circle',owner:uid,pageId:page.id,circleId:item.circle.id,revision:item.circle.revision,item,
+      // Requote a changed publication under the same unpaid request ID. A
+      // delayed fund with the previous signature will fail, never double debit.
+      if(!ad.exists||ad.get('signature')!==signature)tx.set(ref,{kind:'circle',owner:uid,pageId:page.id,circleId:item.circle.id,revision:item.circle.revision,item,
         signature,packageSize:impressions,start:Date.now(),state:'draft',target:'',followUp:false});
-      return {id:ref.id,signature,quote:{...quote,contractHash:purchaseContract().sha256}};
+      return {id:ref.id,signature,publication:{...item.circle,postTitles},...contracts,
+        quote:quote?{...quote,contractHash:purchaseContract().sha256}:null};
     }
     if(data.action==='save'){
       if(page.get('creator')!==uid||page.get('publishedRevision')!==data.revision)throw deny();
@@ -129,6 +155,24 @@ async function manage(uid:string,data:any,orderEmail?:string){
     const isPackage = ad.get('packageSize') === impressions;
     if(data.action==='reactivate'){
       const revision=ad.get('creativeRevision')??0;
+      if(circle){
+        if(!isPackage||!ad.get('approvedAt')||!positive(ad.get('remaining'))||data.approved!==true||
+          !validMediaId(data.revision)||!Number.isSafeInteger(data.previous)||data.previous<0)throw deny();
+        const {postTitles:_,...item}=await circleCreative(tx,page,ad.get('circleId'),uid,data.revision);
+        const same=ad.get('revision')===data.revision;
+        if(state==='active'&&same&&(revision===data.previous||revision===data.previous+1))return {state};
+        // A republish can precede the next delivery that would set blocked.
+        if(revision!==data.previous||!['active','blocked','paused'].includes(state))
+          throw problem('Die Veröffentlichung hat sich geändert.');
+        const now=Date.now();
+        tx.create(ref.collection('creativeHistory').doc(String(revision)),{
+          revision,circleRevision:ad.get('revision'),trackVersion:ad.get('item.version'),title:ad.get('item.name'),
+          from:ad.get('creativeFrom')??ad.get('start'),until:ad.get('stoppedAt')??now,changedBy:uid,changedAt:now,
+        });
+        tx.update(ref,{item,revision:data.revision,creativeRevision:revision+1,creativeFrom:now,
+          state:'active',serving:true,stoppedAt:del(),closeAt:del()});
+        return {state:'active'};
+      }
       if(!isPackage||!ad.get('approvedAt')||!positive(ad.get('remaining'))||page.get('creator')!==uid)throw deny();
       if(!Number.isSafeInteger(data.previous)||data.previous<0||!Number.isSafeInteger(data.slot)||data.slot<0||
         !validMediaId(data.version)||page.get('publishedRevision')!==data.revision)throw problem('Veröffentlichung und Werbedatei erneut auswählen.');
@@ -166,7 +210,17 @@ async function manage(uid:string,data:any,orderEmail?:string){
       return {};
     }
     if (!isPackage) throw problem('Bitte den Entwurf als Einblendungspaket neu speichern.');
-    if(circle)await circleCreative(tx,page,ad.get('circleId'),uid,ad.get('revision'),ad.get('item.cover'));
+    if(circle){
+      await circleCreative(tx,page,ad.get('circleId'),uid,ad.get('revision'),ad.get('item.cover'));
+      if(data.action==='fund'&&data.revision!==ad.get('revision')){
+        // Older dialogs used the draft title. Only honor them when it still
+        // represents the published version and no newer draft exists.
+        const draft=await tx.get(page.ref.collection('circleDrafts').doc(ad.get('circleId')));
+        const rights=await tx.get(draft.ref.collection('publicationRights').doc(String(draft.get('edit'))));
+        if(data.revision!==undefined||rights.get('revision')!==ad.get('revision'))
+          throw problem('Die Veröffentlichung hat sich geändert.');
+      }
+    }
     else await verify(tx,ad);
     if(data.action==='resume'&&state==='paused'){tx.update(ref,{state:'active',serving:true});return {};}
     if(data.action!=='fund'||ad.get('signature')!==data.signature||data.approved!==true)throw problem('Buchung prüfen.');
@@ -218,15 +272,22 @@ async function list(uid:string,data:any){
     quote:tariff(price)?{...tariff(price),contractHash:purchaseContract().sha256}:null,rows:rows.docs.slice(0,20).filter(d=>d.get('owner')===uid).map(d=>({...ownerRow(d),signature:d.get('signature')})),
     next:rows.size>20?rows.docs[19].id:null};
 }
-function eligible(ad:Doc,host:Doc,uid:string,now:number){
-  return isLiveAvatar(host)&&uid!==ad.get('owner')&&host.get('userId')!==ad.get('owner')&&
-    (!ad.get('target')||ad.get('target')===host.id)&&ad.get('start')<=now&&
-    (ad.get('packageSize')===impressions || now<ad.get('end'));
+async function eligible(tx:Tx,ad:Doc,host:Doc,uid:string,now:number){
+  if(!(isLiveAvatar(host)&&uid!==ad.get('owner')&&host.get('userId')!==ad.get('owner')&&
+      (!ad.get('target')||ad.get('target')===host.id)&&ad.get('start')<=now&&
+      (ad.get('packageSize')===impressions || now<ad.get('end'))))return false;
+  // The host can enter deletion after prefetch. Read all involved accounts
+  // together again in the same transaction that may record or bill the event.
+  const accounts=[host.get('userId'),ad.get('owner')];
+  if(!isGuest(uid))accounts.push(uid);
+  const active=await activeAccountOwners(db(),accounts,tx);
+  return accounts.every(id=>active.has(id));
 }
 const consentRef=(uid:string)=>db().collection('timelineAdConsent').doc(uid);
 async function preference(uid:string,data:any){
   const ref=consentRef(uid);
   return db().runTransaction(async tx=>{
+    if(await accountDeletionPending(tx,uid))throw deny();
     const prev=await tx.get(ref),enabled=prev.get('enabled')===true,revision=prev.get('revision')??null;
     if(data.action==='preference'||data.enabled===enabled)return {enabled,revision};
     if(typeof data.enabled!=='boolean'||data.previous!==revision)throw problem('Werbeeinstellung erneut öffnen.');
@@ -250,20 +311,68 @@ async function inAudience(tx:Tx,ad:Doc,uid:string){
   }catch(e){if(knownUnavailable(e))return false;throw e;}
 }
 function knownUnavailable(e:any){return ['not-found','failed-precondition','permission-denied'].includes(e?.code);}
-async function validTrack(tx:Tx,ad:Doc,withArtwork=false){
+async function validTrack(tx:Tx,ad:Doc,uid:string,withArtwork=false){
+  // A personal block only prevents this delivery.
   try{
     if(ad.get('kind')==='circle'){
       const avatar=await tx.get(db().collection('avatars').doc(ad.get('pageId')));
+      if(!isGuest(uid)&&(await tx.get(memberRef(avatar,uid))).get('blocked')===true)return null;
       return await circleCreative(tx,avatar,ad.get('circleId'),ad.get('owner'),ad.get('revision'),ad.get('item.cover'));
     }
     return await verify(tx,ad,withArtwork);
   }
   catch(e){if(!knownUnavailable(e))throw e;await close(tx,ad,'blocked');return null;}
 }
-function daily(ad:Doc,now:number){
-  return ad.ref.collection('days').doc(new Date(now).toISOString().slice(0,10));
+function daily(ad:FirebaseFirestore.DocumentReference,now:number){
+  return ad.collection('days').doc(new Date(now).toISOString().slice(0,10));
+}
+const memberAudienceId=(uid:string)=>mediaKey(['member',uid]);
+
+// Signed-in visits use one campaign marker and UTC-day markers. A view and
+// play on the same visit can fall on different days. Never infer an account
+// from a browser key, or modify aggregate delivery and billing counters.
+export async function eraseAdAudience(tx:Tx,uid:string,visits:Doc[]) {
+  const member=memberAudienceId(uid);
+  const refs=new Map<string,FirebaseFirestore.DocumentReference>();
+  for(const visit of visits) {
+    const campaign=visit.get('campaignId');
+    if(visit.get('uid')!==uid || !validMediaId(campaign))continue;
+    const ad=ads().doc(campaign);
+    const viewer=ad.collection('audience').doc(member);
+    refs.set(viewer.path,viewer);
+    for(const field of ['view','play']) {
+      const time=visit.get(field);
+      if(!Number.isSafeInteger(time)||time<0||!Number.isFinite(new Date(time).getTime()))continue;
+      const day=daily(ad,time).collection('audience').doc(member);
+      refs.set(day.path,day);
+    }
+  }
+  if(!refs.size)return;
+  for(const person of await tx.getAll(...refs.values())) {
+    if(!person.exists)continue;
+    const {listened,reached,...evidence}=person.data()!;
+    if(listened===undefined && reached===undefined)continue;
+    // Preserve the one-charge guard, including the case where a prior
+    // guest visit was billed. The browser's own marker stays untouched.
+    if(Object.keys(evidence).length)tx.update(person.ref,{listened:del(),reached:del()});
+    else tx.delete(person.ref);
+  }
 }
 const placement=(uid:string,host:string,id:string)=>db().collection('timelineAdPlacements').doc(mediaKey([uid,host,id]));
+// Identifies the presentation, not a permission or a billable delivery. Every
+// opening still checks the current audience, rights, host and publication.
+function guestPresentation(ad:Doc,host:Doc,uid:string,replay:boolean){
+  return mediaKey([ad.id,host.id,uid,String(ad.get('creativeRevision')??0),String(replay)]);
+}
+function recordDelivery(tx:Tx,ticket:FirebaseFirestore.DocumentReference,ad:Doc,host:Doc,uid:string,replay:boolean){
+  const delivered=Date.now();
+  // Only provisional guest events expire. The campaign's browser marker
+  // and a billed ticket remain the evidence for the single-charge rule.
+  tx.create(ticket,{campaignId:ad.id,host:host.id,uid,creativeRevision:ad.get('creativeRevision')??0,replay,delivered,
+    ...(isGuest(uid)&&{expiresAt:admin.firestore.Timestamp.fromMillis(delivered+60*60_000)})});
+  tx.update(ad.ref,{'metrics.delivered':inc(1)});
+  tx.set(daily(ad.ref,delivered),{delivered:inc(1)},{merge:true});
+}
 async function deliver(uid:string,data:any){
   if(!validMediaId(data.host))throw deny();
   const hostRef=db().collection('avatars').doc(data.host);
@@ -282,46 +391,67 @@ async function deliver(uid:string,data:any){
     const result=await db().runTransaction(async tx=>{
       const ticket=placement(uid,hostRef.id,candidate.id).collection('visits').doc(key(data.visit));
       const [ad,host,existing]=await tx.getAll(candidate.ref,hostRef,ticket);
-      if(ad.get('state')!=='active'||!eligible(ad,host,uid,Date.now())||(isGuest(uid)&&ad.get('followUp')))return null;
-      const item=await validTrack(tx,ad);
+      if(ad.get('state')!=='active'||(isGuest(uid)&&ad.get('followUp'))||!await eligible(tx,ad,host,uid,Date.now()))return null;
+      const item=await validTrack(tx,ad,uid);
       if(!item||!await inAudience(tx,ad,uid))return null;
       const creativeRevision=ad.get('creativeRevision')??0;
       if(existing.exists&&(existing.get('creativeRevision')??0)!==creativeRevision)return null;
-      if(!existing.exists){
-        tx.create(ticket,{campaignId:ad.id,host:host.id,uid,creativeRevision,replay:!!repeated,delivered:Date.now()});
-        tx.update(ad.ref,{'metrics.delivered':inc(1)});
-        tx.set(daily(ad,Date.now()),{delivered:inc(1)},{merge:true});
-      }
-      return {id:ad.id,artist:item.artist,name:item.name,...('circle' in item?{circle:item.circle,cover:item.cover}:{occurrence:item.occurrence}),visibleMs};
+      // Guest prefetches are stateless, even if an ad never reaches the screen.
+      if(!existing.exists&&!isGuest(uid))recordDelivery(tx,ticket,ad,host,uid,!!repeated);
+      return {id:ad.id,artist:item.artist,name:item.name,...('circle' in item?{circle:item.circle,cover:item.cover}:{occurrence:item.occurrence}),visibleMs,
+        ...(isGuest(uid)&&{presentation:guestPresentation(ad,host,uid,!!repeated),replay:!!repeated})};
     });
     if(result)return {ad:result};
   }
   return {next:!batch?null:batch.size===10?{after:batch.docs[9].id,wrapped}:!wrapped?{wrapped:true}:null};
 }
 const isGuest = (uid:string) => uid.startsWith('guest-visit:');
+function clickTarget(ad:Doc,item:NonNullable<Awaited<ReturnType<typeof validTrack>>>){
+  if('circle' in item)return {circle:item.circle};
+  return {item:{mediaId:item.mediaId,documentId:item.documentId,avatarId:item.avatarId,mediaType:'audio',campaignId:ad.get('pageId'),timelineVersion:item.version,timelineGeneration:item.generation},
+    occurrence:{...item.occurrence,timelineAdId:ad.id,timelineVersion:item.version,timelineGeneration:item.generation},page:ad.get('pageId'),slot:item.slot,version:item.version};
+}
 async function event(uid:string,data:any){
   if(!validMediaId(data.host))throw deny();
   const ref=ads().doc(key(data.id)),contact=placement(uid,data.host,ref.id);
   const ticket=contact.collection('visits').doc(key(data.visit));
   const guest = isGuest(uid);
   const browser = data.browser;
-  if (guest && data.event!=='click' && (typeof browser !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(browser))) throw deny();
-  const viewer=ref.collection('audience').doc(mediaKey(guest?['browser', browser??uid]:['member',uid]));
-  const browserRef = !guest && typeof browser==='string' && /^[A-Za-z0-9_-]{32}$/.test(browser)
+  const measured=typeof browser==='string' && /^[A-Za-z0-9_-]{32}$/.test(browser);
+  if(guest&&!measured&&data.event!=='click')throw deny();
+  // An unmeasured guest may open the current offer without a persistent
+  // visit or click. Only opt-in starts the server-side visibility clock.
+  if(guest&&(!measured||data.event==='measure')){
+    return runMediaTransaction(db(),async tx=>{
+      const [ad,host,seen]=await tx.getAll(ref,db().collection('avatars').doc(data.host),ticket);
+      const replay=data.replay===true;
+      if(ad.get('packageSize')!==impressions||ad.get('followUp')||!await eligible(tx,ad,host,uid,Date.now())||
+        !(ad.get('state')==='active'||ad.get('state')==='exhausted'&&seen.get('view')))return {available:false};
+      if(seen.exists&&(seen.get('creativeRevision')??0)!==(ad.get('creativeRevision')??0))return {available:false};
+      if((!seen.exists||data.presentation!=null)&&data.presentation!==guestPresentation(ad,host,uid,replay))return {available:false};
+      const item=await validTrack(tx,ad,uid,!measured);
+      if(!item)return {available:false};
+      if(!measured)return {available:true,...clickTarget(ad,item)};
+      if(!seen.exists)recordDelivery(tx,ticket,ad,host,uid,replay);
+      return {available:true};
+    });
+  }
+  const viewer=ref.collection('audience').doc(guest?mediaKey(['browser', browser??uid]):memberAudienceId(uid));
+  const browserRef = !guest && measured
     ? ref.collection('audience').doc(mediaKey(['browser', browser])) : null;
   return runMediaTransaction(db(),async tx=>{
     const now=Date.now(),type=data.event;
-    const dayRef=ref.collection('days').doc(new Date(now).toISOString().slice(0,10));
+    const dayRef=daily(ref,now);
     const dayPerson=dayRef.collection('audience').doc(viewer.id);
     const [ad,seen,host,person,seenToday]=await tx.getAll(ref,ticket,db().collection('avatars').doc(data.host),viewer,dayPerson);
     if(!seen.exists||(seen.get('creativeRevision')??0)!==(ad.get('creativeRevision')??0)||
-      ad.get('packageSize')!==impressions||!eligible(ad,host,uid,now)||
+      ad.get('packageSize')!==impressions||!await eligible(tx,ad,host,uid,now)||
       !(ad.get('state')==='active'||ad.get('state')==='exhausted'&&seen.get('view')))return {available:false};
     const sameBrowser = browserRef ? await tx.get(browserRef) : null;
     const browserMember = sameBrowser?.get('member');
     const linkedGuest = sameBrowser?.get('billed') && (!browserMember || browserMember === viewer.id);
     if(!await inAudience(tx,ad,uid))return {available:false};
-    const item=await validTrack(tx,ad,type==='click');
+    const item=await validTrack(tx,ad,uid,type==='click');
     if(!item)return {available:false};
     const started=seen.get('play');
     if('circle' in item && type!=='view' && type!=='click')return {available:false};
@@ -351,6 +481,7 @@ async function event(uid:string,data:any){
           delta['metrics.view']=inc(1);
           delta['metrics.billed']=inc(1);
           mark.billed=true;
+          if(guest)mark.expiresAt=del();
           if(left===1){delta.state='exhausted';delta.serving=del();delta.stoppedAt=now;}
         }
         if(!seen.get('replay'))audience.billed=true;
@@ -385,9 +516,7 @@ async function event(uid:string,data:any){
       if(Object.keys(day).length)tx.set(dayRef,day,{merge:true});
     }
     if(Object.keys(audience).length)tx.set(viewer,audience,{merge:true});
-    if('circle' in item)return {available:true,...(type==='click'&&{circle:item.circle})};
-    return {available:true,...(type==='click'&&{item:{mediaId:item.mediaId,documentId:item.documentId,avatarId:item.avatarId,mediaType:'audio',campaignId:ad.get('pageId'),timelineVersion:item.version,timelineGeneration:item.generation},
-      occurrence:{...item.occurrence,timelineAdId:ad.id,timelineVersion:item.version,timelineGeneration:item.generation},page:ad.get('pageId'),slot:item.slot,version:item.version})};
+    return {available:true,...(type==='click'&&clickTarget(ad,item))};
   });
 }
 async function report(uid:string,data:any){
@@ -441,6 +570,12 @@ export const timelineAdAction=onCall({region:'us-central1'},async req=>{
   if(data?.action==='offer')return db().runTransaction(async tx=>{
     const ad=await tx.get(ads().doc(key(data.id)));
     if(!ad.exists || !ad.get('approvedAt') || ad.get('kind')==='circle')throw deny();
+    if(await accountDeletionPending(tx,ad.get('owner'))){
+      if((await tx.get(db().collection('accountErasures').doc(ad.get('owner')))).exists)throw deny();
+      // The cart removes definitively unavailable offers. Keep the selection
+      // retryable when a temporary reservation might still be released.
+      throw new HttpsError('unavailable','Angebot vorübergehend nicht verfügbar.');
+    }
     const item=await verify(tx,ad);
     return {...item.occurrence,timelineAdId:ad.id,timelineVersion:item.version,timelineGeneration:item.generation};
   },{readOnly:true});

@@ -21,6 +21,7 @@ Map<String, dynamic> sellerConnectionLabels(Map<String, dynamic> profile) {
       profile['stripeDirectChargeAccountId'] == id;
   final feesCurrent = hasStandardSellerFeeConsent(profile);
   final reconnect = status == 'reconnect_required';
+  final disconnecting = profile['sellerDisconnecting'] == true;
   return {
     if (connected) 'sellerLinked': true,
     if (connected ||
@@ -30,14 +31,16 @@ Map<String, dynamic> sellerConnectionLabels(Map<String, dynamic> profile) {
       'showSales': true,
     if (profile['sellerDeclaration']?['at'] case Timestamp at)
       'sellerDeclaredAt': at.millisecondsSinceEpoch,
-    'sellerStatus': reconnect
+    'sellerStatus': disconnecting
+        ? 'seller.disconnecting'
+        : reconnect
         ? 'seller.reconnectNotice'
         : active
         ? 'profile.sellerConnected'
         : connected
         ? 'seller.continue'
         : 'profile.sellerDisconnected',
-    if (!active || !feesCurrent)
+    if (!disconnecting && (!active || !feesCurrent))
       'sellerAction': active
           ? 'seller.confirmFees'
           : connected && !reconnect

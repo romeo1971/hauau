@@ -6,108 +6,131 @@ import 'package:image_picker/image_picker.dart';
 import 'dart:io';
 import 'dart:typed_data';
 import '../services/firebase_storage_service.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import '../models/avatar_data.dart';
+import 'package:provider/provider.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import '../services/avatar_service.dart';
+import '../services/localization_service.dart';
+import '../services/owner_start_session.dart';
 import '../widgets/custom_text_field.dart';
+import '../widgets/account_session_view.dart';
 
 class _LocalImage {
   final File? file;
   final Uint8List? bytes;
   final String? name;
 
-  _LocalImage.file(this.file)
-      : bytes = null,
-        name = null;
+  _LocalImage.file(this.file) : bytes = null, name = null;
 
   _LocalImage.bytes(this.bytes, {this.name}) : file = null;
 }
 
-class AvatarUploadMemoriesScreen extends StatefulWidget {
+class AvatarUploadMemoriesScreen extends StatelessWidget {
   const AvatarUploadMemoriesScreen({super.key});
 
   @override
-  State<AvatarUploadMemoriesScreen> createState() =>
-      _AvatarUploadMemoriesScreenState();
+  Widget build(BuildContext context) =>
+      const AccountSessionView(child: _MemoriesForm());
 }
 
-class _AvatarUploadMemoriesScreenState
-    extends State<AvatarUploadMemoriesScreen> {
+class _MemoriesForm extends StatefulWidget {
+  const _MemoriesForm();
+
+  @override
+  State<_MemoriesForm> createState() => _AvatarUploadMemoriesScreenState();
+}
+
+class _AvatarUploadMemoriesScreenState extends State<_MemoriesForm> {
   final ImagePicker _imagePicker = ImagePicker();
   final TextEditingController _textController = TextEditingController();
+  final _firstName = TextEditingController();
+  final _owner = currentOwnerLogin();
 
   final List<_LocalImage> _uploadedImages = [];
-  final List<File> _uploadedVideos = [];
-  final List<File> _uploadedTextFiles = [];
+  final List<XFile> _uploadedVideos = [];
+  final List<XFile> _uploadedTextFiles = [];
   final List<String> _writtenTexts = [];
 
   int? _selectedAvatarImageIndex;
 
-  // Firebase Storage URLs
-  List<String> _uploadedImageUrls = [];
-  List<String> _uploadedVideoUrls = [];
-  List<String> _uploadedTextFileUrls = [];
+  final _paths = <Object, String>{};
+  final _confirmed = <Object, String>{};
 
   bool _isUploading = false;
   double _uploadProgress = 0.0;
+
+  String _t(String key) => context.read<LocalizationService>().t(key);
+  String get _selectPhoto =>
+      '${_t('avatars.setup.photo')} · ${_t('campaignAdmin.files.select')}';
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Avatar erstellen'),
+        title: Text(
+          context.watch<LocalizationService>().t('avatars.createTooltip'),
+        ),
         backgroundColor: AppColors.accentGreenDark,
         foregroundColor: Colors.white,
       ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Frage oben
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(20.0),
-              decoration: BoxDecoration(
-                color: const Color(0x1400DFA8),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: AppColors.accentGreenDark.withValues(alpha: 0.3),
+      body: AbsorbPointer(
+        absorbing: _isUploading,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16.0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Frage oben
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(20.0),
+                decoration: BoxDecoration(
+                  color: const Color(0x1400DFA8),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: AppColors.accentGreenDark.withValues(alpha: 0.3),
+                  ),
+                ),
+                child: Text(
+                  _t('avatars.setup.intro'),
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w500,
+                    color: AppColors.accentGreenDark,
+                  ),
+                  textAlign: TextAlign.center,
                 ),
               ),
-              child: const Text(
-                'Bitte lade Bilder, Videos oder Texte hoch – oder verfasse etwas Persönliches.',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w500,
-                  color: AppColors.accentGreenDark,
-                ),
-                textAlign: TextAlign.center,
+
+              const SizedBox(height: 24),
+
+              // Vier Upload-Optionen
+              CustomTextField(
+                label: _t('avatars.details.firstNameLabel'),
+                controller: _firstName,
+                maxLength: 100,
               ),
-            ),
+              const SizedBox(height: 16),
+              _buildUploadOptions(),
 
-            const SizedBox(height: 24),
+              const SizedBox(height: 24),
 
-            // Vier Upload-Optionen
-            _buildUploadOptions(),
+              // Avatar-Bild-Auswahl
+              if (_uploadedImages.isNotEmpty) _buildAvatarImageSelection(),
 
-            const SizedBox(height: 24),
+              const SizedBox(height: 24),
 
-            // Avatar-Bild-Auswahl
-            if (_uploadedImages.isNotEmpty) _buildAvatarImageSelection(),
+              // Hochgeladene Inhalte anzeigen
+              _buildUploadedContent(),
 
-            const SizedBox(height: 24),
+              const SizedBox(height: 32),
 
-            // Hochgeladene Inhalte anzeigen
-            _buildUploadedContent(),
+              // Upload-Status
+              if (_isUploading) _buildUploadProgress(),
 
-            const SizedBox(height: 32),
-
-            // Upload-Status
-            if (_isUploading) _buildUploadProgress(),
-
-            // Weiter-Button
-            _buildContinueButton(),
-          ],
+              // Weiter-Button
+              _buildContinueButton(),
+            ],
+          ),
         ),
       ),
     );
@@ -120,7 +143,7 @@ class _AvatarUploadMemoriesScreenState
           children: [
             Expanded(
               child: _buildUploadCard(
-                'Bild',
+                _t('gallery.menu.photo'),
                 Icons.image,
                 Colors.blue,
                 _pickImage,
@@ -129,7 +152,7 @@ class _AvatarUploadMemoriesScreenState
             const SizedBox(width: 12),
             Expanded(
               child: _buildUploadCard(
-                'Video',
+                _t('gallery.menu.video'),
                 Icons.videocam,
                 Colors.red,
                 _pickVideo,
@@ -142,7 +165,7 @@ class _AvatarUploadMemoriesScreenState
           children: [
             Expanded(
               child: _buildUploadCard(
-                'Textdatei',
+                _t('avatars.details.textFilesTitle'),
                 Icons.description,
                 Colors.green,
                 _pickTextFile,
@@ -151,7 +174,7 @@ class _AvatarUploadMemoriesScreenState
             const SizedBox(width: 12),
             Expanded(
               child: _buildUploadCard(
-                'Text schreiben',
+                _t('campaignLook.text'),
                 Icons.edit,
                 Colors.orange,
                 _showTextInput,
@@ -172,7 +195,8 @@ class _AvatarUploadMemoriesScreenState
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        height: 120,
+        constraints: const BoxConstraints(minHeight: 120),
+        padding: const EdgeInsets.all(8),
         decoration: BoxDecoration(
           color: color.withValues(alpha: 0.1),
           borderRadius: BorderRadius.circular(12),
@@ -185,6 +209,7 @@ class _AvatarUploadMemoriesScreenState
             const SizedBox(height: 8),
             Text(
               title,
+              textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 16,
                 fontWeight: FontWeight.w600,
@@ -201,79 +226,79 @@ class _AvatarUploadMemoriesScreenState
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
-          'Wähle ein Avatar-Bild:',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+        Text(
+          _selectPhoto,
+          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
         ),
         const SizedBox(height: 12),
-          SizedBox(
-            height: 100,
-            child: ListView.builder(
-              scrollDirection: Axis.horizontal,
-              itemCount: _uploadedImages.length,
-              itemBuilder: (context, index) {
-                final isSelected = _selectedAvatarImageIndex == index;
-                final img = _uploadedImages[index];
-                Widget imageWidget;
-                if (img.file != null) {
-                  imageWidget = Image.file(
-                    img.file!,
-                    width: 100,
-                    height: 100,
-                    fit: BoxFit.cover,
-                  );
-                } else if (img.bytes != null) {
-                  imageWidget = Image.memory(
-                    img.bytes!,
-                    width: 100,
-                    height: 100,
-                    fit: BoxFit.cover,
-                  );
-                } else {
-                  imageWidget = const SizedBox.shrink();
-                }
+        SizedBox(
+          height: 100,
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            itemCount: _uploadedImages.length,
+            itemBuilder: (context, index) {
+              final isSelected = _selectedAvatarImageIndex == index;
+              final img = _uploadedImages[index];
+              Widget imageWidget;
+              if (img.file != null) {
+                imageWidget = Image.file(
+                  img.file!,
+                  width: 100,
+                  height: 100,
+                  fit: BoxFit.cover,
+                );
+              } else if (img.bytes != null) {
+                imageWidget = Image.memory(
+                  img.bytes!,
+                  width: 100,
+                  height: 100,
+                  fit: BoxFit.cover,
+                );
+              } else {
+                imageWidget = const SizedBox.shrink();
+              }
 
-                return GestureDetector(
-                  onTap: () {
-                    setState(() {
-                      _selectedAvatarImageIndex = index;
-                    });
-                  },
-                  child: Container(
-                    width: 100,
-                    margin: const EdgeInsets.only(right: 12),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: isSelected
-                            ? AppColors.accentGreenDark
-                            : Colors.grey.shade300,
-                        width: isSelected ? 3 : 1,
-                      ),
-                    ),
-                    child: Stack(
-                      children: [
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(8),
-                          child: imageWidget,
-                        ),
-                        if (isSelected)
-                          const Positioned(
-                            top: 4,
-                            right: 4,
-                            child: Icon(
-                              Icons.workspace_premium,
-                              color: Colors.amber,
-                              size: 24,
-                            ),
-                          ),
-                      ],
+              return GestureDetector(
+                onTap: () {
+                  setState(() {
+                    _selectedAvatarImageIndex = index;
+                  });
+                },
+                child: Container(
+                  width: 100,
+                  margin: const EdgeInsets.only(right: 12),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: isSelected
+                          ? AppColors.accentGreenDark
+                          : Colors.grey.shade300,
+                      width: isSelected ? 3 : 1,
                     ),
                   ),
-                );
-              },
-            ),
+                  child: Stack(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: imageWidget,
+                      ),
+                      if (isSelected)
+                        const Positioned(
+                          top: 4,
+                          right: 4,
+                          child: Icon(
+                            Icons.workspace_premium,
+                            color: Colors.amber,
+                            size: 24,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            },
           ),
+        ),
       ],
     );
   }
@@ -283,9 +308,9 @@ class _AvatarUploadMemoriesScreenState
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (_uploadedImages.isNotEmpty) ...[
-          const Text(
-            'Bilder:',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          Text(
+            _t('gallery.images'),
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 8),
           SizedBox(
@@ -297,15 +322,9 @@ class _AvatarUploadMemoriesScreenState
                 final img = _uploadedImages[index];
                 Widget imageWidget;
                 if (img.file != null) {
-                  imageWidget = Image.file(
-                    img.file!,
-                    fit: BoxFit.cover,
-                  );
+                  imageWidget = Image.file(img.file!, fit: BoxFit.cover);
                 } else if (img.bytes != null) {
-                  imageWidget = Image.memory(
-                    img.bytes!,
-                    fit: BoxFit.cover,
-                  );
+                  imageWidget = Image.memory(img.bytes!, fit: BoxFit.cover);
                 } else {
                   imageWidget = const SizedBox.shrink();
                 }
@@ -329,9 +348,9 @@ class _AvatarUploadMemoriesScreenState
         ],
 
         if (_uploadedVideos.isNotEmpty) ...[
-          const Text(
-            'Videos:',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          Text(
+            _t('gallery.videos'),
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 8),
           SizedBox(
@@ -361,9 +380,9 @@ class _AvatarUploadMemoriesScreenState
         ],
 
         if (_uploadedTextFiles.isNotEmpty) ...[
-          const Text(
-            'Textdateien:',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          Text(
+            _t('avatars.details.textFilesTitle'),
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 8),
           ..._uploadedTextFiles.map(
@@ -373,7 +392,7 @@ class _AvatarUploadMemoriesScreenState
                 children: [
                   const Icon(Icons.description, size: 20, color: Colors.green),
                   const SizedBox(width: 8),
-                  Expanded(child: Text(file.path.split('/').last)),
+                  Expanded(child: Text(file.name)),
                 ],
               ),
             ),
@@ -382,9 +401,9 @@ class _AvatarUploadMemoriesScreenState
         ],
 
         if (_writtenTexts.isNotEmpty) ...[
-          const Text(
-            'Geschriebene Texte:',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          Text(
+            _t('texts'),
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 8),
           ..._writtenTexts.map(
@@ -430,7 +449,7 @@ class _AvatarUploadMemoriesScreenState
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  'Lade Inhalte hoch... ${(_uploadProgress * 100).toInt()}%',
+                  '${_t('avatars.details.savingTitle')} ${(_uploadProgress * 100).toInt()}%',
                   style: TextStyle(
                     fontSize: 16,
                     color: Colors.blue.shade700,
@@ -468,7 +487,9 @@ class _AvatarUploadMemoriesScreenState
             : () {
                 if (!hasAvatarSelected) {
                   _showErrorSnackBar(
-                    'Bitte wähle ein Avatar-Bild (Hero-Image) aus.',
+                    _uploadedImages.isEmpty
+                        ? _t('avatars.details.keepPhoto')
+                        : _selectPhoto,
                   );
                 }
               },
@@ -487,10 +508,11 @@ class _AvatarUploadMemoriesScreenState
           ).extension<AppGradients>()!.magentaBlue.createShader(bounds),
           child: Text(
             _isUploading
-                ? 'Wird hochgeladen...'
+                ? _t('avatars.details.savingTitle')
                 : (hasAvatarSelected
-                      ? 'Avatar jetzt anlegen'
-                      : 'Avatar-Bild wählen'),
+                      ? _t('avatars.createTooltip')
+                      : _selectPhoto),
+            textAlign: TextAlign.center,
             style: const TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.w600,
@@ -507,17 +529,13 @@ class _AvatarUploadMemoriesScreenState
       final XFile? image = await _imagePicker.pickImage(
         source: ImageSource.gallery,
       );
-      if (image != null) {
+      if (image != null && mounted && !_isUploading) {
         if (kIsWeb) {
           // Web: arbeite mit Bytes, kein dart:io File
           final bytes = await image.readAsBytes();
+          if (!mounted || _isUploading) return;
           setState(() {
-            _uploadedImages.add(
-              _LocalImage.bytes(
-                bytes,
-                name: image.name,
-              ),
-            );
+            _uploadedImages.add(_LocalImage.bytes(bytes, name: image.name));
           });
         } else {
           // Mobile/Desktop: wie bisher mit File arbeiten
@@ -526,8 +544,8 @@ class _AvatarUploadMemoriesScreenState
           });
         }
       }
-    } catch (e) {
-      _showErrorSnackBar('Fehler beim Auswählen des Bildes: $e');
+    } catch (_) {
+      if (mounted) _showErrorSnackBar(_t('campaignLook.imageError'));
     }
   }
 
@@ -536,13 +554,15 @@ class _AvatarUploadMemoriesScreenState
       final XFile? video = await _imagePicker.pickVideo(
         source: ImageSource.gallery,
       );
-      if (video != null) {
+      if (video != null && mounted && !_isUploading) {
         setState(() {
-          _uploadedVideos.add(File(video.path));
+          _uploadedVideos.add(video);
         });
       }
-    } catch (e) {
-      _showErrorSnackBar('Fehler beim Auswählen des Videos: $e');
+    } catch (_) {
+      if (mounted) {
+        _showErrorSnackBar(_t('avatars.details.localVideoLoadFailed'));
+      }
     }
   }
 
@@ -553,13 +573,13 @@ class _AvatarUploadMemoriesScreenState
         allowedExtensions: ['txt', 'docx', 'pdf'],
       );
 
-      if (result != null) {
+      if (result != null && mounted && !_isUploading) {
         setState(() {
-          _uploadedTextFiles.add(File(result.files.single.path!));
+          _uploadedTextFiles.add(result.xFiles.single);
         });
       }
-    } catch (e) {
-      _showErrorSnackBar('Fehler beim Auswählen der Textdatei: $e');
+    } catch (_) {
+      if (mounted) _showErrorSnackBar(_t('gallery.bundle.unavailable'));
     }
   }
 
@@ -567,13 +587,18 @@ class _AvatarUploadMemoriesScreenState
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Text schreiben'),
+        scrollable: true,
+        title: Text(
+          context.watch<LocalizationService>().t('campaignLook.text'),
+        ),
         content: SizedBox(
           width: double.maxFinite,
           child: CustomTextField(
             label: '',
             controller: _textController,
-            hintText: 'Schreibe hier deinen persönlichen Text...',
+            hintText: context.watch<LocalizationService>().t(
+              'avatars.details.freeTextHint',
+            ),
             maxLines: 5,
           ),
         ),
@@ -581,10 +606,16 @@ class _AvatarUploadMemoriesScreenState
           TextButton(
             onPressed: () => Navigator.pop(context),
             style: TextButton.styleFrom(foregroundColor: Colors.white70),
-            child: const Text('Abbrechen'),
+            child: Text(
+              context.watch<LocalizationService>().t('buttons.cancel'),
+            ),
           ),
           ElevatedButton(
             onPressed: () {
+              if (!mounted || currentOwnerLogin() != _owner) {
+                Navigator.pop(context);
+                return;
+              }
               if (_textController.text.isNotEmpty) {
                 setState(() {
                   _writtenTexts.add(_textController.text);
@@ -606,9 +637,11 @@ class _AvatarUploadMemoriesScreenState
               shaderCallback: (bounds) => const LinearGradient(
                 colors: [AppColors.magenta, AppColors.lightBlue],
               ).createShader(bounds),
-              child: const Text(
-                'Hinzufügen',
-                style: TextStyle(
+              child: Text(
+                context.watch<LocalizationService>().t(
+                  'avatars.details.confirmApply',
+                ),
+                style: const TextStyle(
                   color: Colors.white,
                   fontWeight: FontWeight.w600,
                 ),
@@ -622,116 +655,137 @@ class _AvatarUploadMemoriesScreenState
 
   Future<void> _uploadAndContinue() async {
     if (_isUploading) return;
-
+    final loc = context.read<LocalizationService>();
+    final owner = _owner, selected = _selectedAvatarImageIndex;
+    if (owner == null ||
+        owner != currentOwnerLogin() ||
+        selected == null ||
+        selected >= _uploadedImages.length) {
+      _showErrorSnackBar(loc.t('avatars.details.saveFailed'));
+      return;
+    }
+    final firstName = _firstName.text.trim();
+    if (firstName.isEmpty) {
+      _showErrorSnackBar(loc.t('avatars.details.firstNameRequired'));
+      return;
+    }
     setState(() {
       _isUploading = true;
       _uploadProgress = 0.0;
     });
+    final total =
+        _uploadedImages.length +
+        _uploadedVideos.length +
+        _uploadedTextFiles.length;
+    bool current() => mounted && owner == currentOwnerLogin();
+    Future<String> save(
+      Object item,
+      String folder,
+      String name,
+      Future<String?> Function(String) send,
+    ) async {
+      if (!current()) throw StateError('Owner changed');
+      final path = _paths.putIfAbsent(item, () {
+        final id = FirebaseFirestore.instance.collection('avatars').doc().id;
+        return 'users/${owner.uid}/uploads/$folder/${id}_${name.split('/').last}';
+      });
+      final url = _confirmed[item] ?? await send(path);
+      if (!current() || url == null || url.isEmpty) {
+        throw StateError('Upload incomplete');
+      }
+      _confirmed[item] = url;
+      setState(() => _uploadProgress = _confirmed.length / total);
+      return url;
+    }
 
     try {
-      int totalFiles =
-          _uploadedImages.length +
-          _uploadedVideos.length +
-          _uploadedTextFiles.length;
-      int uploadedFiles = 0;
-
-      // Upload Bilder
-      if (_uploadedImages.isNotEmpty) {
-        if (kIsWeb) {
-          final bytesList = _uploadedImages
-              .map((img) => img.bytes)
-              .whereType<Uint8List>()
-              .toList();
-          final names = _uploadedImages
-              .map((img) => img.name ?? 'image.jpg')
-              .toList();
-          _uploadedImageUrls =
-              await FirebaseStorageService.uploadMultipleImagesBytes(
-            bytesList,
-            fileNames: names,
-          );
-        } else {
-          final files = _uploadedImages
-              .map((img) => img.file)
-              .whereType<File>()
-              .toList();
-          _uploadedImageUrls =
-              await FirebaseStorageService.uploadMultipleImages(files);
-        }
-
-        uploadedFiles += _uploadedImages.length;
-        if (!mounted) return;
-        setState(() {
-          _uploadProgress = uploadedFiles / totalFiles;
-        });
-      }
-
-      // Upload Videos
-      if (_uploadedVideos.isNotEmpty) {
-        _uploadedVideoUrls = await FirebaseStorageService.uploadMultipleVideos(
-          _uploadedVideos,
+      final images = <String>[], videos = <String>[], texts = <String>[];
+      // Stop on any failed item. Preserve the exact selection and only retry
+      // missing uploads on the next press, including after a lost response.
+      for (final image in _uploadedImages) {
+        images.add(
+          await save(
+            image,
+            'images',
+            image.name ?? image.file!.uri.pathSegments.last,
+            (path) => image.file != null
+                ? FirebaseStorageService.uploadImage(
+                    image.file!,
+                    customPath: path,
+                  )
+                : FirebaseStorageService.uploadImageBytes(
+                    image.bytes!,
+                    customPath: path,
+                  ),
+          ),
         );
-        uploadedFiles += _uploadedVideos.length;
-        if (!mounted) return;
-        setState(() {
-          _uploadProgress = uploadedFiles / totalFiles;
-        });
       }
-
-      // Upload Textdateien
-      if (_uploadedTextFiles.isNotEmpty) {
-        _uploadedTextFileUrls =
-            await FirebaseStorageService.uploadMultipleTextFiles(
-              _uploadedTextFiles,
+      for (final video in _uploadedVideos) {
+        videos.add(
+          await save(video, 'videos', video.name, (path) async {
+            if (!kIsWeb) {
+              return FirebaseStorageService.uploadVideo(
+                File(video.path),
+                customPath: path,
+              );
+            }
+            final bytes = await video.readAsBytes();
+            if (!current()) throw StateError('Owner changed');
+            return FirebaseStorageService.uploadVideoBytes(
+              bytes,
+              customPath: path,
             );
-        uploadedFiles += _uploadedTextFiles.length;
-        if (!mounted) return;
-        setState(() {
-          _uploadProgress = uploadedFiles / totalFiles;
-        });
+          }),
+        );
       }
-
-      if (!mounted) return;
-      setState(() {
-        _uploadProgress = 1.0;
-      });
-
-      // Kurz warten, damit der Benutzer den 100% Fortschritt sieht
-      await Future.delayed(const Duration(milliseconds: 500));
-
-      // Erstelle AvatarData mit den hochgeladenen URLs
-      final userId = FirebaseAuth.instance.currentUser?.uid ?? 'anonymous';
-      final avatarData = AvatarData(
-        id: DateTime.now().millisecondsSinceEpoch.toString(),
-        userId: userId,
-        firstName: '',
-        imageUrls: _uploadedImageUrls,
-        videoUrls: _uploadedVideoUrls,
-        textFileUrls: _uploadedTextFileUrls,
-        writtenTexts: _writtenTexts,
-        avatarImageUrl: _selectedAvatarImageIndex != null
-            ? _uploadedImageUrls[_selectedAvatarImageIndex!]
-            : null,
-        createdAt: DateTime.now(),
-        updatedAt: DateTime.now(),
+      for (final text in _uploadedTextFiles) {
+        texts.add(
+          await save(text, 'texts', text.name, (path) async {
+            if (!kIsWeb) {
+              return FirebaseStorageService.uploadTextFile(
+                File(text.path),
+                customPath: path,
+              );
+            }
+            final bytes = await text.readAsBytes();
+            if (!current()) throw StateError('Owner changed');
+            return FirebaseStorageService.uploadTextBytes(
+              bytes,
+              customPath: path,
+            );
+          }),
+        );
+      }
+      if (!current()) return;
+      final avatar = await AvatarService().createAvatar(
+        firstName: firstName,
+        writtenTexts: List.of(_writtenTexts),
+        uploaded: (
+          owner: owner,
+          images: images,
+          videos: videos,
+          texts: texts,
+          hero: images[selected],
+        ),
       );
-
-      // Navigate to Avatar Details Page with data
-      if (!mounted) return;
-      Navigator.pushNamed(context, '/avatar-details', arguments: avatarData);
-    } catch (e) {
-      _showErrorSnackBar('Fehler beim Upload: $e');
+      if (!mounted || !current()) return;
+      if (avatar == null) throw StateError('Avatar not saved');
+      Navigator.pushReplacementNamed(
+        context,
+        '/avatar-details',
+        arguments: avatar,
+      );
+    } on AvatarGuideInProgress {
+      if (current()) _showErrorSnackBar(loc.t('avatars.setup.creationBlocked'));
+    } catch (_) {
+      if (current()) _showErrorSnackBar(loc.t('avatars.details.saveFailed'));
     } finally {
-      if (mounted) {
-        setState(() {
-          _isUploading = false;
-          _uploadProgress = 0.0;
-        });
-      }
+      if (mounted) setState(() => _isUploading = false);
     }
   }
 
   void _showErrorSnackBar(String message) {
+    if (!mounted) return;
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(SnackBar(content: Text(message)));
@@ -739,6 +793,7 @@ class _AvatarUploadMemoriesScreenState
 
   @override
   void dispose() {
+    _firstName.dispose();
     _textController.dispose();
     super.dispose();
   }

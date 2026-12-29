@@ -16,7 +16,7 @@ import {provisionTikTokCampaign} from './tiktokCampaignProvision';
 
 type Doc=FirebaseFirestore.DocumentReference;
 type Snap=FirebaseFirestore.DocumentSnapshot;
-type SwitchAd=(campaign:Snap,channel:BookingChannel,enable:boolean)=>Promise<void>;
+type SwitchAd=(campaign:Snap,channel:BookingChannel,enable:boolean,forcePause?:boolean)=>Promise<void>;
 const minutes=(n:number)=>n*60000;
 const del=()=>admin.firestore.FieldValue.delete();
 export const adJobs=()=>admin.firestore().collection('campaignAdJobs');
@@ -99,9 +99,11 @@ export function provisionJournal(job:Doc,lease:string,channel:BookingChannel):Pr
   };
 }
 
-async function verifyFunding(c:Snap) {
+export async function verifyFunding(c:Snap) {
   const items=c.get('items') as Candidate[],confirmed=c.get('confirmed') as string[];
-  if(c.get('paid')!==true || !Array.isArray(items) || items.length!==c.get('seatLimit') ||
+  // The original manually linked format always had four different owners.
+  const seats=c.get('seatLimit')??(c.get('adMode')!=='automatic'?4:undefined);
+  if(c.get('paid')!==true || c.get('fundingHolds')?.length || !Array.isArray(items) || !Array.isArray(confirmed)||items.length!==seats ||
      items.length<1||items.length>4||new Set(confirmed).size!==confirmed.length||new Set(items.map(i=>i.ownerId)).size!==confirmed.length||
      !confirmed.every(uid=>items.some(i=>i.ownerId===uid)))throw problem('Die bezahlte Besetzung ist unvollständig.');
   const db=c.ref.firestore,orders=await db.getAll(...confirmed.map(uid=>db.doc('promotionPayments/'+mediaKey(['owner',c.id,uid]))));
@@ -116,7 +118,8 @@ async function verifyFunding(c:Snap) {
     if(typeof live!=='boolean'){
       // Orders settled before this release did not record Stripe's mode.
       const session=await getMediaStripe().checkout.sessions.retrieve(o.get('sessionId'));
-      if(session.metadata?.orderId!==o.id||session.payment_status!=='paid'||session.payment_intent!==o.get('intent'))
+      if(session.id!==o.get('sessionId')||session.metadata?.orderId!==o.id||session.payment_status!=='paid'||
+          session.payment_intent!==o.get('intent')||typeof session.livemode!=='boolean')
         throw problem('Zahlung konnte bei Stripe nicht zugeordnet werden.');
       live=session.livemode;await o.ref.update({livePayment:live});
     }
@@ -153,7 +156,7 @@ async function prepareClips(c:Snap,job:Doc,lease:string) {
     const [lock,latest]=await tx.getAll(job,c.ref);
     requireLease(lock,lease);
     const lineup=latest.get('items') as Candidate[];
-    if(latest.get('status')!=='funded'||latest.get('signature')!==c.get('signature')||Date.now()>=latest.get('end')||
+    if(latest.get('status')!=='funded'||latest.get('fundingHolds')?.length||latest.get('signature')!==c.get('signature')||Date.now()>=latest.get('end')||
        lineup.length!==items.length||lineup.some((item,i)=>item.version!==items[i].version))
       throw problem('Die bestätigte Besetzung hat sich geändert.');
     await checkedAdItems(tx,latest,lineup);
@@ -192,7 +195,7 @@ async function supply(c:Snap,job:Doc,lease:string,assets:AdPlan['assets']) {
     await job.firestore.runTransaction(async tx=>{
       const binding=c.ref.firestore.doc('campaignProviderBindings/'+provider+'_'+id);
       const [lock,latest,prior]=await tx.getAll(job,c.ref,binding);requireLease(lock,lease);
-      if(latest.get('status')!=='funded'||(latest.get(channel)&&latest.get(channel)!==id)||(prior.exists&&(prior.get('campaignId')!==c.id||(placement&&prior.get('placement')!==placement))))
+      if(latest.get('status')!=='funded'||latest.get('fundingHolds')?.length||(latest.get(channel)&&latest.get(channel)!==id)||(prior.exists&&(prior.get('campaignId')!==c.id||(placement&&prior.get('placement')!==placement))))
         throw problem('Diese Anzeigen gehören zu einer anderen Buchung.');
       tx.set(binding,{campaignId:c.id,...(placement&&{placement})});
       tx.update(c.ref,{[channel]:id,['creativeVersions.'+channel]:version,[channel+'Error']:null});
@@ -201,25 +204,191 @@ async function supply(c:Snap,job:Doc,lease:string,assets:AdPlan['assets']) {
   for(const result of prepared)if(result.status==='rejected')throw result.reason;
 }
 
-async function finishWindow(c:Snap,switchAd:SwitchAd) {
-  let activated=0;
-  for(const channel of bookingChannels(c)){
-    if(!c.get(channel+'State'))continue;
-    // A lost acknowledgement can conceal spend. Keep its payment for review.
-    activated++;
-    if(c.get(channel+'State')!=='stopped'){
-      await switchAd(c,channel,false);
-      await c.ref.update({[channel+'State']:'stopped'});
+// A lost acknowledgement can conceal spend. Reconcile 'submitting' as well
+// as confirmed placements, including older bookings with only a global state.
+function bookedChannels(c:Snap){
+  return bookingChannels(c).filter(ch=>c.get('status')==='submitted'||c.get(ch+'State'));
+}
+
+async function stopBooked(c:Snap,switchAd:SwitchAd){
+  const booked=bookedChannels(c);
+  const results=await Promise.allSettled(booked.map(async channel=>{
+    if(c.get(channel+'State')==='stopped'){
+      // Another placement may still be blocking completion of this stop.
+      if(c.get('withdrawalWatchUntil')>Date.now())await switchAd(c,channel,false);
+      return;
     }
+    await switchAd(c,channel,false);
+    await c.ref.update({[channel+'State']:'stopped',[channel+'Error']:null,[channel+'ActivatingUntil']:del()});
+  }));
+  for(const result of results)if(result.status==='rejected')throw result.reason;
+  return booked.length;
+}
+
+// Only an actual withdrawal, version change or loss of eligibility triggers a
+// stop. A transient Firestore error must not be interpreted as a withdrawal.
+async function approved(c:Snap){
+  if(c.get('withdrawalPending')||c.get('fundingHolds')?.length)return false;
+  try{
+    if(c.get('published')===false)throw problem('Die beworbene Seite wurde zurückgezogen.');
+    await c.ref.firestore.runTransaction(tx=>checkedAdItems(tx,c),{readOnly:true});
+    return true;
+  }catch(error){
+    if(!['failed-precondition','not-found','permission-denied'].includes(String((error as {code?:string}).code))||
+        !bookedChannels(c).length)throw error;
+    return false;
   }
-  if(!activated){
-    await c.ref.update({status:'expired',published:false,adBooking:'attention',deliveryError:'Ohne bestätigte Anzeigenbuchung abgelaufen. Die Erstattung wird abgeglichen.'});
-    await expireOffer(c.ref);
-  }else{
-    const partial=c.get('status')!=='submitted';
-    await c.ref.update({status:'finished',published:false,adBooking:partial?'attention':'finished',
+}
+
+const withdrawal={withdrawalPending:true,published:false,adBooking:'attention'};
+
+function freezeBooking(c:Snap){
+  // An activation that the provider hasn't acknowledged can surface after an
+  // apparently successful stop. Keep checking those IDs for the booked window.
+  const uncertain=bookedChannels(c).some(k=>c.get(k+'State')==='submitting');
+  return {...withdrawal,...(uncertain&&{withdrawalWatchUntil:Math.max(c.get('end'),Date.now()+30000)})};
+}
+
+// The event handler can interrupt an active worker. Freeze the campaign first,
+// then include every channel claimed up to that write, even on a stale read.
+export async function continueBooking(c:Snap,switchAd:SwitchAd){
+  if(!['funded','submitted'].includes(c.get('status')))return false;
+  if(c.get('fundingHolds')?.length&&!bookedChannels(c).length&&!c.get('withdrawalPending'))return false;
+  if(await approved(c))return true;
+  if(!c.get('withdrawalPending'))await c.ref.firestore.runTransaction(async tx=>{
+    const latest=await tx.get(c.ref);
+    if(['funded','submitted'].includes(latest.get('status'))&&!latest.get('withdrawalPending'))tx.update(c.ref,freezeBooking(latest));
+  });
+  c=await c.ref.get();
+  if(!c.get('withdrawalPending'))return false;
+  await stopBooked(c,switchAd);
+  await c.ref.update({status:'finished',published:false,withdrawalPending:del(),adBooking:'attention',
+    deliveryError:'Ein gebuchtes Angebot ist nicht mehr verfügbar. Anzeigen gestoppt. Abrechnung prüfen.'});
+  return false;
+}
+
+// Read the actual sources in the same transaction that authorizes the POST.
+// A change while the provider was validating the creative invalidates the claim.
+export async function claimActivation(c:Snap,channel:BookingChannel){
+  return c.ref.firestore.runTransaction(async tx=>{
+    const current=await tx.get(c.ref);
+    if(!current.updateTime?.isEqual(c.updateTime!)||current.get('status')!=='funded'||current.get('withdrawalPending')||current.get('fundingHolds')?.length||
+        current.get('published')===false||current.get(channel+'ActivatingUntil')>Date.now()||Date.now()>=current.get('end'))
+      throw problem('Anzeigenauftrag hat sich geändert.');
+    await checkedAdItems(tx,current);
+    // The provider request has a 15 second timeout. Keep a recovery margin.
+    const until=Date.now()+30000;
+    tx.update(c.ref,{[channel+'State']:'submitting',[channel+'ActivatingUntil']:until});
+    return until;
+  });
+}
+
+export async function activateChannel(c:Snap,channel:BookingChannel,switchAd:SwitchAd){
+  let failure:unknown,accepted=false;
+  try{await switchAd(c,channel,true);accepted=true;}catch(error){failure=error;}
+  const late=await c.ref.firestore.runTransaction(async tx=>{
+    const current=await tx.get(c.ref);
+    if(!current.exists||!current.createTime?.isEqual(c.createTime!)||current.get(channel)!==c.get(channel))return null;
+    const ended=Date.now()>=current.get('end');
+    if((current.get('status')==='finished'||current.get('withdrawalPending')||ended)&&current.get(channel+'State')==='stopped'){
+      // The stop may already have finished (even the final scheduled check).
+      // Re-arm the durable watch before sending a corrective pause, including
+      // after a transport failure that hid an accepted activation.
+      tx.update(c.ref,{withdrawalWatchUntil:Math.max(current.get('end'),Date.now()+30000)});
+      return current;
+    }
+    const allowed=!ended&&current.get('status')==='funded'&&!current.get('withdrawalPending')&&!current.get('fundingHolds')?.length&&current.get('published')!==false;
+    if(accepted&&allowed)tx.update(c.ref,{[channel+'State']:'submitted',[channel+'Error']:null,
+      [channel+'ActivatingUntil']:del(),deliveryError:null});
+    // A timeout is not proof of rejection. Leave the claim in place until the
+    // provider confirms the transition or recovery can re-read the placement.
+    else if(accepted&&current.get(channel+'ActivatingUntil'))tx.update(c.ref,{[channel+'ActivatingUntil']:del()});
+    return null;
+  });
+  if(late){await switchAd(late,channel,false,true);return false;}
+  // This includes a lost HTTP response after the platform accepted the POST.
+  const latest=await c.ref.get();
+  if(Date.now()>=latest.get('end')){await finishWindow(latest,switchAd);return false;}
+  if(!await continueBooking(latest,switchAd))return false;
+  if(!accepted)throw failure;
+  return true;
+}
+
+export async function confirmSubmission(ref:Doc,automatic:boolean){
+  return ref.firestore.runTransaction(async tx=>{
+    const c=await tx.get(ref);
+    if(c.get('status')!=='funded'||c.get('withdrawalPending')||c.get('fundingHolds')?.length||c.get('published')===false||
+        !bookingChannels(c).every(k=>c.get(k+'State')==='submitted'))return false;
+    tx.update(ref,{status:'submitted',...(automatic&&{adBooking:'scheduled',deliveryError:null,updatedAt:stamp()})});
+    return true;
+  });
+}
+
+// Event handlers must never enter a path capable of activating an ad or wait
+// for the scheduled worker's lease. A failed stop is retried by Firestore.
+export async function stopIfWithdrawn(c:Snap,switchAd:SwitchAd){
+  if(!c.exists||!c.get('paid')||!['funded','submitted'].includes(c.get('status'))||
+      c.get('adBooking')==='test'||!bookedChannels(c).length)return;
+  const job=c.get('adMode')==='automatic'?adJobs().doc(c.id):null;
+  if(job&&(await job.get()).get('testOnly'))return;
+  if(!await continueBooking(c,switchAd)&&job){
+    // Wake the existing worker for rendition cleanup only.
+    await job.firestore.runTransaction(async tx=>{
+      const state=await tx.get(job);
+      if(state.exists&&!(state.get('leaseUntil')>Date.now()))tx.update(job,{nextAttemptAt:Date.now()});
+    });
+  }
+}
+
+// Native schedules otherwise sleep until launch or the end of the campaign.
+// Wake only withdrawn bookings, without bypassing a running provider job.
+export async function reviewAutomaticBooking(c:Snap,switchAd:SwitchAd){
+  if(c.get('adBooking')==='test'||!bookedChannels(c).length||await approved(c))return;
+  const job=adJobs().doc(c.id);
+  const wake=await c.ref.firestore.runTransaction(async tx=>{
+    const [latest,lock]=await tx.getAll(c.ref,job);
+    if(latest.get('adMode')!=='automatic'||!['funded','submitted'].includes(latest.get('status'))||
+        latest.get('adBooking')==='test'||lock.get('testOnly'))return 'skip';
+    if(!latest.get('withdrawalPending'))tx.update(c.ref,freezeBooking(latest));
+    if(lock.get('leaseUntil')>Date.now())return 'stop';
+    tx.set(job,{nextAttemptAt:Date.now()},{merge:true});
+    return 'wake';
+  });
+  if(wake==='wake')await runAdJob(job,switchAd);
+  if(wake==='stop')await continueBooking(await c.ref.get(),switchAd);
+}
+
+export async function finishWindow(c:Snap,switchAd:SwitchAd) {
+  // A scheduler snapshot can predate an activation claim made just before the
+  // deadline. Decide "never submitted" in the same transaction that expires
+  // the booking. Otherwise an active placement could be refunded and forgotten.
+  const closing=await c.ref.firestore.runTransaction(async tx=>{
+    const latest=await tx.get(c.ref);
+    if(!latest.createTime?.isEqual(c.createTime!)||!['funded','submitted'].includes(latest.get('status'))||
+      Date.now()<latest.get('end')||latest.get('adMode')!==c.get('adMode'))return null;
+    const booked=bookedChannels(latest);
+    // At normal expiry we may never get another activation callback. Persist
+    // the final check before the first pause can overwrite "submitting".
+    if(booked.some(k=>latest.get(k+'State')==='submitting')){
+      tx.update(c.ref,{withdrawalWatchUntil:Math.max(latest.get('withdrawalWatchUntil')||0,Date.now()+30000)});
+    }
+    if(booked.length||latest.get('withdrawalPending'))return latest;
+    tx.update(c.ref,{status:'expired',published:false,adBooking:'attention',
+      deliveryError:'Ohne bestätigte Anzeigenbuchung abgelaufen. Die Erstattung wird abgeglichen.'});
+    return 'refund';
+  });
+  if(!closing)return;
+  if(closing==='refund'){await expireOffer(c.ref);return;}
+  if(closing.get('withdrawalPending')){await continueBooking(closing,switchAd);return;}
+  await stopBooked(closing,switchAd);
+  await c.ref.firestore.runTransaction(async tx=>{
+    const latest=await tx.get(c.ref);
+    if(!latest.createTime?.isEqual(c.createTime!)||!['funded','submitted'].includes(latest.get('status'))||
+      latest.get('withdrawalPending')||!bookedChannels(latest).every(k=>latest.get(k+'State')==='stopped'))return;
+    const partial=latest.get('status')!=='submitted';
+    tx.update(c.ref,{status:'finished',published:false,adBooking:partial?'attention':'finished',
       deliveryError:partial?'Teilweise oder unbestätigte Schaltung. Plattformabrechnungen prüfen.':null});
-  }
+  });
 }
 
 async function processJob(job:Doc,lease:string,switchAd:SwitchAd):Promise<number|null>{
@@ -238,23 +407,12 @@ async function processJob(job:Doc,lease:string,switchAd:SwitchAd):Promise<number
     await ref.update({status:'finished',published:false,adBooking:'test'});return null;
   }
   if(c.get('adBooking')==='test' && jobState.get('clips'))return end;
+  if(!testOnly&&c.get('withdrawalPending')){await continueBooking(c,switchAd);return null;}
   if(Date.now()>=end){await finishWindow(c,switchAd);return null;}
+  if(c.get('fundingHolds')?.length&&!bookedChannels(c).length)return Math.min(Date.now()+minutes(5),end);
+  if(!testOnly&&bookedChannels(c).length&&!await continueBooking(c,switchAd))return null;
   if(c.get('status')==='submitted'){
-    if(Date.now()<c.get('start'))return c.get('start');
-    // Native scheduling was accepted before launch. Check that a medium or
-    // seller has not been withdrawn in the intervening days.
-    try{await ref.firestore.runTransaction(tx=>checkedAdItems(tx,c),{readOnly:true});}
-    catch(error){
-      if(!['failed-precondition','not-found','permission-denied'].includes(String((error as {code?:string}).code)))throw error;
-      for(const channel of bookingChannels(c)){
-        await switchAd(c,channel,false);
-        await ref.update({[channel+'State']:'stopped'});
-      }
-      await ref.update({status:'finished',published:false,adBooking:'attention',
-        deliveryError:'Ein gebuchtes Angebot ist zum Start nicht mehr verfügbar. Anzeigen gestoppt. Abrechnung prüfen.'});
-      return null;
-    }
-    return end;
+    return Date.now()<c.get('start')?c.get('start'):end;
   }
   const live=await verifyFunding(c);
   if(!live||testOnly){
@@ -266,15 +424,14 @@ async function processJob(job:Doc,lease:string,switchAd:SwitchAd):Promise<number
     await supply(c,job,lease,await prepareClips(c,job,lease));
     c=await ref.get();
   }
-  await ref.firestore.runTransaction(tx=>checkedAdItems(tx,c),{readOnly:true});
   for(const channel of bookingChannels(c)){
     c=await ref.get();
     if(Date.now()>=end)throw problem('Die Kampagnenlaufzeit ist beendet.');
     if(c.get(channel+'State')==='submitted')continue;
-    await switchAd(c,channel,true);
-    await ref.update({[channel+'State']:'submitted',[channel+'Error']:null});
+    if(!await continueBooking(c,switchAd))return null;
+    if(!await activateChannel(c,channel,switchAd))return null;
   }
-  await ref.update({status:'submitted',adBooking:'scheduled',deliveryError:null,updatedAt:stamp()});
+  if(!await confirmSubmission(ref,true))return Date.now();
   return Date.now()<c.get('start')?c.get('start'):end;
 }
 
@@ -307,7 +464,12 @@ export async function runAdJob(job:Doc,switchAd:SwitchAd){
   await job.firestore.runTransaction(async tx=>{
     const current=await tx.get(job);
     if(current.get('lease')!==lease)return;
-    if(failure)tx.update(campaigns().doc(job.id),{adBooking:'attention',deliveryError:failure});
-    tx.update(job,{nextAttemptAt:next??del(),lease:del(),leaseUntil:del(),checkedAt:stamp()});
+    const campaign=campaigns().doc(job.id);
+    const latest=await tx.get(campaign);
+    const withdrawn=latest.get('withdrawalPending')||next!==null&&latest.get('status')==='finished'&&current.get('renditionsStored');
+    if(!withdrawn&&latest.get('status')==='funded'&&latest.get('fundingHolds')?.length&&latest.get('end')>Date.now())
+      next=Math.min(Date.now()+minutes(5),latest.get('end'));
+    if(failure&&latest.get('status')!=='finished')tx.update(campaign,{adBooking:'attention',deliveryError:failure});
+    tx.update(job,{nextAttemptAt:withdrawn?Date.now():next??del(),lease:del(),leaseUntil:del(),checkedAt:stamp()});
   });
 }

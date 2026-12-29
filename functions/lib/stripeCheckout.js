@@ -93,7 +93,10 @@ async function settleCreditsShopSession(session) {
     const transactions = user.collection('transactions');
     const receipt = transactions.doc(session.id);
     await (0, mediaPricing_1.runMediaTransaction)(user.firestore, async (tx) => {
-        const existing = await tx.get(receipt);
+        var _a;
+        const adjustment = transactions.doc('adj_refund_' + session.id);
+        const refundReview = user.firestore.collection('creditBookingReviews').doc(adjustment.id);
+        const [existing, refund] = await tx.getAll(receipt, refundReview);
         if (existing.exists) {
             if (existing.get('type') !== 'credit_purchase' || existing.get('stripeSessionId') !== session.id) {
                 throw new https_1.HttpsError('failed-precondition', 'Buchungs-ID bereits belegt');
@@ -124,6 +127,13 @@ async function settleCreditsShopSession(session) {
                     reason: 'account_unavailable', createdAt: admin.firestore.FieldValue.serverTimestamp() });
             return;
         }
+        const earlyRefund = refund.exists && refund.get('reason') === 'refund_before_booking';
+        const intent = typeof session.payment_intent === 'string' ? session.payment_intent : (_a = session.payment_intent) === null || _a === void 0 ? void 0 : _a.id;
+        if (refund.exists && (!earlyRefund || refund.get('userId') !== user.id || refund.get('stripeSessionId') !== session.id ||
+            !intent || refund.get('paymentIntent') !== intent || !refund.get('chargeId') ||
+            refund.get('amount') !== quote.amount || refund.get('currency') !== quote.currency)) {
+            throw new https_1.HttpsError('failed-precondition', 'Package refund does not match the order');
+        }
         if (md.orderId) {
             if (!/^[A-Za-z0-9]{20}$/.test(md.orderId))
                 throw new https_1.HttpsError('failed-precondition', 'Invalid package order');
@@ -143,10 +153,19 @@ async function settleCreditsShopSession(session) {
         const number = 'D-' + (0, mediaPricing_1.mediaKey)([session.id]).slice(0, 24);
         const credited = centUnit ? quote.credits : quote.credits * 10;
         const basis = (0, invoiceBasis_1.invoiceBasis)({ ...quote, credits: credited, type: 'credit_purchase' }, number, Date.now(), user.id, profile);
-        tx.update(user, (0, centWallet_1.walletChanges)(profile, { credits: credited, creditsPurchased: credited }));
+        const stamp = admin.firestore.FieldValue.serverTimestamp();
+        if (earlyRefund) {
+            // Preserve the invoice and its reversal without any spendable interval.
+            tx.create(adjustment, { userId: user.id, stripeSessionId: session.id, chargeId: refund.get('chargeId'), createdAt: stamp,
+                type: 'wallet_adjustment', action: 'package_refund', status: 'refunded', credits: -credited, creditUnit: 'cent' });
+            tx.update(refundReview, { resolvedAt: stamp });
+        }
+        else
+            tx.update(user, (0, centWallet_1.walletChanges)(profile, { credits: credited, creditsPurchased: credited }));
         tx.create(receipt, { userId: user.id, type: 'credit_purchase', ...quote, ...(centUnit && { creditUnit: 'cent' }),
-            stripeSessionId: session.id, paymentIntent: session.payment_intent, status: 'completed',
-            invoiceNumber: number, invoiceBasis: basis, priceIncludesVat: true, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+            stripeSessionId: session.id, paymentIntent: intent !== null && intent !== void 0 ? intent : null, status: 'completed',
+            ...(earlyRefund && { packageRefundStatus: 'refunded', refundAdjustment: adjustment.id, refundedAt: stamp }),
+            invoiceNumber: number, invoiceBasis: basis, priceIncludesVat: true, createdAt: stamp });
     });
 }
 async function startCreditsPackage(stripe, uid, data) {

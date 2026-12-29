@@ -40,6 +40,7 @@ exports.circleAction = void 0;
 exports.fanPostAccess = fanPostAccess;
 exports.circleCreative = circleCreative;
 exports.checkedCircle = checkedCircle;
+exports.availableCircleChat = availableCircleChat;
 exports.chatMembership = chatMembership;
 exports.requireCircleChat = requireCircleChat;
 exports.ghostOffer = ghostOffer;
@@ -95,7 +96,7 @@ function checkLegacyAudio(posts, draft, live) {
     }
 }
 async function source(tx, avatar, post) {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     const doc = await tx.get(avatar.ref.collection(mediaPricing_1.mediaFolders[post.type]).doc(post.documentId));
     if (!doc.exists)
         throw changed();
@@ -111,9 +112,9 @@ async function source(tx, avatar, post) {
         if (!await (0, mediaMusicLicense_1.permitsMusicSample)(offer, generation))
             throw changed();
     }
-    const version = (0, mediaPricing_1.mediaKey)([offer.key, offer.mediaUrl, String(offer.sourceCreatedAt.seconds),
+    const version = (0, mediaPricing_1.mediaKey)([offer.key, (_b = offer.sourceIdentityUrl) !== null && _b !== void 0 ? _b : offer.mediaUrl, String(offer.sourceCreatedAt.seconds),
         String(offer.sourceCreatedAt.nanoseconds), generation !== null && generation !== void 0 ? generation : '', doc.get('rightsReceipt')]);
-    const cover = (_d = (_b = (0, mediaTimeline_1.separatePreviewUrl)(offer.thumbUrl, offer.mediaUrl)) !== null && _b !== void 0 ? _b : (_c = (0, mediaTimeline_2.timelineCoverImages)(doc.get('coverImages'), offer.mediaUrl, true)[0]) === null || _c === void 0 ? void 0 : _c.thumbUrl) !== null && _d !== void 0 ? _d : null;
+    const cover = (_e = (_c = (0, mediaTimeline_1.separatePreviewUrl)(offer.thumbUrl, offer.mediaUrl)) !== null && _c !== void 0 ? _c : (_d = (0, mediaTimeline_2.timelineCoverImages)(doc.get('coverImages'), offer.mediaUrl, true)[0]) === null || _d === void 0 ? void 0 : _d.thumbUrl) !== null && _e !== void 0 ? _e : null;
     return { offer, version, generation, cover };
 }
 async function postCover(media) {
@@ -250,8 +251,12 @@ async function fanListing(tx, avatar, circle, member, knownCovers) {
             const media = await source(tx, avatar, posts[p.index]);
             if (media.version !== p.version)
                 return null;
-            const cached = Array.isArray(knownCovers) && knownCovers.length <= 5 && knownCovers.includes(p.version);
-            return { ...p, count: (_a = counts[i].get('count')) !== null && _a !== void 0 ? _a : 0, cover: cached ? null : await postCover(media) };
+            // The source identity survives link rotation. Its displayed cover does not.
+            const generated = !media.cover && (media.offer.mediaType === 'image' || media.offer.mediaType === 'video');
+            const link = generated ? null : await postCover(media);
+            const coverVersion = (0, mediaPricing_1.mediaKey)([p.version, generated ? 'frame' : 'link', link !== null && link !== void 0 ? link : '']);
+            const cached = Array.isArray(knownCovers) && knownCovers.length <= 5 && knownCovers.includes(coverVersion);
+            return { ...p, coverVersion, count: (_a = counts[i].get('count')) !== null && _a !== void 0 ? _a : 0, cover: cached ? null : generated ? await postCover(media) : link };
         }
         catch (error) {
             if (Number(error.code) === 404 || error instanceof https_1.HttpsError && ['failed-precondition', 'permission-denied', 'not-found'].includes(error.code))
@@ -275,18 +280,35 @@ async function fanPostAccess(tx, avatar, uid, circleId, index, revision) {
         throw changed();
     return posts[i];
 }
+// A participant must be able to advance through every post of this exact
+// publication. Return the first source for the creative without reading it twice.
+async function playablePublication(tx, avatar, circle, revision) {
+    const posts = checkedCircle(avatar, circle, revision);
+    if (!(0, mediaPricing_1.validMediaId)(revision) || !Array.isArray(posts) || !posts.length || posts.length > 5 ||
+        posts.some(p => !p || !(0, mediaPricing_1.validMediaId)(p.documentId) || !['video', 'audio', 'image', 'document'].includes(p.type)))
+        throw changed();
+    const sources = await Promise.all(posts.map(async (post) => {
+        const current = await source(tx, avatar, post);
+        if (current.version !== post.version || !current.generation || !(0, mediaMoment_1.sourcePath)(current.offer, current.offer.mediaUrl))
+            throw changed();
+        return current;
+    })).catch(error => {
+        if (Number(error === null || error === void 0 ? void 0 : error.code) === 404)
+            throw changed();
+        throw error;
+    });
+    return { posts, media: sources[0] };
+}
 async function circleCreative(tx, avatar, id, uid, revision, knownCover) {
-    var _a, _b;
+    var _a;
     if (!(0, mediaPricing_1.validMediaId)(id) || !(0, avatarPublication_1.isLiveAvatar)(avatar) || avatar.get('userId') !== uid)
         throw denied();
     const circle = await tx.get(avatar.ref.collection('circles').doc(id));
-    const posts = checkedCircle(avatar, circle, revision !== null && revision !== void 0 ? revision : circle.get('revision'));
-    const first = posts[0], media = await source(tx, avatar, first);
-    if (media.version !== first.version)
-        throw changed();
-    const cover = (_b = (_a = media.cover) !== null && _a !== void 0 ? _a : knownCover) !== null && _b !== void 0 ? _b : await postCover(media);
+    const { posts, media } = await playablePublication(tx, avatar, circle, revision !== null && revision !== void 0 ? revision : circle.get('revision'));
+    const cover = (_a = media.cover) !== null && _a !== void 0 ? _a : ((knownCover === null || knownCover === void 0 ? void 0 : knownCover.startsWith('data:image/jpeg;base64,')) ? knownCover : await postCover(media));
     return { circle: { avatarId: avatar.id, id, title: circle.get('title'), revision: circle.get('revision') },
-        cover, name: circle.get('title'), artist: String(avatar.get('displayName') || avatar.get('name') || ''), version: first.version };
+        postTitles: posts.map(p => p.title),
+        cover, name: circle.get('title'), artist: String(avatar.get('displayName') || avatar.get('name') || ''), version: media.version };
 }
 function checkedCircle(avatar, circle, revision) {
     if (!avatar.exists || avatar.get('deleting') || !(0, mediaPricing_1.validMediaId)(avatar.get('userId')) ||
@@ -295,6 +317,33 @@ function checkedCircle(avatar, circle, revision) {
     if (circle.get('revision') !== revision)
         throw changed();
     return circle.get('posts');
+}
+// A sponsor needs at least one path a new participant can complete, even
+// when an older Circle still says active after losing a media source.
+async function availableCircleChat(tx, avatar) {
+    if (!(0, avatarPublication_1.isLiveAvatar)(avatar))
+        return false;
+    const query = avatar.ref.collection('circles').where('active', '==', true).orderBy(firestore_1.FieldPath.documentId());
+    let page = await tx.get(query.limit(10));
+    for (;;) {
+        for (const circle of page.docs) {
+            const revision = circle.get('revision');
+            if (!(0, mediaPricing_1.validMediaId)(revision) || circle.get('ownerId') !== avatar.get('userId'))
+                continue;
+            try {
+                await playablePublication(tx, avatar, circle, revision);
+                return true;
+            }
+            catch (error) {
+                if (Number(error.code) !== 404 && !(error instanceof https_1.HttpsError &&
+                    ['failed-precondition', 'permission-denied', 'not-found'].includes(error.code)))
+                    throw error;
+            }
+        }
+        if (page.size < 10)
+            return false;
+        page = await tx.get(query.startAfter(page.docs[9]).limit(10));
+    }
 }
 async function chatMembership(tx, avatar, uid, id, revision) {
     if (!(0, mediaPricing_1.validMediaId)(id))

@@ -621,6 +621,13 @@ function loadFeedModules(base) {
 }
 
 function start(binding, saved, coldHome = false, coldExplore = false) {
+  // Match publicAvatarDirectory.profileGroup and Dart's UTF-16 hash. Only
+  // a direct visit has a closed set of rows. Feeds can change their order.
+  let directGroup = null, directSeen;
+  if (target && !memberHome) {
+    directGroup = 0;
+    for (let i=0; i<target.length; i++) directGroup = (31*directGroup + target.charCodeAt(i)) & 255;
+  }
   // Only servers advertising this check support atomic public row + revision reads.
   // The check replaces the REST probe and covers legacy direct owner updates.
   function checkpointPage() {
@@ -687,6 +694,7 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
   if (earlyKey) earlyClip = lookupClip(earlyKey,restorePrefix(candidate));
   restore = saved;
   function confirmed(next, changedRows, verifiedRows) {
+    directSeen = next;
     retryDelay = 300;
     finishRevisionCheck(true);
     if (!changedRows && version && next === revision) {
@@ -856,15 +864,29 @@ function start(binding, saved, coldHome = false, coldExplore = false) {
       scheduleCheck();
       return;
     }
+    const data = snapshot.data();
+    const stamp = data?.revision;
+    const next = stamp ? stamp.seconds + ':' + stamp.nanoseconds : null;
+    // Keep the authorized media edition stable and advance only the live
+    // cursor. Never bypass a pending checkpoint or a reconnect check.
+    if (directGroup !== null && !revisionCheck && version && revision && directSeen && next) {
+      const {previousRevision:before,profileRevision:scope,profileGroup:group} = data;
+      if (next === directSeen ||
+          Number.isInteger(group) && group >= 0 && group <= 255 && group !== directGroup &&
+          Number.isInteger(stamp.seconds) && Number.isInteger(stamp.nanoseconds) &&
+          scope?.seconds === stamp.seconds && scope?.nanoseconds === stamp.nanoseconds &&
+          before && before.seconds + ':' + before.nanoseconds === directSeen &&
+          (before.seconds < stamp.seconds || before.seconds === stamp.seconds && before.nanoseconds < stamp.nanoseconds)) {
+        directSeen = next;
+        return;
+      }
+    }
     if (revisionCheck && checkpointPage()) {
-      const stamp = snapshot.data()?.revision;
-      const next = stamp ? stamp.seconds + ':' + stamp.nanoseconds : null;
       if (next === (version ? revision : saved?.revision)) return;
     }
     checkUntilLive = () => { if (checkpointPage()) scheduleCheck(0); };
     cancelProbe();
-    const stamp = snapshot.data()?.revision;
-    confirmed(stamp ? stamp.seconds + ':' + stamp.nanoseconds : null);
+    confirmed(next);
   }
   let stopped = false, unsubscribe, moduleTimer;
   stopWatch = () => {

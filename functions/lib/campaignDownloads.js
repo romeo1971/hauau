@@ -44,6 +44,9 @@ const chunkSize = 1024 * 1024;
 const invalid = () => new functions.https.HttpsError('permission-denied', 'Download für dieses Konto nicht verfügbar.');
 async function campaignFile(uid, data, reserveTdm) {
     var _a, _b, _c, _d, _e;
+    const erasure = admin.firestore().doc('accountErasures/' + uid);
+    if ((await erasure.get()).exists)
+        throw invalid();
     if (data.action === 'resolve')
         return { page: await (0, libraryDelivery_1.resolveLibraryFile)(uid, data) };
     if (!/^[a-f0-9]{64}$/.test(data.order) || !Number.isSafeInteger(data.index) || data.index < 0)
@@ -77,7 +80,7 @@ async function campaignFile(uid, data, reserveTdm) {
             line = { mediaName: source.name, musicLicense: source.musicLicense };
         }
         else {
-            if (data.index !== 0 || single.userId !== uid || single.fulfilled !== true || single.staged !== true ||
+            if (data.index !== 0 || single.userId !== uid || single.buyerAccessRevoked || single.fulfilled !== true || single.staged !== true ||
                 single.managed !== true || !single.musicLicense || single.duplicate || single.settlementReview || single.musicRefundState ||
                 typeof single.sessionId !== 'string' || !single.sessionId.startsWith('cs_'))
                 throw invalid();
@@ -90,6 +93,21 @@ async function campaignFile(uid, data, reserveTdm) {
             licenseCountry = single.licenseCountry;
             licensePaidAt = single.licensePaidAt;
             line = { stage: order.id, mediaName: single.mediaName, musicLicense: single.musicLicense };
+        }
+    }
+    async function checkAccess(tx) {
+        if ((await tx.get(erasure)).exists)
+            throw invalid();
+        if (stored.exists)
+            checkClaim(await tx.get(order));
+        else if (source) {
+            if (await (0, libraryDelivery_1.libraryRevoked)(tx, uid, source))
+                throw invalid();
+        }
+        else {
+            const current = await tx.get(order);
+            if (current.get('buyerAccessRevoked') || current.get('sessionId') !== saleId || current.get('userId') !== uid)
+                throw invalid();
         }
     }
     const license = !source && ((_d = line.musicLicense) === null || _d === void 0 ? void 0 : _d.schema) === 'society-download-v1'
@@ -107,17 +125,20 @@ async function campaignFile(uid, data, reserveTdm) {
             throw invalid();
         return db.runTransaction(async (tx) => {
             var _a, _b, _c;
-            if (stored.exists)
-                checkClaim(await tx.get(order));
+            await checkAccess(tx);
             const previous = (await tx.get(delivery)).data();
             const count = (_b = (_a = previous === null || previous === void 0 ? void 0 : previous.count) !== null && _a !== void 0 ? _a : source === null || source === void 0 ? void 0 : source.priorCount) !== null && _b !== void 0 ? _b : 0;
             if (previous && previous.generation !== generation && !source)
                 throw invalid();
-            if (count >= ((_c = source === null || source === void 0 ? void 0 : source.maxDownloads) !== null && _c !== void 0 ? _c : 5))
+            const limit = (_c = source === null || source === void 0 ? void 0 : source.maxDownloads) !== null && _c !== void 0 ? _c : 5;
+            if (count >= limit)
                 throw new functions.https.HttpsError('resource-exhausted', 'Downloadlimit erreicht.');
             const attempt = (0, crypto_1.randomUUID)();
-            tx.set(delivery, { uid, count, attempt, generation, size, next: 0, expires: Date.now() + 3600000, completed: false });
-            return { attempt, size, chunkSize, name: line.mediaName, mime: String(meta.contentType || 'application/octet-stream') };
+            // Keep the key for the final permitted delivery on the server. An
+            // interrupted client can recover it only by confirming this receipt.
+            const recovery = count + 1 === limit ? { recoveryKey: (0, crypto_1.randomBytes)(32).toString('base64') } : {};
+            tx.set(delivery, { uid, count, attempt, generation, size, next: 0, expires: Date.now() + 3600000, completed: false, ...recovery });
+            return { attempt, size, chunkSize, name: line.mediaName, mime: String(meta.contentType || 'application/octet-stream'), ...recovery };
         });
     }
     const assertActive = (d) => {
@@ -129,11 +150,17 @@ async function campaignFile(uid, data, reserveTdm) {
         if (typeof data.attempt !== 'string' || !/^[a-f0-9-]{36}$/.test(data.attempt))
             throw invalid();
         const completed = delivery.collection('receipts').doc(data.attempt);
-        const existing = await completed.get();
-        if (existing.exists) {
-            if (existing.get('uid') !== uid || existing.get('crc32c') !== data.crc32c)
+        const acknowledge = (receipt) => {
+            if (receipt.get('uid') !== uid || receipt.get('crc32c') !== data.crc32c)
                 throw invalid();
-            return { ok: true };
+            const recoveryKey = receipt.get('recoveryKey');
+            return { ok: true, ...(recoveryKey && { recoveryKey }) };
+        };
+        if ((await completed.get()).exists) {
+            return db.runTransaction(async (tx) => {
+                await checkAccess(tx);
+                return acknowledge(await tx.get(completed));
+            }, { readOnly: true });
         }
         const d = assertActive((await delivery.get()).data());
         const [meta] = await file.getMetadata();
@@ -141,14 +168,10 @@ async function campaignFile(uid, data, reserveTdm) {
             throw invalid();
         return db.runTransaction(async (tx) => {
             var _a, _b;
-            if (stored.exists)
-                checkClaim(await tx.get(order));
+            await checkAccess(tx);
             const receipt = await tx.get(completed);
-            if (receipt.exists) {
-                if (receipt.get('uid') !== uid || receipt.get('crc32c') !== data.crc32c)
-                    throw invalid();
-                return { ok: true };
-            }
+            if (receipt.exists)
+                return acknowledge(receipt);
             const state = assertActive((await tx.get(delivery)).data());
             if (state.next !== state.size)
                 throw invalid();
@@ -160,13 +183,13 @@ async function campaignFile(uid, data, reserveTdm) {
                 tx.update(delivery, { completed: true, count: state.count + 1 });
                 tx.create(completed, { uid, order: order.id, index: data.index, saleId, momentId, name: line.mediaName,
                     path: file.name, bytes: state.size, generation: state.generation, basis: (_b = source === null || source === void 0 ? void 0 : source.basis) !== null && _b !== void 0 ? _b : 'checkout_original',
-                    crc32c: meta.crc32c, ...(meta.md5Hash && { md5Hash: meta.md5Hash }), receivedAt: admin.firestore.FieldValue.serverTimestamp() });
+                    crc32c: meta.crc32c, ...(state.recoveryKey && { recoveryKey: state.recoveryKey }), ...(meta.md5Hash && { md5Hash: meta.md5Hash }), receivedAt: admin.firestore.FieldValue.serverTimestamp() });
                 if (exists.exists)
                     tx.update(moment, { downloadCount: state.count + 1 });
                 if (receipt === null || receipt === void 0 ? void 0 : receipt.exists)
                     tx.update(receipt.ref, { downloadCount: state.count + 1 });
             }
-            return { ok: true };
+            return { ok: true, ...(state.recoveryKey && { recoveryKey: state.recoveryKey }) };
         });
     }
     const d = assertActive((await delivery.get()).data());
@@ -179,8 +202,7 @@ async function campaignFile(uid, data, reserveTdm) {
     if (bytes.length !== end - offset)
         throw Error('Unvollständiger Download.');
     await db.runTransaction(async (tx) => {
-        if (stored.exists)
-            checkClaim(await tx.get(order));
+        await checkAccess(tx);
         const state = assertActive((await tx.get(delivery)).data());
         if (state.completed || state.next !== offset && state.next !== end)
             throw invalid();

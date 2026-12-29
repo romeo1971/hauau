@@ -5,9 +5,10 @@ import {earnedBalance, mediaCommission, postSellerFunds} from './marketWallet';
 import {walletAmount, walletChanges} from './centWallet';
 import {ownsStripeSession} from './stripeEnvironment';
 import {connectTransferRef} from './mediaConnectSettlement';
-import {syncSignedMusicRefund} from './mediaDuplicatePayment';
+import {syncDuplicateRefund,syncSignedMusicRefund} from './mediaDuplicatePayment';
 import {reconcileDirectCharge} from './mediaDirectAdjustments';
 import {platformCartAdjustment} from './mediaPlatformCartAdjustments';
+import {reviewInvoiceAdjustment,reviewPackageDispute,reviewYearAdjustment} from './billingAdjustmentReviews';
 
 const idOf = (value: string | {id:string} | null) => typeof value === 'string' ? value : value?.id;
 
@@ -32,7 +33,7 @@ async function splitEuroMovement(route:FirebaseFirestore.DocumentReference,row:S
 }
 
 async function applyMovements(route: FirebaseFirestore.DocumentReference,
-    amounts: Stripe.BalanceTransaction[], refund: boolean) {
+    amounts: Stripe.BalanceTransaction[], refund: boolean, confirmedGhostRefund=0) {
   const settlement=(await route.get()).data();
   const parts=settlement?.cartLines as {id:string;weight:number}[]|undefined;
   if(parts?.length){
@@ -62,6 +63,10 @@ async function applyMovements(route: FirebaseFirestore.DocumentReference,
     const [account, ...prior] = await tx.getAll(seller, ...movements);
     if (!account.exists) throw Error('Seller account unavailable');
     const fresh = unique.filter((_, i) => !prior[i].exists);
+    // A succeeded update can arrive after the provisional balance movement, or
+    // after an earlier partial refund. Never grant a new copy after full refund.
+    if (original.notBefore && confirmedGhostRefund>0 && confirmedGhostRefund===original.gross &&
+        original.buyerAccessRevoked!==true) tx.update(route,{buyerAccessRevoked:true});
     if (!fresh.length) return;
     const connect=original.payoutMethod==='stripe_connect';
     let grossChange = original.grossChange, refundFee = original.refundFee;
@@ -106,8 +111,22 @@ async function applyRefund(stripe: Stripe, route: FirebaseFirestore.DocumentRefe
     typeof row === 'object' && row !== null);
   if (refund.status === 'succeeded' && !refund.balance_transaction) throw Error('Refund settlement pending');
   if (refund.status === 'failed' && refund.balance_transaction && !refund.failure_balance_transaction) throw Error('Refund reversal pending');
-  if((await route.get()).get('platformBasket'))await platformCartAdjustment(route,refund,amounts);
-  else await applyMovements(route, amounts, true);
+  const sale=await route.get();
+  if(sale.get('platformBasket'))return platformCartAdjustment(route,refund,amounts);
+  let confirmed=0;
+  if(sale.get('notBefore') && refund.status==='succeeded' && !sale.get('buyerAccessRevoked')){
+    if (!amounts.length) throw Error('GHOST balance movement pending');
+    const seen=new Set<string>();
+    for await(const part of stripe.refunds.list({charge:route.id,limit:100})){
+      if(part.status!=='succeeded'||seen.has(part.id))continue;
+      if(idOf(part.charge)!==route.id || part.currency!=='eur' || !Number.isSafeInteger(part.amount) || part.amount<=0)
+        throw Error('GHOST refund mismatch');
+      confirmed+=part.amount;
+      seen.add(part.id);
+    }
+    if(!seen.has(id) || confirmed>sale.get('gross'))throw Error('GHOST refund total pending');
+  }
+  await applyMovements(route, amounts, true,confirmed);
 }
 
 async function applyDispute(stripe: Stripe, route: FirebaseFirestore.DocumentReference, id: string) {
@@ -117,10 +136,8 @@ async function applyDispute(stripe: Stripe, route: FirebaseFirestore.DocumentRef
   else await applyMovements(route, dispute.balance_transactions, false);
 }
 
-/** Both supported signed webhook endpoints share the same immutable movement IDs.
- * A reversal may arrive before its checkout webhook, in which case Stripe retries. */
-// Both signed webhooks can see the same refund. Keep the original invoice and
-// record one compensating entry per fully refunded package, in its booked unit.
+// Both signed webhooks can see the same refund. Reading the same receipt and
+// refund record as checkout serializes a refund that arrives before booking.
 export async function reconcilePackageRefund(session: Stripe.Checkout.Session, charge: Stripe.Charge) {
   const md = session.metadata;
   if (md?.type !== 'credits_purchase' || session.mode !== 'payment' ||
@@ -133,20 +150,29 @@ export async function reconcilePackageRefund(session: Stripe.Checkout.Session, c
   const transactions = user.collection('transactions');
   const adjustment = transactions.doc('adj_refund_' + session.id);
   const review = db.collection('creditBookingReviews').doc(adjustment.id);
-  await db.runTransaction(async tx => {
+  const awaiting = await db.runTransaction(async tx => {
     const [receipt, prior, pending, profile] = await tx.getAll(transactions.doc(session.id), adjustment, review, user);
     if (prior.exists) {
       if (prior.get('type') !== 'wallet_adjustment' || prior.get('action') !== 'package_refund' ||
           prior.get('userId') !== user.id || prior.get('stripeSessionId') !== session.id ||
           prior.get('chargeId') !== charge.id) throw Error('Package adjustment mismatch');
-      return;
+      return false;
     }
-    if (pending.exists) return;
-    if (!receipt.exists && ['2','3'].includes(md.bookingVersion)) throw Error('Awaiting package booking');
-    const cents = receipt.get('credits') * (receipt.get('creditUnit') === 'cent' ? 1 : 10);
-    const data = profile.data();
+    if (pending.exists && pending.get('reason')!=='refund_before_booking') return false;
     const stamp = admin.firestore.FieldValue.serverTimestamp();
     const audit = {userId:user.id, stripeSessionId:session.id, chargeId:charge.id, createdAt:stamp};
+    const intent=idOf(charge.payment_intent);
+    if (pending.exists && (pending.get('userId')!==user.id || pending.get('stripeSessionId')!==session.id ||
+        pending.get('chargeId')!==charge.id || pending.get('paymentIntent')!==intent ||
+        pending.get('amount')!==charge.amount || pending.get('currency')!==charge.currency))
+      throw Error('Package refund binding mismatch');
+    if (!receipt.exists && ['2','3'].includes(md.bookingVersion)) {
+      if (!pending.exists) tx.create(review,{...audit,sessionId:session.id,paymentIntent:intent,
+        amount:charge.amount,currency:charge.currency,reason:'refund_before_booking'});
+      return true;
+    }
+    const cents = receipt.get('credits') * (receipt.get('creditUnit') === 'cent' ? 1 : 10);
+    const data = profile.data();
     const matches = receipt.exists && receipt.get('type') === 'credit_purchase' &&
       receipt.get('userId') === user.id && receipt.get('stripeSessionId') === session.id &&
       receipt.get('status') === 'completed' && receipt.get('paymentIntent') &&
@@ -156,16 +182,26 @@ export async function reconcilePackageRefund(session: Stripe.Checkout.Session, c
     if (!matches || !data || walletAmount(data) - earnedBalance(data) < cents ||
         walletAmount(data,'creditsPurchased') < cents) {
       // No automatic debit of seller earnings or an ambiguous historical wallet.
-      tx.create(review, {...audit, sessionId:session.id, reason:matches ? 'refund_balance_review' : 'refund_receipt_review'});
+      const reason=matches ? 'refund_balance_review' : 'refund_receipt_review';
+      if (pending.exists) tx.update(review,{reason});
+      else tx.create(review, {...audit, sessionId:session.id, reason});
       if (receipt.get('type') === 'credit_purchase' && receipt.get('stripeSessionId') === session.id &&
           receipt.get('status') === 'completed') tx.update(receipt.ref,{packageRefundStatus:'refund_review'});
-      return;
+      return false;
     }
     tx.update(user, walletChanges(data, {credits:-cents, creditsPurchased:-cents}));
     tx.create(adjustment, {...audit, type:'wallet_adjustment', action:'package_refund',
       status:'refunded', credits:-cents, creditUnit:'cent'});
     tx.update(receipt.ref, {packageRefundStatus:'refunded', refundAdjustment:adjustment.id, refundedAt:stamp});
+    if (pending.exists) tx.update(review,{resolvedAt:stamp});
+    return false;
   });
+  if (awaiting) {
+    // The marker is already committed. A concurrent browser return observes it
+    // even if this worker stops here and Stripe never repeats the refund.
+    if (session.status!=='complete' || session.payment_status!=='paid') throw Error('Awaiting package booking');
+    await (await import('./stripeCheckout')).settleCreditsShopSession(session);
+  }
 }
 
 export async function reconcileSaleEvent(event: Stripe.Event, stripe: Stripe) {
@@ -204,9 +240,26 @@ export async function reconcileSaleEvent(event: Stripe.Event, stripe: Stripe) {
   if(object.object==='application_fee'||object.object==='fee_refund')return;
   if(stored.exists&&account)return;
   if (!stored.exists) {
-    const intent = 'payment_intent' in object ? idOf(object.payment_intent as string | {id:string} | null) : undefined;
+    const intent = ('payment_intent' in object ? idOf(object.payment_intent as string | {id:string} | null) : undefined)
+      ?? (!account ? idOf((await stripe.charges.retrieve(charge)).payment_intent) : undefined);
     if (!intent) return;
     const session = (await stripe.checkout.sessions.list({payment_intent:intent, limit:1},account?{stripeAccount:account}:undefined)).data[0];
+    if (!account && session?.metadata?.type==='hauau_promotion') {
+      await (await import('./campaignPayments')).reconcilePromotionEvent(event,stripe,session,charge);
+      return;
+    }
+    if (!account && (!session || session.mode==='subscription')) {
+      await reviewInvoiceAdjustment(stripe,event,intent,charge);
+      return;
+    }
+    if (!account && session?.metadata?.type==='storage_subscription' && session.metadata.plan==='year') {
+      if (await ownsStripeSession(session,stripe)) await reviewYearAdjustment(stripe,event,session,charge);
+      return;
+    }
+    if (!account && session?.metadata?.type==='credits_purchase' && object.object==='dispute') {
+      if (await ownsStripeSession(session,stripe)) await reviewPackageDispute(stripe,event,session,charge);
+      return;
+    }
     if (!account && session?.metadata?.type === 'credits_purchase' &&
         (event.type === 'charge.refunded' || object.object === 'refund' && object.status === 'succeeded')) {
       if (await ownsStripeSession(session,stripe)) {
@@ -234,7 +287,12 @@ export async function reconcileSaleEvent(event: Stripe.Event, stripe: Stripe) {
       if(order.exists&&order.get('state')==='pending')throw Error('Awaiting GHOST settlement');
       return;
     }
-    if (session?.metadata?.type !== 'media_purchase' || !orderKey) return;
+    if (session?.metadata?.type !== 'media_purchase') return;
+    if (object.object==='refund' && object.metadata?.mediaSessionId===session.id) {
+      await syncDuplicateRefund(stripe,session,object,account);
+      return;
+    }
+    if (!orderKey) return;
     const order = await db.collection('mediaCheckoutOrders').doc(orderKey).get();
     if (!order.exists||order.get('stripeAccount')!==account||account&&order.get('sessionId')!==session.id||
         !order.get('deliveryConsent') || order.get('duplicate') || order.get('settlementReview')==='music_review') return;

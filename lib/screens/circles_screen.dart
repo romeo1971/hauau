@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:intl/intl.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -76,6 +77,9 @@ class _CirclesScreenState extends State<CirclesScreen> {
   String? after;
   bool busy = false;
   Object? error;
+  bool retryReset = true;
+  final _detailRequests = <CircleRow, Object>{};
+  final _detailErrors = <CircleRow>{};
   @override
   void initState() {
     super.initState();
@@ -85,7 +89,7 @@ class _CirclesScreenState extends State<CirclesScreen> {
   }
 
   Future<void> load({bool reset = false}) async {
-    if (busy) return;
+    if (busy || (!reset && after == null)) return;
     setState(() {
       busy = true;
       error = null;
@@ -95,15 +99,26 @@ class _CirclesScreenState extends State<CirclesScreen> {
         if (!reset) 'after': after,
       });
       if (!mounted) return;
+      final items = (page['items'] as List)
+          .map((r) => CircleRow.from(r as Map))
+          .toList();
+      final next = page['after'] as String?;
       setState(() {
-        if (reset) rows.clear();
-        rows.addAll(
-          (page['items'] as List).map((r) => CircleRow.from(r as Map)),
-        );
-        after = page['after'] as String?;
+        if (reset) {
+          rows.clear();
+          _detailRequests.clear();
+          _detailErrors.clear();
+        }
+        rows.addAll(items);
+        after = next;
       });
     } catch (e) {
-      if (mounted) setState(() => error = e);
+      if (mounted) {
+        setState(() {
+          retryReset = reset;
+          error = e;
+        });
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -130,6 +145,7 @@ class _CirclesScreenState extends State<CirclesScreen> {
       }
     }
     if (row == null) return;
+    _detailRequests.remove(row);
     await Navigator.push<void>(
       context,
       MaterialPageRoute(
@@ -142,20 +158,39 @@ class _CirclesScreenState extends State<CirclesScreen> {
         ),
       ),
     );
-    if (mounted) {
-      try {
-        final updated = await service.call('detail', {
-          'circleId': row['id'],
-          'revision': row['revision'],
-        });
-        if (mounted) setState(() => row.addAll(updated));
-      } catch (e) {
-        if (mounted)
-          setState(() {
-            rows.remove(row);
-            error = e;
-          });
-      }
+    if (mounted) await _refreshDetail(row);
+  }
+
+  Future<void> _refreshDetail(CircleRow row) async {
+    if (_detailRequests.containsKey(row) || !rows.contains(row)) return;
+    final request = _detailRequests[row] = Object();
+    bool current() => mounted && _detailRequests[row] == request;
+    if (_detailErrors.contains(row)) setState(() => _detailErrors.remove(row));
+    try {
+      final updated = await service.call('detail', {
+        'circleId': row['id'],
+        'revision': row['revision'],
+      });
+      if (current()) setState(() => row.addAll(updated));
+    } catch (e) {
+      if (!current()) return;
+      final unavailable =
+          e is FirebaseFunctionsException &&
+          const {
+            'permission-denied',
+            'unauthenticated',
+            'not-found',
+            'failed-precondition',
+          }.contains(e.code);
+      setState(() {
+        if (unavailable) {
+          rows.remove(row);
+        } else {
+          _detailErrors.add(row);
+        }
+      });
+    } finally {
+      if (current()) _detailRequests.remove(row);
     }
   }
 
@@ -230,6 +265,15 @@ class _CirclesScreenState extends State<CirclesScreen> {
               ),
               onTap: () => open(row),
             ),
+            if (_detailErrors.contains(row))
+              ListTile(
+                title: Text(loc.t('auth.errorNetworkFailed')),
+                trailing: IconButton(
+                  icon: const Icon(Icons.refresh),
+                  tooltip: loc.t('offer.retry'),
+                  onPressed: () => _refreshDetail(row),
+                ),
+              ),
             if (widget.manage && row['active'] == true)
               CircleAdBooking(
                 key: ValueKey((widget.avatarId, row['id'])),
@@ -256,12 +300,12 @@ class _CirclesScreenState extends State<CirclesScreen> {
               title: Text('$error'),
               trailing: IconButton(
                 icon: const Icon(Icons.refresh),
-                onPressed: () => load(reset: rows.isEmpty),
+                onPressed: () => load(reset: retryReset),
               ),
             ),
           if (!busy && error == null && rows.isEmpty)
             Center(child: Text(loc.t('circles.empty'))),
-          if (after != null && !busy)
+          if (after != null && !busy && error == null)
             IconButton(icon: const Icon(Icons.expand_more), onPressed: load),
         ],
       ),

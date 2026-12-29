@@ -181,14 +181,26 @@ class LiveAccess:
 
             requests = db.collection("liveAvatarPayments").document(owner).collection("requests")
             grants = requests.where("agentId", "==", agent_id).get(transaction=tx)
-            if not any(row.get("avatarId") == aid and row.get("state") == "ready" for row in grants):
+            # Mirror livePlaybackModel in serviceCredits.ts. The model belongs
+            # to this agent's LiveKit session, selected by its paid receipt.
+            models = [row.get("model") for row in grants
+                      if row.get("avatarId") == aid and row.get("state") == "ready"]
+            if not models:
+                raise PermissionError()
+            recorded = [model for model in models if model is not None]
+            model = live.get("model")
+            if model is None:
+                model = recorded[0] if recorded else "essence"
+                if any(value != model for value in recorded):
+                    raise PermissionError()
+            if model not in ("essence", "expression") or (recorded and model not in recorded):
                 raise PermissionError()
 
             config = {
                 "owner": owner,
                 "agent_id": agent_id,
                 "instructions": profile.get("personality") or f"Du bist {profile.get('name', 'Avatar')}",
-                "bithuman_model": live.get("model", "essence"),
+                "bithuman_model": model,
             }
             # The index has no scope field. Only a current avatar approval in
             # Firestore can authorize use of the exact text at this vector ID.
@@ -384,6 +396,16 @@ async def entrypoint(ctx: JobContext):
         room_input_options=RoomInputOptions(participant_identity=access.uid, text_enabled=False),
         room_output_options=RoomOutputOptions(audio_enabled=False),
     ), timeout=30)
+    access.check_participant()
+    # Only the verified room worker can attest to an active session. Bind
+    # the signal to the exact visitor connection, including after reconnects.
+    try:
+        await asyncio.wait_for(ctx.room.local_participant.set_attributes({
+            "hauau.visitor": access.sid,
+            "hauau.agent": hashlib.sha256(access.config["agent_id"].encode()).hexdigest(),
+        }), timeout=3)
+    except Exception as exc:
+        logger.warning("Live status unavailable (%s)", type(exc).__name__)
     logger.info("Live agent running")
 
 

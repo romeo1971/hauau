@@ -310,8 +310,11 @@ class _CartSheetState extends State<_CartSheet> {
         );
         if (!_sameBuyer) return;
         var status = basket.status;
-        if (status.state == 'open') {
-          handoff?.complete(basket.page);
+        final waitingForRefund =
+            status.state == 'review' &&
+            const {'pending', 'requires_action'}.contains(status.refundStatus);
+        if (status.state == 'open' || waitingForRefund) {
+          handoff?.complete(waitingForRefund ? null : basket.page);
           final alreadyOpened = await opening ?? false;
           if (!mounted || !_sameBuyer) return;
           final completed = await showDialog<MediaBasketStatus>(
@@ -322,12 +325,16 @@ class _CartSheetState extends State<_CartSheet> {
               order: basket.id,
               checkout: basket.page,
               basketToken: basket.token,
+              initialRefund: waitingForRefund ? status : null,
               alreadyOpened: alreadyOpened,
             ),
           );
           if (!_sameBuyer || completed == null) return;
           status = completed;
-          if (status.state == 'paid' || status.state == 'expired') {
+          if (status.state == 'paid' ||
+              status.state == 'expired' ||
+              (status.state == 'review' &&
+                  status.refundStatus == 'succeeded')) {
             await basket.finishAttempt();
           }
         }
@@ -342,6 +349,8 @@ class _CartSheetState extends State<_CartSheet> {
                 : status.state == 'expired' &&
                       status.reason == 'seller_tax_review'
                 ? 'mediaTariff.saleUnavailable'
+                : status.state == 'review' && status.refundStatus != null
+                ? MediaCardPaymentIssue.refund(status.refundStatus).label
                 : status.state == 'review'
                 ? 'campaignShop.paymentReview'
                 : status.state == 'expired'
@@ -423,7 +432,10 @@ class _CartSheetState extends State<_CartSheet> {
         }
         cart.select([item], false);
         widget.onReceived?.call(item);
-        MomentsService.refreshTicker.value++;
+        // Single purchases already publish the confirmed Moment ID.
+        if (item.offer is TimelineBundleOffer) {
+          MomentsService.refreshTicker.value++;
+        }
       }
       if (mounted && _receipts.isEmpty && cart.count == 0) {
         Navigator.pop(context, false);
@@ -776,10 +788,12 @@ class _BundlePayment extends StatefulWidget {
     required this.order,
     required this.checkout,
     this.basketToken,
+    this.initialRefund,
     this.alreadyOpened = false,
   });
   final MediaPurchaseService service;
   final String? uid, basketToken;
+  final MediaBasketStatus? initialRefund;
   final String order;
   final Uri checkout;
   final bool alreadyOpened;
@@ -790,11 +804,14 @@ class _BundlePayment extends StatefulWidget {
 class _BundlePaymentState extends State<_BundlePayment>
     with WidgetsBindingObserver {
   bool _opened = false, _busy = false, _unavailable = false;
+  MediaBasketStatus? _refund;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _opened = widget.alreadyOpened;
+    _refund = widget.initialRefund;
+    if (_refund != null) return;
     if (widget.basketToken != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -815,7 +832,9 @@ class _BundlePaymentState extends State<_BundlePayment>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_opened && state == AppLifecycleState.resumed) _check();
+    if ((_opened || _refund != null) && state == AppLifecycleState.resumed) {
+      _check();
+    }
   }
 
   Future<void> _check() async {
@@ -828,6 +847,12 @@ class _BundlePaymentState extends State<_BundlePayment>
           token,
         );
         if (!mounted) return;
+        if (state.state == 'review' &&
+            const {'pending', 'requires_action'}.contains(state.refundStatus)) {
+          _refund = state;
+          _unavailable = false;
+          return;
+        }
         if (state.state == 'paid' ||
             state.state == 'expired' ||
             state.state == 'review') {
@@ -877,7 +902,11 @@ class _BundlePaymentState extends State<_BundlePayment>
     final loc = context.watch<LocalizationService>();
     return AlertDialog(
       title: Text(loc.t('campaignShop.checkoutTitle')),
-      content: _opened || _unavailable
+      content: _refund != null && !_unavailable
+          ? Text(
+              loc.t(MediaCardPaymentIssue.refund(_refund!.refundStatus).label),
+            )
+          : _opened || _unavailable
           ? Text(
               loc.t(
                 _unavailable
@@ -888,19 +917,22 @@ class _BundlePaymentState extends State<_BundlePayment>
           : null,
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: Text(loc.t('buttons.cancel')),
+          onPressed: () => Navigator.pop(context, _refund),
+          child: Text(
+            loc.t(_refund == null ? 'buttons.cancel' : 'campaignShop.close'),
+          ),
         ),
-        if (_opened)
+        if (_opened || _refund != null)
           IconButton(
             onPressed: _busy ? null : _check,
             tooltip: loc.t('avatars.refreshTooltip'),
             icon: const Icon(Icons.refresh),
           ),
-        FilledButton(
-          onPressed: _busy ? null : _open,
-          child: Text(loc.t('campaignShop.payStripe')),
-        ),
+        if (_refund == null)
+          FilledButton(
+            onPressed: _busy ? null : _open,
+            child: Text(loc.t('campaignShop.payStripe')),
+          ),
       ],
     );
   }

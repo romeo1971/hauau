@@ -8,6 +8,7 @@ import {maxBundleFiles} from './avatarBundleLimits';
 import {sellerReadyForSales} from './mediaTimeline';
 import {isDirectChargeProfile} from './directChargeAccount';
 import {publicSeller} from './sellerDisclosure';
+import {ownsBundle} from './mediaBuyerAccess';
 
 const unavailable=()=>new https.HttpsError('failed-precondition','Dieses Bundle ist nicht mehr verfügbar.');
 export const bundleReceipt=(uid:string,avatar:string,id:string,revision:number)=>admin.firestore().collection('users').doc(uid)
@@ -23,7 +24,7 @@ export async function readAvatarBundle(tx:FirebaseFirestore.Transaction,doc:Fire
     if(!item||!validMediaId(item.documentId)||!validMediaId(item.mediaId)||!Object.prototype.hasOwnProperty.call(mediaFolders,item.mediaType))throw unavailable();
     return avatar.ref.collection(mediaFolders[item.mediaType as MediaType]).doc(item.documentId);
   });
-  const docs=knownAvatar?await tx.getAll(...refs,{fieldMask:['id','url','originalFileName','durationMs','explicitContent',
+  const docs=knownAvatar?await tx.getAll(...refs,{fieldMask:['id','url','downloadRotation','originalFileName','durationMs','explicitContent',
     'bundleOnlyIds','rightsMode','rightsReceipt','rightsUid','rightsAt','saleSuspended','storagePath','musicRights']}):await tx.getAll(...refs);
   const files=docs.map((file,index)=>{
     const item=row.items[index];
@@ -56,9 +57,9 @@ export async function listAvatarBundles(data:{avatarId?:unknown;after?:unknown},
       if(selected.length&&fileCount+count>40)break;
       selected.push(doc);fileCount+=count;
     }
-    const receipts=uid?await tx.getAll(...selected.map(doc=>bundleReceipt(uid,ref.id,doc.id,doc.get('revision'))),{fieldMask:['revision']}):[];
+    const receipts=uid?await tx.getAll(...selected.map(doc=>bundleReceipt(uid,ref.id,doc.id,doc.get('revision'))),{fieldMask:['revision','avatarId','bundleId','order']}):[];
     const items=await Promise.all(selected.map(async (doc,index)=>{
-      if(receipts[index]?.exists)return null;
+      if(receipts[index]&&await ownsBundle(tx,receipts[index]))return null;
       try{
         const bundle=await readAvatarBundle(tx,doc,avatar);
         const {bundleId,avatarId,title,revision,price,files}=bundle;

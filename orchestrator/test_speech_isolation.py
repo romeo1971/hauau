@@ -18,8 +18,8 @@ def handlers(**scope):
     path = Path(__file__).with_name("py_asgi_app.py")
     tree = ast.parse(path.read_text(encoding="utf-8"))
     tree.body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                 and node.name in ("stream_eleven", "_upsample_16k_to_48k_int16le", "ws_root",
-                                   "_start_agent", "_request_agent", "publisher_start")]
+                 and node.name in ("stream_eleven", "_speech_packets", "tts_stream", "_upsample_16k_to_48k_int16le", "ws_root",
+                                   "_start_agent", "_request_agent", "publisher_start", "agent_join")]
     for node in tree.body:
         node.decorator_list = []
     scope.update(asyncio=asyncio, base64=base64, json=json, struct=struct, AsyncExitStack=AsyncExitStack,
@@ -114,8 +114,59 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(e["type"] == "pcm" for e in events))
         self.assertTrue(sink.frames)
         self.assertTrue(all(room == "one" and len(frame) == 1920 for room, frame in sink.frames))
-        self.assertEqual(events[-1], {"type": "done"})
+        self.assertEqual(events[-1], {"type": "done", "isFinal": True})
         self.assertTrue(provider.closed)
+
+    async def test_only_confirmed_nonempty_audio_can_finish(self):
+        audio, final = '{"audio":"YQ=="}', '{"isFinal":true}'
+        for packets in ([audio], [audio, '{"error":"failed","isFinal":true}'],
+                        [audio, 'invalid'], [final], [audio, final]):
+            class Source(Provider):
+                async def __aiter__(self):
+                    for packet in packets:
+                        yield packet
+
+            source = Source(0)
+            ws, publisher = AsyncMock(), AsyncMock()
+            sent = []
+
+            async def receive():
+                if ws.receive_text.await_count == 1:
+                    return '{"type":"speak","text":"fixture"}'
+                await asyncio.Future()
+
+            async def send(_ws, event):
+                sent.append(event)
+
+            ws.receive_text.side_effect = receive
+            scope = handlers(os=SimpleNamespace(getenv=lambda key: "1"),
+                             speech_access=lambda *args: {"voice_id": "test"},
+                             _LkAudioPub=lambda: publisher, HTTPException=PermissionError,
+                             WebSocketDisconnect=ConnectionError, _safe_send=send,
+                             websockets=SimpleNamespace(connect=AsyncMock(return_value=source)))
+            await asyncio.wait_for(scope["ws_root"](ws), timeout=1)
+            expected = ({"type": "done", "isFinal": True} if packets == [audio, final]
+                        else {"type": "error", "message": "Audio unavailable"})
+            self.assertEqual([msg for msg in sent if msg["type"] != "audio"], [expected])
+            self.assertTrue(source.closed)
+            publisher.disconnect.assert_awaited_once()
+
+    async def test_http_does_not_finish_a_partial_mp3(self):
+        class Short(Provider):
+            async def __aiter__(self):
+                yield '{"audio":"YQ=="}'
+        connection = AsyncMock()
+        connection.__aenter__.return_value = Short(0)
+        scope = handlers(require_live_voice=Mock(), _verified=AsyncMock(return_value={"voice_id":"test"}),
+                         websockets=SimpleNamespace(connect=Mock(return_value=connection)),
+                         StreamingResponse=lambda body, **kwargs: body)
+        request = AsyncMock()
+        request.json.return_value = {"text":"fixture"}
+        response = await scope["tts_stream"](request)
+        self.assertEqual(await response.__anext__(), b'a')
+        with self.assertRaisesRegex(RuntimeError, "Incomplete audio"):
+            await response.__anext__()
+        connection.__aexit__.assert_awaited_once()
 
     async def test_stop_and_disconnect_release_a_silent_provider(self):
         for disconnect in (False, True):
@@ -169,6 +220,45 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await start(AsyncMock()))["status"], "started")
             self.assertEqual(client.post.await_count, 2)
             self.assertEqual(scope["_publisher_starts"], {})
+
+    async def test_join_does_not_confirm_a_worker_before_it_is_active(self):
+        class HttpError(Exception):
+            def __init__(self, status_code, detail):
+                self.status_code = status_code
+
+        scope = handlers(os=SimpleNamespace(getenv=lambda *args: "https://example.invalid"),
+                         _verified=AsyncMock(return_value={"room":"one", "agent_id":"agent"}),
+                         require_live_voice=Mock(), HTTPException=HttpError)
+        scope["_start_agent"] = AsyncMock(side_effect=[HttpError(502, "unconfirmed"), None])
+        with self.assertRaises(HttpError) as pending:
+            await scope["agent_join"](AsyncMock())
+        self.assertEqual(pending.exception.status_code, 502)
+        self.assertEqual(await scope["agent_join"](AsyncMock()), {"status": "ok"})
+
+    async def test_only_the_protected_join_receives_proxy_headers(self):
+        from types import SimpleNamespace
+        url = "https://romeo1971--bithuman-complete-agent-join.modal.run"
+        env = {}
+        class Error(Exception):
+            def __init__(self, **kwargs):
+                pass
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        response = Mock()
+        response.json.return_value = {"status":"already_running", "room":"one", "agent_id":"agent"}
+        client.post.return_value = response
+        join = handlers(os=SimpleNamespace(getenv=env.get), HTTPException=Error)["_request_agent"]
+        with patch.dict(sys.modules, {"httpx": SimpleNamespace(AsyncClient=lambda **kwargs: client)}):
+            with self.assertRaises(Error):
+                await join(url, "one", "agent", 1)
+            client.post.assert_not_awaited()
+            env.update(MODAL_PROXY_TOKEN_ID="fixture", MODAL_PROXY_TOKEN_SECRET="fixture-secret")
+            await join(url+"/", "one", "agent", 1)
+            self.assertFalse(client.post.await_args.kwargs["follow_redirects"])
+            self.assertEqual(client.post.await_args.kwargs["headers"],
+                             {"Modal-Key":"fixture","Modal-Secret":"fixture-secret"})
+            await join(url+".example.invalid", "one", "agent", 1)
+            self.assertEqual(client.post.await_args.kwargs["headers"], {})
 
     async def test_failed_setup_also_closes_provider(self):
         provider = Provider(1)

@@ -1,9 +1,10 @@
 import * as admin from 'firebase-admin';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import { assertCanParticipate } from './avatarAccess';
 import { mediaKey, validMediaId } from './mediaPricing';
 import {resolveCommentNames} from './commentNames';
+import {commentAuthorRetiring} from './commentErasure';
 import {accountDeletionPending} from './stripeAccountOwner';
 
 function commentKey(value: unknown): value is string {
@@ -11,7 +12,7 @@ function commentKey(value: unknown): value is string {
 }
 
 type CommunityInput = {
-  avatarId?: string; action?: string; rootId?: string;
+  avatarId?: string; action?: string; rootId?: string; authorAvatarId?: string;
   requestId?: string; replyTo?: string; text?: string; liked?: boolean;
   setting?: string; value?: boolean;
   ids?: string[]; candidates?: string[];
@@ -48,6 +49,22 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
     await assertCanParticipate(tx,profile,uid);
     if(input.circleId) await (await import('./circles')).fanPostAccess(tx,profile,uid,input.circleId,input.index,input.revision);
     const settings = await tx.get(feed);
+    if (action === 'commentAuthors') {
+      if (settings.get('visible') === false || settings.get('compose') === false)
+        throw new HttpsError('permission-denied','Comments are closed.');
+      let query = db.collection('avatars').where('userId','==',uid).orderBy(FieldPath.documentId())
+        .select('deleting','nickname','firstName','lastName','slug').limit(41);
+      if (input.after !== undefined) {
+        if (!validMediaId(input.after)) throw new HttpsError('invalid-argument','Invalid page.');
+        query = query.startAfter(input.after);
+      }
+      const page = await tx.get(query);
+      const items = page.docs.slice(0,40).filter(row => !row.get('deleting')).map(row => {
+        const name = row.get('nickname') || [row.get('firstName'),row.get('lastName')].filter(Boolean).join(' ');
+        return {id:row.id, name:[name,row.get('slug')].filter(Boolean).join(' · ') || row.id};
+      });
+      return {items,next:page.size>40?page.docs[39].id:null};
+    }
     if (action === 'visibleNames' || action === 'resolveNames') {
       if (settings.get('visible') === false) throw new HttpsError('permission-denied', 'Comments are hidden.');
       const {ids, candidates = []} = input;
@@ -72,6 +89,7 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
         id: d.id,
         parentCommentId: d.get('parentCommentId') ?? null,
         text: d.get('comment'),
+        ...(d.get('authorDeleted') === true && {authorDeleted:true,adminNote:d.get('adminNote') ?? null}),
       })),next:page.size>30?page.docs[29].id:null};
     }
     if ((root || action === 'comment') && settings.get('visible') === false) {
@@ -97,7 +115,10 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
     const text = input.text.trim();
     const ref = threads.doc(input.requestId);
     // Keep login IDs out of public documents. The receipt also binds retries to their original content.
-    const receipt = mediaKey([uid, avatarId, input.requestId, text, rootId ?? '', input.replyTo ?? '']);
+    const request = [uid, avatarId, input.requestId, text, rootId ?? '', input.replyTo ?? ''];
+    if (input.authorAvatarId !== undefined && !validMediaId(input.authorAvatarId))
+      throw new HttpsError('invalid-argument','Invalid author avatar.');
+    const receipt = mediaKey(input.authorAvatarId ? [...request,input.authorAvatarId] : request);
     const privateReceipt = feed.collection('receipts').doc(input.requestId);
     const parent = input.replyTo ? threads.doc(input.replyTo) : root;
     const [previous, rootRow, nested] = await tx.getAll(privateReceipt,
@@ -110,7 +131,29 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
     if (root && (rootRow.get('parentCommentId') || (nested && (!nested.exists || nested.get('parentCommentId') !== root.id)))) {
       throw new HttpsError('not-found', 'Reply target unavailable.');
     }
-    tx.create(privateReceipt, {digest: receipt, uid, ...(parent && {replyTo: parent.id})});
+    // The address of a reply is the selected comment, not necessarily the
+    // thread starter. Existing replies by active members remain addressable.
+    if (parent) {
+      const target = nested ?? rootRow;
+      if (target.get('authorDeleted') === true ||
+          await commentAuthorRetiring(tx,await tx.get(feed.collection('receipts').doc(parent.id))))
+        throw new HttpsError('failed-precondition','Reply target unavailable.');
+    }
+    let authorAvatarId = input.authorAvatarId;
+    if (authorAvatarId) {
+      const source = await tx.get(db.collection('avatars').doc(authorAvatarId));
+      if (source.get('userId') !== uid || source.get('deleting'))
+        throw new HttpsError('permission-denied','Author avatar unavailable.');
+    } else {
+      // Old clients cannot silently pick one of several avatars or bypass
+      // attribution. Members without an avatar may still post as themselves.
+      const owned = await tx.get(db.collection('avatars').where('userId','==',uid).select('deleting').limit(2));
+      if (owned.size > 1 || owned.docs[0]?.get('deleting'))
+        throw new HttpsError('failed-precondition','Select an author avatar.');
+      authorAvatarId = owned.docs[0]?.id;
+    }
+    tx.create(privateReceipt, {digest: receipt, uid, ...(authorAvatarId && {authorAvatarId}),
+      ...(parent && {replyTo: parent.id})});
     tx.create(ref, {comment: text, createdAt: FieldValue.serverTimestamp(),
       ...(root && {parentCommentId: root.id})});
     tx.set(feed, {comments: FieldValue.increment(1)}, {merge: true});

@@ -1,4 +1,5 @@
 import * as admin from 'firebase-admin';
+import {requirePrincipal} from './campaignCatalog';
 import {FieldValue,FieldPath} from 'firebase-admin/firestore';
 import {onCall,HttpsError} from 'firebase-functions/v2/https';
 import {onSchedule} from 'firebase-functions/v2/scheduler';
@@ -27,10 +28,11 @@ const invalid=()=>new HttpsError('invalid-argument','Invalid fan video.');
 const inRange=(n:unknown,max:number)=>typeof n==='number' && Number.isSafeInteger(n) && n>0 && n<=max;
 const run=promisify(execFile);
 const settings=(doc:Doc)=>({seconds:doc.get('seconds')??7,days:doc.get('days')??14});
-export async function fanVideoSettings(data:any) {
+export async function fanVideoSettings(data:any,uid:string) {
   return db().runTransaction(async tx=>{
     const doc=await tx.get(policy()),old=settings(doc);
     if(data.action==='setFanVideoSettings'){
+      await requirePrincipal(tx,uid);
       if(!inRange(data.seconds,600)||!inRange(data.days,365)||old.seconds!==data.previous?.seconds||old.days!==data.previous?.days)throw invalid();
       tx.set(doc.ref,{seconds:data.seconds,days:data.days});
       return {seconds:data.seconds,days:data.days};

@@ -44,7 +44,7 @@ function worker(load, query = '', loadPoster = async () => ({size:100}), revisio
     failWatch:()=>failWatch(Error('listen ended')),
     get live(){return live;},
     cached() { onRevision({metadata:{fromCache:true}}); },
-    revision(id) { onRevision({metadata:{}, data:() => ({revision:{seconds:id,nanoseconds:0}})}); },
+    revision(id, fields = {}) { onRevision({metadata:{}, data:() => ({revision:{seconds:id,nanoseconds:0}, ...fields})}); },
     open(saved, options = {}, pingOnly = false) {
       const events = [];
       const port = {postMessage(m) {
@@ -71,6 +71,37 @@ test('direct card and video use one authorized snapshot',async()=>{
   await flush();
   assert.deepEqual(requests,[{checkpointVersion:1,id:'A'}]);
   assert.equal(visit.ready().active.page.items[0].feedVideoUrl,'https://example.test/a.mp4');
+});
+
+test('direct visits keep the authorized card only across consecutive unrelated profile edits',async()=>{
+  const edit = (n,profileGroup,prior=n-1,stamp=n) => ({
+    previousRevision:{seconds:prior,nanoseconds:0},profileRevision:{seconds:stamp,nanoseconds:0},profileGroup,
+  });
+  let visible=true;
+  const w=worker(()=>({items:visible?[row('A')]:[]}),'&avatar=A');
+  const tab=w.open(null);
+  w.revision(12);
+  await flush();
+  const initial=tab.events.length;
+  w.revision(13,edit(13,66));
+  w.revision(14,edit(14,67));
+  w.revision(14,edit(14,67));
+  await flush();
+  assert.equal(w.calls.pages,1);
+  assert.equal(tab.events.length,initial);
+  assert.equal(tab.ready().selected,'A');
+  for (const [next,fields] of [[15,edit(15,65)],[17,edit(17,66)],[18,edit(18,66,17,17)],[19,edit(19,-1)],[20,{}]]) {
+    const old=w.calls.pages;
+    w.revision(next,fields);
+    await flush();
+    assert.equal(w.calls.pages,old+1);
+    assert.equal(tab.ready().revision,next+':0');
+  }
+  visible=false;
+  w.revision(21);
+  await flush();
+  assert.equal(tab.events.at(-1).selected,undefined);
+  assert.equal(w.calls.pages,7);
 });
 
 test('cold Explore obtains its confirmed public page while SDK startup is blocked',async()=>{

@@ -72,16 +72,19 @@ void clearAdminUserView(OwnerLogin owner) {
   }
 }
 
-Future<void> openAdminPage(OwnerLogin owner, {bool verifyEmail = false}) async {
+Future<void> openAdminPage(
+  OwnerLogin owner, {
+  required String language,
+  bool verifyEmail = false,
+}) async {
   if (kIsWeb) {
-    web.replaceWithAdminPage(verifyEmail: verifyEmail);
+    web.replaceWithAdminPage(language: language, verifyEmail: verifyEmail);
   } else {
     await web.openNewTab(
-      Uri.https(
-        '${owner.project}.web.app',
-        '/kampagnen-admin.html',
-        verifyEmail ? {'verify': '1'} : null,
-      ).toString(),
+      Uri.https('${owner.project}.web.app', '/kampagnen-admin.html', {
+        'lang': language,
+        if (verifyEmail) 'verify': '1',
+      }).toString(),
     );
   }
 }

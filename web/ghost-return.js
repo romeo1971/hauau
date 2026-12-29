@@ -20,6 +20,11 @@ async function check(){
     if(rev!==revision||getAuth().currentUser?.uid!==user.uid)return;
     if(r.state==='paid'&&typeof r.page==='string'&&r.page.startsWith('/promotion.html?order=')){location.replace(r.page);return;}
     if(r.state==='pending'){timer=setTimeout(check,2500);return;}
+    if(r.state==='review'||r.state==='refunded'){
+      el('status').textContent=r.state==='refunded'?labels['creatorAd.refunded']:labels['payment.review']||labels['campaignShop.paymentPending'];
+      el('retry').hidden=r.state!=='review';
+      return;
+    }
     el('status').textContent=labels[r.reason==='seller_tax_review'?'mediaTariff.saleUnavailable':r.state==='expired'?'creatorAd.closed':'campaignShop.cardAuthorizationDeclined'];
   }catch(e){
     if(rev!==revision)return;
