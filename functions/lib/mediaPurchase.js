@@ -172,10 +172,11 @@ async function purchaseAction(uid, data, snapshot, orderEmail) {
         const owned = buyer.collection('purchased_media');
         const scoped = owned.doc('media_' + (0, mediaPricing_1.mediaKey)(key));
         let offer;
+        let medium;
         try {
             if ((data === null || data === void 0 ? void 0 : data.deliveryOnly) === true)
                 throw new functions.https.HttpsError('not-found', 'No existing delivery');
-            offer = await (0, mediaPricing_1.readMediaOffer)(tx, data !== null && data !== void 0 ? data : {}, 'historical');
+            ({ offer, medium } = await (0, mediaPricing_1.readMediaSource)(tx, data !== null && data !== void 0 ? data : {}));
         }
         catch (error) {
             // Older clients can retry with a logical ID alone, even after the offer
@@ -230,11 +231,11 @@ async function purchaseAction(uid, data, snapshot, orderEmail) {
             return historicalDelivery(tx, buyer, legacy, offer.mediaId);
         }
         (0, mediaPricing_1.requireSingleOffer)(offer);
-        const ghostPoints = data.paymentMethod === 'ghost' ? await (0, circles_1.ghostOffer)(tx, uid, offer, data) : 0;
+        const ghostPoints = data.paymentMethod === 'ghost' ? await (0, circles_1.ghostOffer)(tx, uid, offer, data, snapshot ? 'reserved' : undefined) : 0;
         const promoted = !ghostPoints && await (0, campaignOffers_1.campaignAccess)(tx, data.campaignId, offer);
         if (data.campaignId && !promoted)
             throw new functions.https.HttpsError('failed-precondition', 'Kampagnenangebot nicht verfügbar.');
-        if (!ghostPoints && offer.sellerId !== uid && !promoted && !(await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, data, offer)).length) {
+        if (!ghostPoints && offer.sellerId !== uid && !promoted && !(await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, data, offer, undefined, 'reserved')).length) {
             throw new functions.https.HttpsError('permission-denied', 'Media is not published');
         }
         if (!ghostPoints)
@@ -258,6 +259,10 @@ async function purchaseAction(uid, data, snapshot, orderEmail) {
             tx.update((0, mediaCheckoutReservation_1.orderRef)(active.orderKey), { closing: true });
             return { action: 'close', orderKey: active.orderKey };
         }
+        // Let an earlier card payment reconcile first. Only the server can
+        // supply the staged original on the second pass, checked again below.
+        if (!snapshot)
+            await (0, mediaPricing_1.requireGalleryMedia)(tx, medium);
         const path = (0, mediaMoment_1.creditSourcePath)(offer);
         if ((credits || ghostPoints) && !path)
             throw new functions.https.HttpsError('failed-precondition', mediaMoment_1.missingPaidOriginal);

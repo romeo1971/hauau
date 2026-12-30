@@ -10,9 +10,18 @@ const legacyId = (index:string, namespace:string, id:string) => 'knowledge-' + d
 // Called under the avatar deletion lock before the source and import ledgers
 // disappear. FAQ vectors have their own namespace, outside user_avatar.
 export async function removeKnowledge(root:FirebaseFirestore.DocumentReference, uid:string,
-    pc:Pinecone, inventory:Set<string>, recorded:Set<string>) {
+    pc:Pinecone, inventory:Set<string>, recorded:Set<string>, personalErasure=false) {
   const prepared='prepared/v1/'+root.id, personal=uid+'_'+root.id;
   const targets=new Set<string>();
+  // An earlier avatar deletion may have already dropped the import ledger.
+  // The account job verified ownership (or the permanent deletion receipt).
+  // Address the exact two namespaces in the configured knowledge index,
+  // without enumerating other avatars or relying on stale namespace counts.
+  const active=process.env.PINECONE_INDEX || 'avatars-index';
+  if(personalErasure && inventory.has(active)) {
+    targets.add(active);
+    recorded.add(active);
+  }
   const markers=await root.collection('imports').select('namespace','indexes').get();
   for(const marker of markers.docs){
     if(marker.id.startsWith('vector-')){

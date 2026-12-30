@@ -99,6 +99,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
             ? web.readyHomeClip(avatar.id, avatar.publicationEpoch)
             : null) ??
         (source == null &&
+                widget.embeddedPages == null &&
                 current &&
                 visible &&
                 avatar.isPublic == true &&
@@ -132,6 +133,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
     final showVideo = !photos || waitingForPhoto;
     final direct =
         grant != null ||
+        widget.embeddedPages != null ||
         _directVisit?.directAvatar == avatar.id ||
         (current && visible && _directVisit?.memberHome == true);
     final playable = _heroPlayable(avatar);
@@ -153,6 +155,11 @@ extension _ExploreAvatarCard on ExploreScreenState {
                           )) &&
                       playable != false));
     void toolbarAction(String action) {
+      if (widget.embeddedPages != null &&
+          action != 'photos' &&
+          action != 'video') {
+        return;
+      }
       final swipe = _visibleSwipe.value;
       if (!mounted ||
           (grant == null && _currentAvatarId != avatar.id) ||
@@ -197,7 +204,8 @@ extension _ExploreAvatarCard on ExploreScreenState {
     }
 
     var switchingToVideo = false;
-    if ((direct || widget.ownerPreview || guestFeed) &&
+    if (widget.embeddedPages == null &&
+        (direct || widget.ownerPreview || guestFeed) &&
         current &&
         visible &&
         !panelOpen &&
@@ -284,7 +292,9 @@ extension _ExploreAvatarCard on ExploreScreenState {
     }
 
     final showDrawer =
-        widget.publicEntry && (widget.onClose == null || private);
+        widget.embeddedPages == null &&
+        widget.publicEntry &&
+        (widget.onClose == null || private);
     final appBar = (grant == null && !current) || panelOpen || _searchOpen
         ? null
         : avatarSwipeToolbar(
@@ -343,7 +353,10 @@ extension _ExploreAvatarCard on ExploreScreenState {
                     : widget.publicEntry
                     ? ValueKey(id)
                     : null,
-                onBrowserAction: kIsWeb && !private ? act : null,
+                onBrowserAction:
+                    kIsWeb && !private && widget.embeddedPages == null
+                    ? act
+                    : null,
                 switchMedia: switchable
                     ? HeroMediaToggle(
                         photos: viewPhotos,
@@ -352,7 +365,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
                             : null,
                       )
                     : null,
-                onSearch: _showSearch,
+                onSearch: widget.embeddedPages == null ? _showSearch : null,
               );
             },
           );
@@ -577,7 +590,11 @@ extension _ExploreAvatarCard on ExploreScreenState {
                   bool keepSwipePlayer(String url) =>
                       swipeFeed && _keepSwipePlayer(avatar.id, url);
                   Widget video(String url) => TickerMode(
-                    enabled: visible && (current || showVideo),
+                    enabled:
+                        visible &&
+                        (widget.embeddedPages == null
+                            ? current || showVideo
+                            : current && mediaReady && showVideo),
                     child:
                         (keepSwipePlayer(url) ||
                                 (_guestVisit == null &&
@@ -689,7 +706,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
         // A granted direct or favorite entry can be active outside the public directory.
         if ((current || grant != null) && !private)
           AvatarTimelinePlayer(
-            prepareSongPreview: true,
+            prepareSongPreview: widget.embeddedPages == null,
             key: ValueKey((
               avatar.id,
               avatar.publicationEpoch,

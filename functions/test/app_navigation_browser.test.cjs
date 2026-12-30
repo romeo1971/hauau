@@ -8,6 +8,41 @@ const path = require('node:path');
 const {test} = require('node:test');
 const {promisify} = require('node:util');
 
+test('only external frames or explicit embed links open the preview before app startup', async () => {
+  const {runInNewContext} = require('node:vm');
+  const web = path.resolve(__dirname, '../../web');
+  const index = await fs.readFile(path.join(web,'index.html'),'utf8');
+  const entry = index.match(/<script id="hauau-embed-entry">([\s\S]*?)<\/script>/);
+  assert.ok(entry && entry.index < index.indexOf('rel="preload"'));
+  function launch(hash, mode = 'external', pathname = '/', search = '') {
+    const location = {hash,origin:'https://example.test',pathname,search,replace(path){this.next=path;}};
+    const window = {stop(){location.stopped=true;}};
+    window.top = mode === 'page' ? window : mode === 'internal' ? {location} :
+      {get location(){throw new Error('cross origin');}};
+    runInNewContext(entry[1],{window,location,URLSearchParams});
+    return {location};
+  }
+  const legacy = '#/feed/demo?view=owner';
+  assert.equal(launch(legacy,'page').location.next,undefined);
+  assert.equal(launch('#/feed/demo?signIn=1','page').location.next,undefined);
+  assert.equal(launch('#/creator-landing.html','internal').location.next,undefined);
+  assert.equal(launch('#/explore').location.next,'/embed.html?avatarId=');
+  assert.equal(launch('#/embed?avatarId=a&avatarId=b').location.next,'/embed.html?avatarId=');
+  for (const address of [launch(legacy),launch('#/avatar-chat?avatarId=demo'),
+    launch('#/embed?avatarId=demo','page'),launch('#/embed/demo','internal'),
+    launch('#/feed/other','page','/embed/demo'),launch('#/embed?avatarId=other','page','/embed','?avatarId=demo'),
+    launch('','page','/embed/demo'),launch('#/embed','page','/','?avatarId=demo')]) {
+    assert.equal(address.location.next,'/embed.html?avatarId=demo');
+    assert.equal(address.location.stopped,true);
+  }
+  const landing=await fs.readFile(path.join(web,'landing.html'),'utf8');
+  const frame={};
+  runInNewContext(landing.match(/<script>([\s\S]*?)<\/script>/)[1],{
+    window:{location:{search:'?avatarId=demo'}},document:{getElementById:()=>frame},URLSearchParams,
+  });
+  assert.equal(frame.src,'index.html#/embed?avatarId=demo');
+});
+
 function captureInlineStart() {
   const nav = document.querySelector('nav');
   const logo = document.querySelector('#home-start [data-directory-content] img');
@@ -139,6 +174,9 @@ async function checkHandoff() {
     check(previewRows().length === 0, 'Deleted card retained');
   }
   if (location.hash === '#/my-profile') {
+    check(initial.title === 'Mein Profil' &&
+      initial.header.querySelector('[data-start-profile-back]').getAttribute('aria-label') === 'Zurück',
+      'Profile header must use the selected language on first paint');
     const app = {name:'[DEFAULT]', options:{projectId:'fixture'}};
     const auth = {currentUser:null, app};
     const user = {uid:'owner', metadata:{lastSignInTime:new Date(1000).toUTCString()}};
@@ -151,7 +189,8 @@ async function checkHandoff() {
     sessionStorage.setItem('hauau.avatarListLocale', 'de');
     sessionStorage.setItem('hauau.start.labels.v2', JSON.stringify({code:'de', labels:{
       'avatars.title':'Avatare', 'profile.sellerDisconnected':'Noch kein Verkäufer-Konto verbunden.',
-      'seller.connect':'Als Verkäufer verbinden'
+      'profile.personalData':'Personendaten', 'menu.paymentMethods':'Zahlungsmethoden',
+      'payment.stripe':'Stripe', 'seller.connect':'Als Verkäufer verbinden'
     }}));
     window.dispatchEvent(new Event('hauau-start-locale-changed'));
     sessionStorage.setItem('owner.start.v1.fixture.personal', JSON.stringify({
@@ -167,11 +206,15 @@ async function checkHandoff() {
     check(getComputedStyle(card().querySelector('h2')).fontSize === '16px' &&
       getComputedStyle(card().querySelector('[data-name]')).fontSize === '14px', 'Profile type metrics');
     const preview = card().querySelector('[data-profile-part=payment]');
+    check(!card().querySelector('[data-profile-part=account]'), 'Deletion visible outside editing');
+    const row = card().querySelector('[data-profile-row]');
+    check(preview.getBoundingClientRect().top - row.getBoundingClientRect().bottom === 48,
+      'Wrong gap above the payment section');
     const liveSlot = document.createElement('div');
     document.body.append(liveSlot);
     let opens = 0;
     window.hauauRenderProfilePart(liveSlot, 'payment', {
-      title:'Zahlungsmethoden', status:'Noch kein Verkäufer-Konto verbunden.', action:'Als Verkäufer verbinden'
+      title:'Zahlungsmethoden', provider:'Stripe', status:'Noch kein Verkäufer-Konto verbunden.', action:'Als Verkäufer verbinden'
     }, () => opens++);
     const metrics = element => {
       const box = element.getBoundingClientRect();
@@ -189,7 +232,26 @@ async function checkHandoff() {
     preview.querySelector('button').click();
     liveSlot.querySelector('button').click();
     check(opens === 1 && preview.querySelector('button').disabled, 'Seller action handoff');
+    const renderAccount = (label, action) =>
+      window.hauauRenderProfilePart(liveSlot, 'account', {label}, action);
+    const label = 'Mein hauau-Konto löschen';
+    let dialogs = 0;
+    for (const width of [398, 200]) {
+      liveSlot.style.width = width + 'px';
+      renderAccount(label, () => dialogs++);
+      const link = liveSlot.querySelector('[aria-haspopup=dialog]');
+      check(link?.textContent === label && getComputedStyle(link).fontSize === '12px' &&
+        link.offsetHeight >= 44 && link.scrollWidth <= width, 'Edit-only account action layout');
+      link.click();
+      renderAccount('Delete my account', null);
+      check(link.disabled && link.textContent === 'Delete my account', 'Pending or stale account action');
+      link.click();
+    }
+    check(dialogs === 2, 'Disabled account action must not open another dialog');
     liveSlot.remove();
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+    check(JSON.parse(sessionStorage.getItem('hauau.avatarList.reload'))?.route === '#/my-profile',
+      'Same-login personal preview lost before the next snapshot');
     window.hauauBindProfileReload('fixture','owner',1000,()=>auth.currentUser === user);
     window.dispatchEvent(new PageTransitionEvent('pagehide'));
     check(JSON.parse(sessionStorage.getItem('hauau.avatarList.reload'))?.route === '#/my-profile', 'Missing warm reload handoff');
@@ -307,7 +369,7 @@ async function checkHandoff() {
   check(!nav.isConnected && !visible(), 'Login or chat removes footer');
   render(2);
   check(slot.firstElementChild === nav && links[2] === nav.children[2], 'Same footer on return');
-  if(['#/creator-landing.html','#/promotion.html'].includes(location.hash)){
+  if(['#/creator-landing.html','#/promotion.html','#/my-profile'].includes(location.hash)){
     // On a direct entry there is no Home media element to stack Flutter's
     // full-size canvas behind the platform view.
     const view=document.createElement('flutter-view'),pane=document.createElement('flt-glass-pane');
@@ -315,7 +377,31 @@ async function checkHandoff() {
     shadow.innerHTML='<flt-scene><flt-canvas-container><canvas></canvas></flt-canvas-container><slot></slot></flt-scene>';
     view.append(pane);document.body.append(view);
     window.dispatchEvent(new Event('flutter-first-frame'));
-    const frame=document.createElement('iframe'),layer=shadow.querySelector('flt-canvas-container');
+    const layer=shadow.querySelector('flt-canvas-container');
+    if (location.hash === '#/my-profile') {
+      const holder=document.createElement('flt-platform-view'),title=document.createElement('div');
+      pane.append(holder);
+      holder.append(title);
+      window.hauauRenderProfilePart(title,'title',{title:'Mein Profil'});
+      check(getComputedStyle(layer).position === 'absolute','Profile displaced by Flutter canvas');
+      const personal = document.createElement('div');
+      holder.append(personal);
+      holder.style.cssText = 'display:block;position:fixed;top:0;left:0;width:360px;z-index:11';
+      let edits = 0;
+      window.hauauRenderProfilePart(personal,'personal',{title:'Personendaten',name:'Test Artist'},()=>edits++);
+      layer.style.cssText = 'inset:0;z-index:12';
+      const edit = personal.querySelector('[data-edit-personal]');
+      const box = edit.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + 12, box.top + 12);
+      check(hit?.closest('button') === edit, 'Profile pencil is covered');
+      hit.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+      check(edits === 1,'Canvas intercepted edit click');
+      title.inert=true;
+      check(getComputedStyle(layer).position !== 'absolute','Hidden profile changed other tabs');
+      document.title='PASS';
+      return;
+    }
+    const frame=document.createElement('iframe');
     frame.dataset.hauauOwnerTool='';frame.dataset.hauauOwnerActive='true';
     frame.src=location.hash.slice(1)+'?ui=app&lang=de';pane.append(frame);
     check(getComputedStyle(layer).position==='absolute','Active owner page displaced by Flutter canvas');
@@ -326,12 +412,373 @@ async function checkHandoff() {
 }
 
 const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+test('embed checks ID, project, poster origin, expiry, retry and real user activation before creating a player',async()=>{
+  const {runInNewContext}=require('node:vm');
+  const page=await fs.readFile(path.join(__dirname,'../../web/embed.html'),'utf8');
+  const source=page.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const endpoint='https://us-central1-hauau-dev.cloudfunctions.net/avatarEmbedPoster';
+  const grant={id:'a',poster:endpoint+'?id=a&version='+'a'.repeat(64),expiresAt:Date.now()+60000};
+  async function visit(input, query='?avatarId=a',project='hauau-dev') {
+    let response=input;
+    const calls=[],frames=[],timers=new Map();
+    const button={addEventListener(key,fn){this[key]=fn;},setAttribute(){}};
+    const image={hidden:true,removeAttribute(name){delete this[name];}};
+    const cover={querySelector:key=>key==='button'?button:image,remove(){}};
+    const document={documentElement:{},querySelector:()=>cover,body:{append:frame=>frames.push(frame)},
+      getElementById:()=>({textContent:JSON.stringify({options:{projectId:project}})}),createElement:()=>({remove(){}})};
+    runInNewContext(source,{URL,URLSearchParams,TextEncoder,AbortController,document,navigator:{language:'de'},
+      window:{addEventListener(){}},location:{search:query},setTimeout(fn,ms){timers.set(fn,ms);return fn;},
+      clearTimeout:fn=>timers.delete(fn),fetch:async(url,options)=>{
+        calls.push(url.href);
+        assert.equal(options.credentials,'omit');
+        assert.equal(options.redirect,'error');
+        return {ok:!!response,json:async()=>response};
+      }});
+    await new Promise(resolve=>setImmediate(resolve));
+    return {image,button,calls,frames,timers,retry:async value=>{
+      response=value;
+      button.click({isTrusted:true});
+      await new Promise(resolve=>setImmediate(resolve));
+    }};
+  }
+  for (const query of ['','?avatarId=..','?avatarId=a%2Fb','?avatarId=a&avatarId=b','?avatarId=%00']) {
+    assert.deepEqual((await visit(grant,query)).calls,[]);
+  }
+  assert.deepEqual((await visit(grant,undefined,'other')).calls,[]);
+  for (const rejected of [null,{...grant,id:'b'},{...grant,expiresAt:Date.now()-1},
+    {...grant,poster:'https://example.test/a.jpg'},{...grant,poster:'data:image/png;base64,abc'},
+    {...grant,poster:'http://example.test/v1/a'},{...grant,poster:grant.poster.replace('id=a','id=b')},
+    {...grant,poster:grant.poster.replace('hauau-dev','hauau-prod')},{...grant,poster:grant.poster+'&id=b'},
+    {...grant,poster:'https://example.test/v1/a?url=x'},{...grant,poster:endpoint+'?id=a&version=1'}]) {
+    const result=await visit(rejected);
+    assert.equal(result.button.className,'retry');
+    assert.equal(result.image.src,undefined);
+    await result.retry(grant);
+    assert.deepEqual(result.calls,[endpoint+'?id=a',endpoint+'?id=a']);
+    assert.equal(result.frames.length,0);
+    assert.equal(result.image.src,grant.poster);
+  }
+  const worker='https://example.test/v1/a';
+  const {calls,button,image,frames,timers}=await visit({...grant,poster:worker},undefined,'hauau-prod');
+  assert.deepEqual(calls,[endpoint.replace('hauau-dev','hauau-prod')+'?id=a']);
+  assert.equal(image.src,worker);
+  button.click({isTrusted:false});
+  assert.equal(frames.length,0);
+  [...timers.keys()][0]();
+  assert.equal(image.src,undefined);
+  assert.equal(button.className,'retry');
+  const valid=await visit({id:'a'});
+  valid.button.click({isTrusted:true});
+  valid.button.click({isTrusted:true});
+  assert.equal(valid.frames.length,1);
+  assert.equal(valid.frames[0].src,'/embed.html#/embed?avatarId=a');
+  assert.equal(valid.frames[0].hauauEmbedAvatar,'a');
+  const listeners={},scripts=[];
+  const location={hash:'#/feed/other',pathname:'/embed.html'};
+  const window={frameElement:valid.frames[0],addEventListener(key,fn){listeners[key]=fn;}};
+  const history={replaceState(_,title,path){location.hash=new URL(path,'https://example.test').hash;}};
+  const document={querySelector:()=>({remove(){}}),getElementById:()=>({remove(){}}),
+    createElement:()=>({}),body:{append:script=>scripts.push(script.src)}};
+  runInNewContext(source,{window,location,history,document});
+  assert.deepEqual(scripts,['flutter_bootstrap.js']);
+  assert.equal(location.hash,'#/embed?avatarId=a');
+  for (const listener of [listeners.popstate,listeners.hashchange]){
+    location.hash='#/feed/other';
+    listener({stopImmediatePropagation(){}});
+    assert.equal(location.hash,'#/embed?avatarId=a');
+  }
+  listeners['flutter-first-frame']();
+  assert.equal(valid.frames[0].className,'ready');
+});
+
+// Run in the browser in place of the network-loaded SDK. No startup helpers
+// from index.html are installed. The built Flutter entry and renderer are real.
+function embedFirebaseFixture(unavailable) {
+  if (!window.frameElement?.hauauEmbedAvatar) return;
+  const report = (route,value='') => fetch('/fixture/'+route+'?'+encodeURIComponent(String(value).slice(0,250)));
+  console.error=(...args)=>report('error',args);
+  addEventListener('error',event=>report('error',event.message+' '+event.error?.dartException+' '+event.error?.stack));
+  addEventListener('unhandledrejection',event=>report('error',event.reason));
+  const apps = new Map(),guest='hauau-embed-guest';
+  window.firebase_core = {
+    SDK_VERSION:'local',registerVersion(){},
+    initializeApp(options,name='[DEFAULT]') { const app={options,name};apps.set(name,app);return app; },
+    getApp(name='[DEFAULT]') { if (!apps.has(name)) throw new Error('app/no-app'); return apps.get(name); },
+    getApps:()=>[...apps.values()],
+  };
+  const loggedOut = fn => {queueMicrotask(()=>fn(null));return ()=>{};};
+  window.firebase_auth = {initializeAuth:app=>({app,authStateReady:async()=>{},
+    get currentUser(){if(app.name!==guest)report('error','Read default account');return null;},
+    onAuthStateChanged:loggedOut,onIdTokenChanged:loggedOut})};
+  let revoke,granted=true;
+  window.firebase_firestore = {
+    DocumentReference:class{},GeoPoint:class{},Timestamp:class{},VectorValue:class{},Bytes:class{},
+    memoryLocalCache:()=>({}),initializeFirestore:app=>({app}),getFirestore:app=>({app}),
+    doc:(firestore,path)=>({firestore,path,id:path.split('/').pop()}),
+    onSnapshot(ref,options,next) {
+      const metadata={fromCache:false,hasPendingWrites:false};
+      if(ref.firestore.app.name!==guest || !['publicAvatarDirectory/changes','avatars/demo/community/feed'].includes(ref.path))
+        report('error','Unexpected subscription '+ref.path);
+      else if(ref.path==='avatars/demo/community/feed') report('comments');
+      else revoke=()=>next({ref,id:ref.id,exists:()=>false,data:()=>undefined,metadata});
+      queueMicrotask(()=>next({ref,id:ref.id,exists:()=>true,data:()=>({}),metadata}));
+      return ()=>{};
+    },
+  };
+  window.firebase_functions = {
+    getFunctions:app=>({app}),httpsCallable:({app},name)=>async request=>{
+      if(app.name!==guest || request.embed!==true) report('error','Wrong session '+name);
+      if(request.avatarId==='demo' && (name==='getMediaTimelineOffers' ||
+          (name==='campaignMediaCheckout' && request.action==='listAvatarBundles'))) return {data:{items:[]}};
+      if(name!=='getPublicAvatars' || request.id!=='demo') report('error','Unexpected call '+name);
+      report(granted?'lookup':'recheck');
+      if(!granted)return {data:{items:[]}};
+      return {data:{items:[{id:'demo',isPublic:true,firstNamePublic:true,firstName:'EmbedDemo',privateChatForMs:60000}]}};
+    },
+  };
+  addEventListener('flutter-first-frame',()=>{
+    report('frame',location.hash);
+    const timer=setInterval(()=>{
+      const view=document.querySelector('flt-glass-pane');
+      (view?.shadowRoot?.querySelector('flt-semantics-placeholder') || document.querySelector('flt-semantics-placeholder'))?.click();
+      const elements=[...(view?.shadowRoot?.querySelectorAll('flt-semantics')||[]),...document.querySelectorAll('flt-semantics')];
+      const visible=text=>elements.some(node=>node.textContent.includes(text) || node.getAttribute('aria-label')?.includes(text));
+      if(granted && visible('EmbedDemo')){
+        report('card');
+        granted=false;
+        revoke();
+      }else if(!granted && !visible('EmbedDemo') && unavailable.some(visible)){
+        clearInterval(timer);
+        if(localStorage.getItem('hauau.profile.login.hauau-dev')!=='active')report('error','Login changed');
+        report('unavailable');
+      }
+    },100);
+  });
+}
+
+const preview = path.resolve(__dirname,'../../build/web-preview');
+test('built embed renders one Flutter card in a guest session and removes it when access is revoked', {
+  skip:!existsSync(chrome)||!existsSync(path.join(preview,'embed.html')),timeout:30000,
+},t=>checkEmbedBrowser(t,true));
+test('embedded frame requests no Flutter files before Play and starts only the authorized card on click', {
+  skip:!existsSync(chrome),timeout:20000,
+},t=>checkEmbedBrowser(t,false));
+
+async function checkEmbedBrowser(t,built) {
+  const web=built?preview:path.resolve(__dirname,'../../web');
+  const unavailable=built?await Promise.all(['de','en'].map(async lang=>
+    JSON.parse(await fs.readFile(path.join(web,'assets/assets/lang/'+lang+'.json'),'utf8'))['access.unavailable'])):[];
+  const index=(await fs.readFile(path.join(web,'index.html'),'utf8')).replace('$FLUTTER_BASE_HREF','/');
+  const poster=(await fs.readFile(path.join(web,'embed.html'),'utf8')).replace('</head>',
+    (built?'<script>('+embedFirebaseFixture+')('+JSON.stringify(unavailable)+')</script>':'<script type="application/json" id="hauau-firebase-release">{"options":{"projectId":"hauau-dev"}}</script>')+
+    '<script>const call=fetch;window.fetch=(url,options)=>call(String(url).startsWith("https://us-central1-hauau-dev.cloudfunctions.net/avatarEmbedPoster?id=demo")?"/poster":url,options);'+
+    'if(!window.frameElement?.hauauEmbedAvatar)localStorage.setItem("hauau.profile.login.hauau-dev","active");</script></head>');
+  const calls=[];
+  const server=http.createServer((req,res)=>{
+    const url=req.url.split('?')[0];
+    calls.push(url.startsWith('/fixture/')?decodeURIComponent(req.url):url);
+    res.setHeader('Cache-Control','no-store');
+    res.setHeader('Content-Security-Policy',"default-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' data: blob:");
+    res.setHeader('Content-Type','text/html');
+    if(url==='/poster')return res.end('{"id":"demo"}');
+    if(url==='/embed.html')return res.end(poster);
+    if(url==='/index.html'||url==='/')return res.end(index);
+    if(built && !url.includes('/.') && !url.includes('.env') &&
+        /^\/(?:flutter_bootstrap\.js|main\.dart\.js(?:_\d+\.part\.js)?|(?:assets|canvaskit)\/[\w/.-]+\.(?:wasm|js|json|otf|ttf|bin|png|svg))$/.test(url)){
+      const ext=path.extname(url);
+      res.setHeader('Content-Type',({'.js':'application/javascript','.wasm':'application/wasm','.json':'application/json'})[ext]||'application/octet-stream');
+      return fs.readFile(path.join(web,url)).then(data=>res.end(data),()=>{res.statusCode=404;res.end();});
+    }
+    if(url==='/flutter_bootstrap.js') {
+      res.setHeader('Content-Type','application/javascript');
+      return res.end('if (location.hash==="#/embed?avatarId=demo" && localStorage.getItem("hauau.profile.login.hauau-dev")==="active"'+
+        ' && !window.hauauCachedOwnerPortrait){call("/entered");window.dispatchEvent(new Event("flutter-first-frame"));}');
+    }
+    res.end('');
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin='http://127.0.0.1:'+server.address().port;
+  const host=http.createServer((req,res)=>{
+    res.setHeader('Content-Type','text/html');
+    const entry=req.url==='/legacy'?'/#/feed/demo':req.url==='/invalid'?'/#/feed/a%2Fb':'/embed.html?avatarId=demo';
+    res.end('<iframe style="position:fixed;inset:0;width:300px;height:400px;border:0" src="'+origin+
+      entry+'"></iframe>');
+  });
+  await new Promise(resolve=>host.listen(0,'127.0.0.1',resolve));
+  const profile=await fs.mkdtemp(path.join(os.tmpdir(),'hauau-embed-'));
+  const browser=spawn(chrome,['--headless','--disable-background-networking','--disable-extensions','--disable-sync',
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--no-first-run','--window-size=660,760','--user-data-dir='+profile,'--remote-debugging-port=0','about:blank'],{stdio:'ignore'});
+  const exited=new Promise(resolve=>browser.once('exit',resolve));
+  let socket;
+  t.after(async()=>{
+    socket?.close();
+    if(browser.exitCode===null&&browser.signalCode===null)browser.kill();
+    await exited;
+    await fs.rm(profile,{recursive:true,force:true,maxRetries:3});
+    host.close();server.close();
+  });
+  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const until=async fn=>{
+    for(let i=0;i<(built?240:120);i++){
+      const error=calls.find(item=>item.startsWith('/fixture/error'));
+      if(error)assert.fail(error+' after '+JSON.stringify(calls.slice(-12)));
+      const value=await fn();if(value)return value;await wait(30);
+    }
+    assert.fail('Timed out waiting for embed: '+JSON.stringify(calls));
+  };
+  const port=await until(async()=>{
+    try {return Number((await fs.readFile(path.join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0]);}
+    catch{return null;}
+  });
+  const [tab]=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+  socket=new WebSocket(tab.webSocketDebuggerUrl);
+  await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
+  let id=0;
+  const pending=new Map();
+  socket.onmessage=event=>{
+    const reply=JSON.parse(event.data), task=pending.get(reply.id);
+    if(!task)return;
+    pending.delete(reply.id);
+    if(reply.error)task.reject(Error(reply.error.message));else task.resolve(reply.result);
+  };
+  const send=(method,params)=>new Promise((resolve,reject)=>{
+    pending.set(++id,{resolve,reject});socket.send(JSON.stringify({id,method,params}));
+  });
+  for(const entry of built?['direct']:['direct','legacy','invalid']){
+    calls.length=0;
+    await send('Page.navigate',{url:'http://127.0.0.1:'+host.address().port+'/'+entry});
+    if(entry==='invalid'){
+      await until(()=>calls.includes('/embed.html'));
+      await wait(180);
+      assert.deepEqual(calls,['/','/embed.html']);
+      continue;
+    }
+    await until(()=>calls.includes('/poster'));
+    await wait(180);
+    assert.deepEqual(calls,entry==='direct'?['/embed.html','/poster']:['/','/embed.html','/poster']);
+    for(const type of ['mousePressed','mouseReleased']){
+      await send('Input.dispatchMouseEvent',{type,button:'left',clickCount:1,x:150,y:200});
+    }
+    if(built){
+      await until(()=>calls.includes('/fixture/card?'));
+      await until(()=>calls.includes('/fixture/unavailable?'));
+      assert.deepEqual(calls.filter(item=>item.startsWith('/fixture/error')),[]);
+      assert.ok(calls.includes('/fixture/frame?#/embed?avatarId=demo'));
+      assert.ok(calls.includes('/fixture/comments?'));
+      assert.equal(calls.filter(item=>item==='/fixture/lookup?').length,1);
+      assert.equal(calls.filter(item=>item==='/fixture/recheck?').length,1);
+      assert.equal(calls.filter(item=>item==='/main.dart.js').length,1);
+      return;
+    }
+    await until(()=>calls.includes('/entered'));
+    assert.deepEqual(calls.slice(-3),['/embed.html','/flutter_bootstrap.js','/entered']);
+    calls.length=0;
+    await send('Page.reload',{});
+    await until(()=>calls.includes('/poster'));
+    await wait(180);
+    assert.deepEqual(calls,entry==='direct'?['/embed.html','/poster']:['/','/embed.html','/poster']);
+  }
+}
+
 async function checkEarlyTabReload(sample) {
   const nav = document.querySelector('.hauau-start-nav');
   const root = document.documentElement;
   const check = (condition, message) => { if (!condition) throw Error(message); };
   const ownerTab = nav.querySelector('a[href="#/avatar-list"]');
   const key = 'early-tab.' + sample;
+  if (sample === 'profile') {
+    const visit = Number(sessionStorage.getItem(key));
+    const nextFrame = () => new Promise(requestAnimationFrame);
+    const catalogUrl = new URL('/assets/assets/lang/de.json?v=1', location.origin).href;
+    if (!visit) {
+      const first = window.hauauProfileCatalog(catalogUrl);
+      check(first && JSON.parse(await first).profile === 'Mein Profil', 'Profile catalog was not shared');
+      check(!window.hauauProfileCatalog(catalogUrl + '0'), 'Catalog crossed release versions');
+      const scope = {uid:'owner', login:1000, at:Date.now()};
+      const store = (part,data) => sessionStorage.setItem('owner.start.v1.fixture.' + part, JSON.stringify({...scope,data}));
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d');
+      context.fillStyle = '#00ee00';
+      context.fillRect(0,0,canvas.width,canvas.height);
+      const jpeg = canvas.toDataURL('image/jpeg').split(',')[1];
+      store('personal', {displayName:'Test Artist',profileImageUrl:'/portrait.jpg',
+        sellerStatus:'profile.sellerDisconnected',sellerAction:'seller.connect'});
+      store('personalPhoto', {url:'/portrait.jpg',jpeg});
+      window.hauauBindProfileReload('fixture','owner',1000,()=>true);
+    } else {
+      check(performance.getEntriesByType('navigation')[0].type === 'reload', 'Expected a real profile reload');
+      const version = JSON.parse(document.getElementById('hauau-firebase-release').textContent).build;
+      check(version === 'release-2', 'Expected the new profile build');
+      if (visit === 1) sessionStorage.setItem('first-receipt', String(window.profileReceipt));
+      if (visit === 2 || visit === 3) check(window.profileReceipt &&
+        String(window.profileReceipt) === sessionStorage.getItem('first-receipt'),
+        'Interrupted reload changed the original deadline');
+      if (visit === 4) {
+        check(window.noPriorProfile && !document.querySelector('[data-profile-preview]'),
+          'Profile survived a sign-in change');
+        return;
+      }
+      await window.profileFrame;
+      check(!window.profilePixelError, window.profilePixelError);
+      check(window.firstProfile?.visible, 'Missing profile before the deferred script on reload ' + visit);
+      await nextFrame();
+      const panel = document.querySelector('[data-profile-preview]');
+      check(panel && panel === window.firstProfile.panel,'Discarded initial profile on reload ' + visit);
+      check(panel?.querySelector('[data-name]').textContent === 'Test Artist' &&
+        panel.querySelector('[data-connect]').textContent === 'Als Verkäufer verbinden',
+        'Empty profile on reload ' + visit);
+      const photo = panel.querySelector('img');
+      await photo.decode();
+      check(!photo.hidden && photo.naturalWidth > 0, 'Cached portrait missing');
+      check(getComputedStyle(document.body).backgroundImage !== 'none', 'Late profile background');
+      if (visit === 1) {
+        const late = window.hauauHoldProfileStart('payment');
+        document.querySelector('[data-start-profile-back]').click();
+        window.hauauFinishSection();
+        check(!panel.isConnected && root.dataset.hauauNextTab === '/home', 'Early back trapped under profile');
+        delete root.dataset.hauauNextTab;
+        late();
+      } else if (visit === 2) {
+        const ready = ['title', 'personal', 'payment'].map(part => window.hauauHoldProfileStart(part));
+        const portraitReady = window.hauauHoldProfileStart('photo');
+        check(!window.hauauHoldProfileStart('account'), 'Hidden controls blocked the profile');
+        window.hauauFinishSection();
+        ready[0]();
+        ready[0]();
+        ready[1]();
+        await nextFrame();
+        check(panel.isConnected, 'Uncovered platform views before final layout');
+        ready[2]();
+        await nextFrame();
+        check(panel.isConnected && photo.isConnected, 'Uncovered an undecoded profile photo');
+        portraitReady();
+        check(!panel.isConnected && !document.getElementById('section-start'), 'Profile never became interactive');
+        await nextFrame(); // The startup observer has disconnected. Firebase is still pending.
+      } else if (visit === 3) {
+        const live = document.createElement('flutter-view');
+        live.innerHTML = '<flt-platform-view><div></div></flt-platform-view>';
+        document.body.append(live);
+        const slot = live.querySelector('div');
+        const late = window.hauauHoldProfileStart('payment');
+        let edits = 0;
+        panel.querySelector('[data-edit-personal]').click();
+        window.hauauFinishSection();
+        await nextFrame();
+        await nextFrame();
+        check(!panel.isConnected, 'Unmeasurable profile part blocked input after Flutter took over');
+        window.hauauBindProfileReload('fixture','owner',1000,()=>true);
+        window.hauauRenderProfilePart(slot,'personal',{title:'Personendaten',name:'Test Artist'},()=>edits++);
+        late();
+        await nextFrame();
+        check(edits === 1, 'Early edit click lost');
+        slot.querySelector('[data-edit-personal]').click();
+        check(edits === 2, 'Profile not interactive after handoff');
+      }
+    }
+    sessionStorage.setItem(key, String(visit + 1));
+    location.reload();
+    return 'reloading';
+  }
   if (sample.startsWith('detail-')) {
     const source='#/feed/private?view=owner&from=favorites';
     const rowIds=()=>[...document.querySelectorAll('#avatar-list-start [data-row]')].map(e=>e.dataset.row);
@@ -414,13 +861,23 @@ async function checkEarlyTabReload(sample) {
 
 test('a tab chosen before Flutter survives an immediate reload in both navigation handlers', {
   skip: !existsSync(chrome), timeout: 20000
-}, async t => {
+}, t => checkEarlyReloads(t, false));
+
+if (process.platform === 'darwin' && process.env.HAUAU_PROFILE_WEBKIT === '1') {
+  test('WebKit paints profile pixels on consecutive reloads before the deferred script',
+    {timeout: 30000}, t => checkEarlyReloads(t, true));
+}
+
+async function checkEarlyReloads(t, webkit) {
   const web = path.resolve(__dirname, '../../web');
   const index = await fs.readFile(path.join(web, 'index.html'), 'utf8');
   const bridge = await fs.readFile(path.join(web, 'avatar-list-start.js'));
   const shellReady = index.match(/<script>window\.hauauOwnerPhoto\?\.shellReady\(\);[^<]*<\/script>/)[0];
-  const cases = ['inline','bridge','history','signed-out','detail-handoff','detail-reload','detail-changed'];
+  const cases = webkit ? ['profile'] : ['inline','bridge','history','signed-out','detail-handoff','detail-reload','detail-changed','profile'];
   const visits = [];
+  let catalogs = 0, portraits = 0;
+  const frames = new Map();
+  const widths = [];
   const done = Promise.withResolvers();
   const server = http.createServer(async (req,res) => {
     const url = new URL(req.url,'http://localhost');
@@ -434,8 +891,26 @@ test('a tab chosen before Flutter survives an immediate reload in both navigatio
       else if (sample === cases.at(-1)) done.resolve();
       return;
     }
+    if (url.pathname === '/profile-painted') {
+      const visit = Number(url.searchParams.get('visit'));
+      if (!frames.has(visit)) done.reject(Error('Unexpected profile frame ' + visit));
+      widths.push(Number(url.searchParams.get('width')));
+      frames.get(visit)?.resolve();
+      frames.delete(visit);
+      res.writeHead(204).end();
+      return;
+    }
     if (url.pathname === '/avatar-list-start.js') {
-      res.writeHead(200, {'Content-Type':'text/javascript'}).end(bridge);
+      const frame = frames.get(Number(url.searchParams.get('probe')));
+      if (frame) await frame.promise;
+      res.writeHead(200, {'Content-Type':'text/javascript','Cache-Control':'no-store'}).end(bridge);
+      return;
+    }
+    const profileRequest = webkit || req.headers.referer?.includes('?case=profile');
+    if (profileRequest && url.pathname === '/portrait.jpg') portraits++;
+    if (profileRequest && url.pathname === '/assets/assets/lang/de.json') {
+      catalogs++;
+      res.writeHead(200, {'Content-Type':'application/json'}).end(await fs.readFile(path.join(web,'../assets/lang/de.json')));
       return;
     }
     if (url.pathname !== '/' || !cases.includes(sample)) { res.writeHead(404).end(); return; }
@@ -448,7 +923,17 @@ test('a tab chosen before Flutter survives an immediate reload in both navigatio
       if ('${sample}'==='detail-changed' && sessionStorage.getItem('early-tab.detail-changed')) user.uid='other';
       localStorage.setItem('hauau.profile.login.fixture',JSON.stringify(user));`;
     const next = cases[cases.indexOf(sample) + 1];
-    const nextHash = next?.startsWith('detail-') ? '#/feed/private?view=owner&from=favorites' : '#/favorites?lang=de';
+    const number = visits.filter(item => item === 'profile').length;
+    const profileReload = sample === 'profile' && number > 1;
+    const changed = profileReload && number === 5;
+    if (sample === 'profile') session += `localStorage.setItem('flutter.language_code','"de"');
+      if (${number} === 2) sessionStorage.removeItem('hauau.avatarListLocale');
+      else sessionStorage.setItem('hauau.avatarListLocale','de');
+      if (${changed}) localStorage.setItem('hauau.profile.login.fixture',JSON.stringify(
+        {project:'fixture', uid:'owner', login:2000, member:true}));
+      if (!sessionStorage.getItem('early-tab.profile')) sessionStorage.removeItem('hauau.start.labels.v2');`;
+    const nextHash = next === 'profile' ? '#/my-profile' :
+      next?.startsWith('detail-') ? '#/feed/private?view=owner&from=favorites' : '#/favorites?lang=de';
     const check = `async () => {
       let error;
       try { if (await (${checkEarlyTabReload.toString()})(${JSON.stringify(sample)}) === 'reloading') return; }
@@ -456,23 +941,61 @@ test('a tab chosen before Flutter survives an immediate reload in both navigatio
       await fetch('/result?case=${sample}', {method:'POST',body:JSON.stringify({error})});
       if (!error && ${!!next}) location.href='/?case=${next}${nextHash}';
     }`;
-    const probe = sample === 'bridge' || sample === 'history' || sample.startsWith('detail-')
+    if (profileReload && !changed) frames.set(visits.length, Promise.withResolvers());
+    const inline = changed ? "window.noPriorProfile = !document.querySelector('[data-profile-preview]');" : profileReload ? `{
+      const panel = document.querySelector('[data-profile-preview]');
+      window.profileReceipt = JSON.parse(sessionStorage.getItem('hauau.avatarList.reload'))?.at;
+      window.firstProfile = {panel, visible:!window.hauauFinishSection &&
+        document.querySelector('[data-profile-part=title]')?.textContent === 'Mein Profil' &&
+        panel?.querySelector('[data-name]').textContent === 'Test Artist' &&
+        panel.querySelector('[data-connect]').textContent === 'Als Verkäufer verbinden' &&
+        panel.querySelector('[data-profile-photo] img:not([hidden])')?.src.startsWith('data:image/jpeg') &&
+        !document.querySelector('.hauau-start-nav').hidden};
+      window.profileFrame = (async () => {
+        let width = 0;
+        try {
+          if (!window.firstProfile.visible) throw Error('Missing profile before deferred script on reload ${number - 1} (hidden=' + document.hidden + ')');
+          await panel.querySelector('img').decode();
+          await new Promise(requestAnimationFrame);
+          const parts = {title:'[data-profile-part=title]', name:'[data-name]',
+            photo:'[data-profile-photo] img', payment:'[data-profile-part=payment] h2',
+            status:'[data-seller-summary] small', action:'[data-connect]', footer:'nav a'};
+          const regions = {};
+          for (const [name,selector] of Object.entries(parts)) {
+            const box = document.querySelector(selector).getBoundingClientRect();
+            if (!box.width || !box.height) throw Error('Missing profile element ' + name);
+            regions[name] = [box.left, box.top, box.right, box.bottom];
+          }
+          const measured = innerWidth;
+          width = ${webkit ? 'await window.webkit.messageHandlers.profileFrame.postMessage(regions)' : 'innerWidth'};
+          if (width !== measured) throw Error('Incorrect viewport ' + measured);
+        } catch (error) { window.profilePixelError = String(error); }
+        await fetch('/profile-painted?visit=${visits.length}&width=' + width, {method:'POST'});
+      })();
+    }` : '';
+    const probe = sample === 'bridge' || sample === 'history' || sample === 'profile' || sample.startsWith('detail-')
       ? "addEventListener('DOMContentLoaded'," + check + ');' : '(' + check + ')();';
     res.writeHead(200, {'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store',
-      'Content-Security-Policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'"});
+      'Content-Security-Policy':"default-src 'self'; img-src 'self' data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'"});
     res.end(index.replace('$FLUTTER_BASE_HREF','/').replace('<head>','<head><script>'+session+'</script>')
-      .replace('<!-- hauau-firebase-release -->',sample.startsWith('detail-')?
-        '<script id="hauau-firebase-release" type="application/json">{"build":"release-1","sdk":"1.0.0","options":{"projectId":"fixture"}}</script>':'')
-      .replace(shellReady,shellReady+'<script>'+probe+'</script>'));
+      .replace('<!-- hauau-firebase-release -->',sample.startsWith('detail-') || sample === 'profile' ?
+        `<script id="hauau-firebase-release" type="application/json">{"build":"release-${profileReload ? 2 : 1}","sdk":"1.0.0","options":{"projectId":"fixture"}}</script>`:'')
+      .replaceAll('avatar-list-start.js?', 'avatar-list-start.js?probe=' + visits.length + '&')
+      .replace(shellReady,shellReady+'<script>'+inline+probe+'</script>'));
   });
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
   const profile = await fs.mkdtemp(path.join(os.tmpdir(),'hauau-early-tabs-'));
-  const browser = spawn(chrome,['--headless','--disable-background-networking','--disable-extensions',
-    '--no-first-run','--disable-sync','--user-data-dir='+profile,
-    'http://127.0.0.1:'+server.address().port+'/?case=inline#/favorites?lang=de'],{stdio:'ignore'});
+  const local = 'http://127.0.0.1:' + server.address().port;
+  const browser = webkit
+    ? spawn('swift',[path.resolve(web,'../test/support/profile_reload_webkit.swift'),
+        local+'/?case=profile#/my-profile'],{stdio:['ignore','ignore','inherit']})
+    : spawn(chrome,['--headless','--disable-background-networking','--disable-extensions',
+        '--no-first-run','--disable-sync','--user-data-dir='+profile,
+        local+'/?case=inline#/favorites?lang=de'],{stdio:'ignore'});
   const exited = new Promise(resolve => browser.once('exit',resolve));
   browser.once('error',done.reject);
-  const deadline = setTimeout(()=>done.reject(Error('No early tab result from Chrome after '+visits.join(', '))),15000);
+  const deadline = setTimeout(()=>done.reject(Error('No early tab result after '+visits.join(', '))),webkit?26000:15000);
+  exited.then(()=>done.reject(Error('Browser exited after profile frames ' + widths.join(', '))));
   t.after(async () => {
     clearTimeout(deadline);
     if (browser.exitCode === null && browser.signalCode === null) browser.kill();
@@ -481,7 +1004,13 @@ test('a tab chosen before Flutter survives an immediate reload in both navigatio
     server.close();
   });
   await done.promise;
-});
+  assert.equal(visits.filter(name=>name === 'profile').length, 5);
+  assert.equal(frames.size,0);
+  assert.equal(widths.length,3);
+  assert.equal(catalogs, 2, 'Only one startup catalog request per release');
+  assert.equal(portraits, 0, 'A cached profile does not request the original image');
+  if (webkit) assert.deepEqual(widths, [498,390,900]);
+}
 
 test('a same-login favorite reload paints its rows before the first contentful paint', {
   skip: !existsSync(chrome), timeout: 20000
@@ -720,6 +1249,7 @@ test('one four-link footer survives startup, route selection, overlays and retur
   const web = path.resolve(__dirname,'../../web');
   const script = await fs.readFile(path.join(web,'avatar-list-start.js'));
   const feed = await fs.readFile(path.join(web,'guest-discovery-start.js'));
+  const landing = await fs.readFile(path.join(web,'guest-landing.js'));
   const index = await fs.readFile(path.join(web,'index.html'),'utf8');
   const scripts = index.match(/<script[^>]+src="(?:avatar-list-start|flutter_bootstrap)\.js[^"]*"[^>]*><\/script>/g);
   assert.equal(scripts.length, 2);
@@ -730,6 +1260,10 @@ test('one four-link footer survives startup, route selection, overlays and retur
       // Flutter's mock bundle arrives first. Browser execution must still wait for the bridge.
       setTimeout(()=>res.end(script),100);
       return;
+    }
+    if (req.url.startsWith('/guest-landing.js')) {
+      res.writeHead(200, {'Content-Type':'application/javascript'});
+      res.end(landing); return;
     }
     if (req.url.startsWith('/flutter_bootstrap.js')) {
       res.writeHead(200, {'Content-Type':'application/javascript'});
@@ -744,6 +1278,7 @@ test('one four-link footer survives startup, route selection, overlays and retur
       'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'"});
     // Simulate a returning tab. Only the presence of its owner shell is used for first paint.
     const session = `<script>sessionStorage.setItem('hauau.start.firebase.v1', '{"options":{"projectId":"fixture"}}');
+      if (location.hash === '#/my-profile') sessionStorage.setItem('hauau.avatarListLocale','de');
       sessionStorage.setItem('owner.start.v1.fixture.profile', '');</script>`;
     const shellReady = index.match(/<script>window\.hauauOwnerPhoto\?\.shellReady\(\);[^<]*<\/script>/)?.[0];
     assert.ok(shellReady);

@@ -37,6 +37,7 @@ class _Posts implements CircleService {
   @override
   final avatarId = 'avatar-a';
   int next = 0, position = 0;
+  int chatDuration = 60000;
   static const length = 2000;
   @override
   Stream<String?> memberRevisions(String circleId, String uid) =>
@@ -61,6 +62,7 @@ class _Posts implements CircleService {
           'points': 5,
           'redeemPoints': 0,
           'chatReady': next == 2,
+          'privateChatForMs': next == 2 ? chatDuration : 0,
         };
       case 'start':
         return {'play': 'session', 'position': position};
@@ -351,6 +353,12 @@ void main() {
       );
       await t.pageBack();
       await t.pumpAndSettle();
+      service.chatDuration = 0;
+      await enter();
+      expect(chat, findsNothing);
+      await t.pageBack();
+      await t.pumpAndSettle();
+      service.chatDuration = 60000;
       await enter();
       expect(chat, findsOneWidget);
       service.revisions.add('v2');

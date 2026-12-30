@@ -49,8 +49,12 @@ const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const campaignSeats_1 = require("./campaignSeats");
 const mediaPricing_1 = require("./mediaPricing");
 const campaignArtistIndex_1 = require("./campaignArtistIndex");
+const galleryStorageTier_1 = require("./galleryStorageTier");
 const storedVideoPreview_1 = require("./storedVideoPreview");
 const kinds = Object.keys(mediaPricing_1.mediaFolders);
+async function publicRow(avatar) {
+    return { ...(0, campaignArtistIndex_1.avatarRow)(avatar), picture: await (0, campaignArtistIndex_1.artistPicture)(avatar) };
+}
 const words = (value) => Array.isArray(value) ? value.filter((s) => typeof s === 'string').slice(0, 32) : [];
 const fold = (s) => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('de');
 async function avatarSearch(d) {
@@ -62,7 +66,7 @@ async function avatarSearch(d) {
         const page = await (0, campaignCatalog_1.catalogPage)({ kind: 'all', query: search, cursor: d.cursor.media });
         const ids = [...new Set(page.items.map(i => i.avatarId))];
         const avatars = ids.length ? await db.getAll(...ids.map(id => db.doc('avatars/' + id))) : [];
-        return { items: avatars.filter(campaignArtistIndex_1.eligible).map(campaignArtistIndex_1.avatarRow), next: page.next ? { media: page.next } : null };
+        return { items: await Promise.all(avatars.filter(campaignArtistIndex_1.eligible).map(publicRow)), next: page.next ? { media: page.next } : null };
     }
     let query = db.collection('avatars').orderBy(admin.firestore.FieldPath.documentId()).limit(25);
     if ((_b = d.cursor) === null || _b === void 0 ? void 0 : _b.after) {
@@ -77,9 +81,9 @@ async function avatarSearch(d) {
     const items = avatars.flatMap(a => {
         const row = (0, campaignArtistIndex_1.avatarRow)(a), owner = users.get(row.ownerId);
         const fields = [row.owner, a.get('firstName'), a.get('lastName'), a.get('nickname'), owner === null || owner === void 0 ? void 0 : owner.get('displayName'), owner === null || owner === void 0 ? void 0 : owner.get('email'), ...row.tags].filter(Boolean).join(' ');
-        return terms.every(term => fold(fields).includes(term)) ? [row] : [];
+        return terms.every(term => fold(fields).includes(term)) ? [publicRow(a)] : [];
     });
-    return { items, next: page.size === 25 ? { after: page.docs[24].id } : terms.length && !search.includes('@') ? { media: { group: 0 } } : null };
+    return { items: await Promise.all(items), next: page.size === 25 ? { after: page.docs[24].id } : terms.length && !search.includes('@') ? { media: { group: 0 } } : null };
 }
 async function myAvatars(uid, after) {
     if (after && !(0, mediaPricing_1.validMediaId)(after))
@@ -102,7 +106,7 @@ async function avatarMedia(d, ownerId) {
     const index = (_b = (_a = d.cursor) === null || _a === void 0 ? void 0 : _a.group) !== null && _b !== void 0 ? _b : 0;
     if (!Number.isInteger(index) || index < 0 || index >= kinds.length)
         throw new https_1.HttpsError('invalid-argument', 'Ungültige Seite.');
-    const mediaType = kinds[index], row = (0, campaignArtistIndex_1.avatarRow)(avatar);
+    const mediaType = kinds[index], row = ownerId ? (0, campaignArtistIndex_1.avatarRow)(avatar) : await publicRow(avatar);
     let query = avatar.ref.collection(mediaPricing_1.mediaFolders[mediaType]).orderBy(admin.firestore.FieldPath.documentId()).limit(32);
     if ((_c = d.cursor) === null || _c === void 0 ? void 0 : _c.after) {
         if (!(0, mediaPricing_1.validMediaId)(d.cursor.after))
@@ -111,7 +115,7 @@ async function avatarMedia(d, ownerId) {
     }
     const docs = await query.get();
     const videosRequested = mediaType === 'video' && ownerId === undefined && d.prepareVideo === true;
-    const media = docs.docs.filter(v => typeof v.get('url') === 'string' && v.get('url'));
+    const media = await (0, galleryStorageTier_1.usableGalleryMedia)(docs.docs.filter(v => typeof v.get('url') === 'string' && v.get('url')));
     const [items, videoPreviews] = await Promise.all([(0, campaignApplications_1.participation)(media.map(v => ({ ...row, mediaType, documentId: v.id,
             mediaId: v.get('id') || v.id, name: (0, campaignCatalog_1.clean)(v.get('originalFileName')) || v.id, tags: words(v.get('tags')), category: (0, campaignCatalog_1.clean)(v.get('category')),
             version: (0, campaignSeats_1.sourceVersion)({ key: (0, mediaPricing_1.mediaKey)([avatar.id, mediaType, v.id]), sellerId: row.ownerId, mediaUrl: (0, mediaPricing_1.identityUrl)(v.data()), sourceCreatedAt: v.createTime }) }))),
@@ -147,7 +151,7 @@ async function bookmark(uid, input, available) {
         const accounts = await (0, stripeAccountOwner_1.activeAccountOwners)(db, [uid, o.sellerId], tx);
         if (!(0, campaignArtistIndex_1.eligible)(o.avatar) || !accounts.has(uid) || !accounts.has(o.sellerId))
             throw new https_1.HttpsError('not-found', 'Avatar nicht verfügbar.');
-        const item = (0, campaignApplications_1.requestItem)(o);
+        const item = { ...(0, campaignApplications_1.requestItem)(o), picture: await (0, campaignArtistIndex_1.artistPicture)(o.avatar, tx) };
         tx.set(bookmarks(uid).doc(o.key), { available, item, at: admin.firestore.FieldValue.serverTimestamp() });
         return { item };
     });
@@ -238,7 +242,6 @@ exports.suggestCampaignCandidates = (0, https_1.onCall)({ region: 'us-central1',
     const picks = rankedOwners(rows, ranking, limit);
     if (picks.length !== limit)
         throw new https_1.HttpsError('unavailable', 'KI-Auswahl war unvollständig. Bitte erneut versuchen.');
-    const avatars = await admin.firestore().getAll(...picks.map(i => admin.firestore().doc('avatars/' + i.avatarId)));
-    return { items: await (0, campaignApplications_1.participation)(picks.flatMap((i, n) => (0, campaignArtistIndex_1.eligible)(avatars[n]) && avatars[n].get('userId') === i.ownerId ? [{ ...i, picture: (0, campaignArtistIndex_1.avatarRow)(avatars[n]).picture }] : [])) };
+    return { items: await (0, campaignApplications_1.participation)(await (0, campaignApplications_1.currentSelections)(picks)) };
 });
 //# sourceMappingURL=campaignDiscovery.js.map

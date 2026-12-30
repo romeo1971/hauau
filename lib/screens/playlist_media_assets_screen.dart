@@ -15,15 +15,18 @@ import 'package:provider/provider.dart';
 import '../models/profile_media.dart';
 import '../services/media_service.dart';
 import '../services/playlist_service.dart';
+import '../services/playlist_gallery_access.dart';
 import '../theme/app_theme.dart';
 
 class PlaylistMediaAssetsScreen extends StatefulWidget {
+  final PlaylistGalleryAccess access;
   final String avatarId;
   final List<AvatarMedia> preselected;
   final String? playlistId; // optional: für Bereinigung
   const PlaylistMediaAssetsScreen({
     super.key,
     required this.avatarId,
+    required this.access,
     this.preselected = const [],
     this.playlistId,
   });
@@ -50,12 +53,32 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
   final _initializing = <String, Future<VideoPlayerController>>{};
   final _thumbnailLookups =
       <(String, AvatarMediaType, String, String), Future<String?>>{};
-  final _audio = PlaylistAudio();
+  late final _audio = PlaylistAudio(canPlay: _canPlay);
+  bool _canPlay(String url) =>
+      _all.any((m) => m.url == url && widget.access.allows(m));
+
+  void _accessChanged() {
+    if (!mounted) return;
+    _audio.recheckAccess();
+    for (final url
+        in _videoCtrls.keys.where((url) => !_canPlay(url)).toList()) {
+      _initializing.remove(url);
+      unawaited(_videoCtrls.remove(url)?.dispose());
+    }
+    setState(() {
+      if (!widget.access.current) {
+        _all = [];
+        _selected.clear();
+      }
+    });
+  }
+
   StreamSubscription<Map<String, dynamic>>? _settingsChanges;
 
   @override
   void initState() {
     super.initState();
+    widget.access.addListener(_accessChanged);
     _load();
     _search.addListener(
       () => setState(() => _term = _search.text.toLowerCase()),
@@ -64,6 +87,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
 
   @override
   void dispose() {
+    widget.access.removeListener(_accessChanged);
     _settingsChanges?.cancel();
     for (final c in _videoCtrls.values) {
       c.dispose();
@@ -76,6 +100,10 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
   }
 
   Future<void> _load() async {
+    if (!widget.access.current ||
+        widget.access.visit.avatarId != widget.avatarId) {
+      return;
+    }
     // Hero-URLs laden (imageUrls/videoUrls aus AvatarData)
     Set<String> heroUrls = {};
     try {
@@ -87,6 +115,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
       debugPrint('❌ Fehler beim Laden der Hero-URLs: $e');
     }
 
+    if (!mounted || !widget.access.current) return;
     final list = await _mediaSvc.list(
       widget.avatarId,
       visit: AvatarSectionSession.lookup(widget.avatarId),
@@ -98,7 +127,8 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
             widget.playlistId!,
             visit: AvatarSectionSession.lookup(widget.avatarId),
           );
-    if (!mounted) return;
+    if (!mounted || !widget.access.current) return;
+    widget.access.useLoadedRows();
     _links = PlaylistMediaLinks(list, rows);
     final visit = AvatarSectionSession.lookup(widget.avatarId);
     void showEligible(Set<String> excluded) {
@@ -112,7 +142,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     }
 
     _settingsChanges = visit?.gallerySettingsChanges.listen((fields) {
-      if (mounted) {
+      if (mounted && widget.access.current) {
         setState(() => showEligible(ProfileMedia.galleryExclusions(fields)));
       }
     });
@@ -136,7 +166,11 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
         // Beim Zurückgehen aktuelle Auswahl als Ergebnis zurückgeben
         if (_saving) return false;
         final result = _all
-            .where((m) => _selected.contains(m.identity))
+            .where(
+              (m) =>
+                  _selected.contains(m.identity) &&
+                  (widget.playlistId != null || widget.access.allows(m)),
+            )
             .toList();
         Navigator.pop(context, result);
         return false;
@@ -359,6 +393,14 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
           itemBuilder: (ctx, i) {
             final m = items[i];
             final sel = _selected.contains(m.identity);
+            if (!widget.access.allows(m)) {
+              return LockedPlaylistFile(
+                media: m,
+                onRemove: sel && !_saving
+                    ? () => _toggleAsset(m, selected: true)
+                    : null,
+              );
+            }
             return GestureDetector(
               onTap: _saving ? null : () => _toggleAsset(m, selected: sel),
               child: Column(
@@ -558,18 +600,30 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
         _videoCtrls[url] = controller;
         try {
           await controller.initialize();
-          if (!mounted) throw StateError('Preview closed');
+          if (!mounted ||
+              !_canPlay(url) ||
+              !identical(_videoCtrls[url], controller)) {
+            throw StateError('Preview closed');
+          }
           await controller.setVolume(0);
-          if (!mounted) throw StateError('Preview closed');
+          if (!mounted ||
+              !_canPlay(url) ||
+              !identical(_videoCtrls[url], controller)) {
+            throw StateError('Preview closed');
+          }
           return controller;
         } catch (_) {
-          _initializing.remove(url);
-          if (_videoCtrls.remove(url) != null) await controller.dispose();
+          if (identical(_videoCtrls[url], controller)) {
+            _initializing.remove(url);
+            _videoCtrls.remove(url);
+            await controller.dispose();
+          }
           rethrow;
         }
       });
 
   Future<String?> _missingThumbnail(AvatarMedia media) async {
+    if (!widget.access.allows(media)) return null;
     final type = media.type;
     final avatar = media.avatarId;
     final folder = FirebaseStorage.instance.ref(
@@ -579,6 +633,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     final pending = _thumbFolders.putIfAbsent(key, folder.listAll);
     try {
       final listing = await pending;
+      if (!mounted || !widget.access.allows(media)) return null;
       // Legacy uploads can have an embedded ID distinct from their document key.
       // A flat basename may also match two IDs (e.g. "x" and "x_123").
       final neighbours = _links.media
@@ -624,12 +679,12 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
           dated.sort((a, b) => b.$2.compareTo(a.$2));
           winner = dated.first.$1;
         }
-        return await _mediaSvc.attachMissingThumbnail(
-          media,
-          await winner.getDownloadURL(),
-        );
+        final url = await winner.getDownloadURL();
+        if (!mounted || !widget.access.allows(media)) return null;
+        return await _mediaSvc.attachMissingThumbnail(media, url);
       }
       if (type == AvatarMediaType.document) {
+        if (!mounted || !widget.access.allows(media)) return null;
         return await DocThumbService.generateAndStoreThumb(media);
       }
       return null;
@@ -640,7 +695,11 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
   }
 
   Future<void> _toggleAsset(AvatarMedia media, {required bool selected}) async {
-    if (_saving) return;
+    if (_saving ||
+        !widget.access.current ||
+        (!selected && !widget.access.allows(media))) {
+      return;
+    }
     setState(() => _saving = true);
     try {
       final playlist = widget.playlistId;
@@ -651,6 +710,11 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
             ? [for (final key in _links.keysFor(media)) _links.rows[key]!]
             : [_links.newAsset(media)];
         for (final row in rows) {
+          if (!mounted ||
+              !widget.access.current ||
+              (!selected && !widget.access.allows(media))) {
+            return;
+          }
           await _playlistSvc.changeAsset(
             widget.avatarId,
             playlist,
@@ -664,7 +728,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
           }
         }
       }
-      if (!mounted) return;
+      if (!mounted || !widget.access.current) return;
       setState(
         () => selected
             ? _selected.remove(media.identity)
@@ -685,5 +749,43 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+  }
+}
+
+class LockedPlaylistFile extends StatelessWidget {
+  const LockedPlaylistFile({super.key, required this.media, this.onRemove});
+
+  final AvatarMedia media;
+  final VoidCallback? onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
+    return Material(
+      color: Colors.white10,
+      borderRadius: BorderRadius.circular(8),
+      child: Row(
+        children: [
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 6),
+            child: Icon(Icons.lock_outline, color: Colors.white70, size: 18),
+          ),
+          Expanded(
+            child: Text(
+              media.fileName,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white70, fontSize: 12),
+            ),
+          ),
+          if (onRemove != null)
+            IconButton(
+              icon: const Icon(Icons.close, size: 20),
+              tooltip: loc.t('profile.remove'),
+              onPressed: onRemove,
+            ),
+        ],
+      ),
+    );
   }
 }

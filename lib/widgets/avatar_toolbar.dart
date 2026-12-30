@@ -102,7 +102,7 @@ AppBar avatarToolbar({
   required BuildContext context,
   required Widget leading,
   Widget? title,
-  required VoidCallback onSearch,
+  required VoidCallback? onSearch,
   Widget? switchMode,
   Widget? switchMedia,
   Widget? browserActions,
@@ -110,7 +110,7 @@ AppBar avatarToolbar({
   List<Widget> chatActions = const [],
 }) {
   final actionCount =
-      2 +
+      (onSearch == null ? 1 : 2) +
       (switchMode == null ? 0 : 1) +
       (switchMedia == null ? 0 : 1) +
       chatActions.length;
@@ -132,11 +132,12 @@ AppBar avatarToolbar({
         : [
             ?switchMode,
             ?switchMedia,
-            IconButton(
-              icon: const Icon(Icons.search, color: Colors.white),
-              tooltip: MaterialLocalizations.of(context).searchFieldLabel,
-              onPressed: onSearch,
-            ),
+            if (onSearch != null)
+              IconButton(
+                icon: const Icon(Icons.search, color: Colors.white),
+                tooltip: MaterialLocalizations.of(context).searchFieldLabel,
+                onPressed: onSearch,
+              ),
             if (!twoRows) ...chatActions,
             const TimelineCartButton(),
           ],

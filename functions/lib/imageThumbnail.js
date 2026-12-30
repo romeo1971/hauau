@@ -41,6 +41,7 @@ const v1_1 = require("firebase-functions/v1");
 const avatarAccess_1 = require("./avatarAccess");
 const mediaPricing_1 = require("./mediaPricing");
 const config_1 = require("./config");
+const galleryStorageTier_1 = require("./galleryStorageTier");
 // The stored URL is a locator. It never grants direct Storage access.
 function thumbnailUrl(avatar, image, file, generation, project = (0, config_1.activeProjectId)()) {
     const query = new URLSearchParams({ avatar, image, file, generation });
@@ -61,6 +62,8 @@ async function thumbnailFile(db, query, project = (0, config_1.activeProjectId)(
             row.get('saleSuspended') === true)
             return null;
         await (0, avatarAccess_1.assertAvatarViewer)(tx, profile, authenticated !== null && authenticated !== void 0 ? authenticated : null);
+        if (authenticated !== profile.get('userId') && !await (0, galleryStorageTier_1.galleryMediaUsable)(row, tx))
+            return null;
         return { path: `avatars/${avatar}/images/thumbs/${image}_${file}.jpg`, generation };
     }, { readOnly: true });
 }

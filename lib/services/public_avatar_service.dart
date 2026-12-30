@@ -7,6 +7,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../models/avatar_data.dart';
+import 'embed_session.dart';
 import 'owner_start_session.dart';
 import '../web/web_helpers.dart' as web_helpers;
 
@@ -194,6 +195,7 @@ class PublicAvatarPages {
       _live = stream.listen(
         (profile) {
           if (version == _subscriptionVersion) {
+            _lastError = null;
             _results.add(_latest = profile == null ? null : [profile]);
           }
         },
@@ -413,6 +415,29 @@ class PublicFeedClip {
 }
 
 class PublicAvatarService {
+  static AvatarData _feedCard(Map<String, dynamic> row) {
+    if (row.remove('feedVideoUrl') case final String url) {
+      row['training'] = {'heroVideoUrl': url};
+    }
+    return AvatarData.fromMap(row);
+  }
+
+  // The host and the feed share this stream. Expiry suspends the entire
+  // frame even when a nested route is covering the avatar.
+  static PublicAvatarPages embedded(String id) => PublicAvatarPages(
+    () => const Stream.empty(),
+    (_) async => (items: <AvatarData>[], next: null),
+    liveProfile: () => watchPublicProfile(
+      _validId(id) ? _privateRevisions(id) : Stream.value(false),
+      () async {
+        if (!_validId(id)) return null;
+        final row = (await _readPage(id: id, embed: true)).items.firstOrNull;
+        return row?['id'] == id && row?['isPublic'] == true ? row : null;
+      },
+      playback: true,
+    ).map((row) => row == null ? null : _feedCard(row)),
+  );
+
   /// On a private deep link the authorized playback response also contains the
   /// public card and hero. Keep it within this visit and sign-in session.
   static PublicAvatarPages privateEntry(String id) {
@@ -472,12 +497,16 @@ class PublicAvatarService {
     String? after,
     String? search,
     String? discoverFrom,
+    bool embed = false,
     bool playback = false,
     bool feedVideo = false,
     bool favorite = false,
     bool memberHome = false,
   }) async {
-    final call = FirebaseFunctions.instance.httpsCallable('getPublicAvatars');
+    if (EmbedSession.active && (!embed || id != EmbedSession.avatarId)) {
+      return (items: <Map<String, dynamic>>[], next: null);
+    }
+    final call = EmbedSession.functions.httpsCallable('getPublicAvatars');
     final avatars = <Map<String, dynamic>>[];
     final requestedAt = DateTime.now().millisecondsSinceEpoch;
     final result = await call.call({
@@ -486,6 +515,7 @@ class PublicAvatarService {
       'after': ?after,
       'search': ?search,
       'discoverFrom': ?discoverFrom,
+      if (embed) 'embed': true,
       if (playback) 'playback': true,
       if (feedVideo) 'feedVideo': true,
       if (favorite) 'favorite': true,
@@ -529,7 +559,7 @@ class PublicAvatarService {
   }
 
   static Stream<DocumentSnapshot<Map<String, dynamic>>> get _changes =>
-      FirebaseFirestore.instance
+      EmbedSession.firestore
           .doc('publicAvatarDirectory/changes')
           .snapshots(includeMetadataChanges: true)
           .where((snapshot) => !snapshot.metadata.isFromCache);
@@ -622,17 +652,10 @@ class PublicAvatarService {
       yield* serverRevisions();
     }
 
-    AvatarData card(Map<String, dynamic> row) {
-      if (row.remove('feedVideoUrl') case final String url) {
-        row['training'] = {'heroVideoUrl': url};
-      }
-      return AvatarData.fromMap(row);
-    }
-
     List<AvatarData> browserCards(Map<String, dynamic> page) => [
       for (final row in page['items'] as List)
         if (start == null || row['isPublic'] == true)
-          card(_normalizeProfile(Map<String, dynamic>.from(row as Map))),
+          _feedCard(_normalizeProfile(Map<String, dynamic>.from(row as Map))),
     ];
     return PublicAvatarPages(
       changes,
@@ -649,7 +672,7 @@ class PublicAvatarService {
         );
         final cards = [
           for (final row in page.items)
-            if (start == null || row['isPublic'] == true) card(row),
+            if (start == null || row['isPublic'] == true) _feedCard(row),
         ];
         if (start != null) cards.shuffle();
         return (items: cards, next: page.next);

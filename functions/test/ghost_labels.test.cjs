@@ -60,6 +60,11 @@ test('GHOST on an existing owner avatar, private review, zero-euro redemption an
   await assert.rejects(invoke(root,'publish',{id,reviewed:true,points:9,version:'stale'}));
   await invoke(root,'publish',{id,reviewed:true,points:9,version:review.version});
   const before=await hidden();assert.ok(before);assert.equal(before.revealed,false);
+  const subscription=db.doc('ownerStorage/'+owner);
+  const renew=()=>subscription.set({plan:'year',paidUntil:Date.now()+86400000});
+  const expire=()=>subscription.update({paidUntil:Date.now()-1});
+  await offer.collection('audios').doc(documentId).update({storageTier:'premium',storageTierOwner:owner});
+  await renew();
   await offer.collection('audios').doc(documentId).update({explicitContent:true});
   assert.equal((await hidden()).explicitContent,true);
   for(const secret of [artist,title,aid,owner,documentId,file.name,ghost.path])assert.ok(!JSON.stringify(before).includes(secret),secret);
@@ -67,6 +72,12 @@ test('GHOST on an existing owner avatar, private review, zero-euro redemption an
   await buyer.set({credits:31,walletVersion:2});
   await journal.collection('avatars').doc(aid).set({balance:100});
   await assert.rejects(redeemWhiteLabel(uid,d));await wallet.set({balance:18});
+  await expire();
+  assert.equal(await hidden(),undefined);
+  await assert.rejects(invoke(null,'preview',{id,use:'reserved'}),{code:'failed-precondition'});
+  await assert.rejects(redeemWhiteLabel(uid,d));
+  assert.equal((await wallet.get()).get('balance'),18);
+  await renew();
   await assert.rejects(redeemWhiteLabel(uid,{...d,paymentMethod:'credits'}));
   await assert.rejects(redeemWhiteLabel(uid,{...d,expectedPoints:2}));
   for(const [path,value] of [['creditPackageOrders/',{deletionUntil:Date.now()+60000}],['accountErasures/',{phase:'authentication'}]]){
@@ -136,7 +147,10 @@ test('GHOST on an existing owner avatar, private review, zero-euro redemption an
       }
       return s;
     };
+    // Expiration after Stripe reserved the purchase must not cancel delivery.
+    await expire();
     await Promise.all([settleGhostCash(stripe,authSession),settleGhostCash(stripe,authSession)]);
+    await renew();
     assert.equal((await order.get()).get('state'),'paid');
     const transaction=db.doc('users/'+buyerId+'/transactions/ghost_'+id),ledger=await transaction.get();
     assert.equal(ledger.get('invoiceBasis.seller.name'),'Cloudriza UG (haftungsbeschränkt)');
@@ -237,6 +251,9 @@ test('GHOST on an existing owner avatar, private review, zero-euro redemption an
   const released=Date.now()-1000;
   await db.batch().update(ref,{releaseAt:released}).update(db.doc('ghostListings/'+id),{releaseAt:released}).update(db.doc('ghostRevealQueue/'+id),{dueAt:released}).commit();
   assert.equal((await hidden()).artist,artist);await assert.rejects(redeemWhiteLabel(other,d));
+  await expire();
+  assert.equal(await hidden(),undefined);
+  assert.equal((await invoke(uid,'list',{avatarId:ghostId})).rows.find(row=>row.id===id).artist,artist);
   await invoke(root,'withdraw',{id});assert.equal(await hidden(),undefined);
   await revealGhostLabels();await revealGhostLabels();
   const official=(await notice.get()).data();assert.equal(official.artist,artist);assert.equal(official.title,title);

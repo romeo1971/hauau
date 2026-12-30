@@ -15,17 +15,21 @@ function originalTarget(uid, avatar, row, digest, candidates) {
 }
 // Only called after checking discussion access. IDs from the client identify
 // comments in this discussion, never accounts. Read each distinct profile once.
-async function resolveCommentNames(tx, feed, ids, viewer, candidates = []) {
+async function resolveCommentNames(tx, feed, ids, viewer, candidates = [], page) {
     var _a, _b, _c;
     const threads = feed.collection('threads');
     const receipts = feed.collection('receipts');
     const read = async (keys) => {
-        const docs = await tx.getAll(...keys.flatMap(id => [threads.doc(id), receipts.doc(id)]), { fieldMask: ['uid', 'erasingUid', 'digest', 'replyTo', 'comment', 'parentCommentId', 'authorDeleted'] });
-        return keys.map((id, i) => ({ id, row: docs[i * 2], proof: docs[i * 2 + 1] }));
+        if (!keys.length)
+            return [];
+        const docs = await tx.getAll(...keys.flatMap(id => (page === null || page === void 0 ? void 0 : page.has(id))
+            ? [receipts.doc(id)] : [threads.doc(id), receipts.doc(id)]), { fieldMask: ['uid', 'erasingUid', 'digest', 'replyTo', 'comment', 'parentCommentId', 'authorDeleted', 'displayName'] });
+        let pos = 0;
+        return keys.map(id => { var _a; return ({ id, row: (_a = page === null || page === void 0 ? void 0 : page.get(id)) !== null && _a !== void 0 ? _a : docs[pos++], proof: docs[pos++] }); });
     };
     const avatar = feed.parent.parent.id;
     const authors = new Map();
-    const deleted = new Set();
+    const deleted = new Map();
     const targets = new Map();
     const visible = await read(ids);
     const hints = [...new Set([...ids, ...candidates])];
@@ -33,7 +37,7 @@ async function resolveCommentNames(tx, feed, ids, viewer, candidates = []) {
         if (!row.exists)
             return;
         if (row.get('authorDeleted') === true) {
-            deleted.add(id);
+            deleted.set(id, commentName(row.get('displayName')));
             if ((0, mediaPricing_1.validMediaId)(proof.get('replyTo')))
                 targets.set(id, proof.get('replyTo'));
             return;
@@ -41,6 +45,8 @@ async function resolveCommentNames(tx, feed, ids, viewer, candidates = []) {
         if (!proof.exists || proof.get('erasingUid'))
             return;
         const known = proof.get('uid');
+        if (!viewer && !(0, mediaPricing_1.validMediaId)(known))
+            return;
         const parent = row.get('parentCommentId');
         const storedTarget = proof.get('replyTo');
         let target;
@@ -73,10 +79,10 @@ async function resolveCommentNames(tx, feed, ids, viewer, candidates = []) {
         const target = (_a = targets.get(id)) !== null && _a !== void 0 ? _a : '';
         const mentioned = authors.get(target);
         names[id] = {
-            displayName: uid ? (_b = labels.get(uid)) !== null && _b !== void 0 ? _b : '' : '',
+            displayName: (_b = (uid ? labels.get(uid) : deleted.get(id))) !== null && _b !== void 0 ? _b : '',
             ...(deleted.has(id) && { authorDeleted: true }),
             ...(uid === viewer && { mine: true }),
-            ...(row.get('parentCommentId') && { replyToName: mentioned ? (_c = labels.get(mentioned)) !== null && _c !== void 0 ? _c : '' : '' }),
+            ...(row.get('parentCommentId') && { replyToName: (_c = (mentioned ? labels.get(mentioned) : deleted.get(target))) !== null && _c !== void 0 ? _c : '' }),
             ...(deleted.has(target) && { replyToDeleted: true }),
             ...(target && { replyToId: target }),
             ...(mentioned === viewer && { mentionsMe: true }),

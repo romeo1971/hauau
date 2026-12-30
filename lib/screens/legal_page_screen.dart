@@ -3,6 +3,7 @@ import 'package:file_picker/file_picker.dart';
 import '../models/legal_page.dart';
 import '../services/legal_service.dart';
 import '../widgets/app_drawer.dart';
+import '../widgets/legal/privacy.dart';
 
 class LegalPageScreen extends StatefulWidget {
   final String type; // 'terms', 'imprint', 'privacy'
@@ -25,8 +26,8 @@ class _LegalPageScreenState extends State<LegalPageScreen> {
   bool _isHtml = false;
 
   String _htmlToText(String html) {
-    var s = html.replaceAll(RegExp(r'(?i)<br\s*/?>'), '\n');
-    s = s.replaceAll(RegExp(r'(?i)</p>'), '\n\n');
+    var s = html.replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n');
+    s = s.replaceAll(RegExp(r'</(?:p|h1|h2)>', caseSensitive: false), '\n\n');
     s = s.replaceAll(RegExp(r'<[^>]+>'), '');
     return s.trim();
   }
@@ -229,6 +230,12 @@ class _LegalPageScreenState extends State<LegalPageScreen> {
       );
     }
 
+    final page = _legalPage!;
+    var content = page.content;
+    if (widget.type == 'privacy') {
+      content = PrivacyWidget.localizedBody(context, content);
+      if (page.isHtml) content = _htmlToText(content);
+    }
     return SingleChildScrollView(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -250,23 +257,14 @@ class _LegalPageScreenState extends State<LegalPageScreen> {
               color: Colors.grey.shade800,
               borderRadius: BorderRadius.circular(8),
             ),
-            child: _legalPage!.isHtml
-                ? SelectableText(
-                    _legalPage!.content,
-                    style: const TextStyle(
-                      fontSize: 16,
-                      color: Colors.white,
-                      height: 1.5,
-                    ),
-                  )
-                : SelectableText(
-                    _legalPage!.content,
-                    style: const TextStyle(
-                      fontSize: 16,
-                      color: Colors.white,
-                      height: 1.5,
-                    ),
-                  ),
+            child: SelectableText(
+              content,
+              style: const TextStyle(
+                fontSize: 16,
+                color: Colors.white,
+                height: 1.5,
+              ),
+            ),
           ),
           const SizedBox(height: 16),
           Text(

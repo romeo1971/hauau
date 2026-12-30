@@ -59,6 +59,8 @@ const campaignOffers_1 = require("./campaignOffers");
 const campaignCatalog_1 = require("./campaignCatalog");
 const campaignSeats_1 = require("./campaignSeats");
 const mediaMoment_1 = require("./mediaMoment");
+const avatarPublication_1 = require("./avatarPublication");
+const mediaDelivery_1 = require("./mediaDelivery");
 const storedVideoPreview_1 = require("./storedVideoPreview");
 const exec = (0, node_util_1.promisify)(node_child_process_1.execFile);
 const renders = new Map();
@@ -247,6 +249,9 @@ async function publishedOffer(uid, data) {
     return admin.firestore().runTransaction(async (tx) => {
         var _a;
         const offer = await (0, mediaPricing_1.readMediaOffer)(tx, data, creator || curator ? 'historical' : 'offer');
+        const deadline = data.embed === true ? await (0, avatarPublication_1.privateChatDeadline)(offer.avatar, tx) : undefined;
+        if (deadline !== undefined && deadline <= Date.now())
+            throw previewError();
         if (data.timelineVersion && (data.timelineVersion !== (0, campaignSeats_1.sourceVersion)(offer) || data.timelineGeneration !== ((_a = offer.musicRights) === null || _a === void 0 ? void 0 : _a.sourceGeneration)))
             throw previewError();
         if (data.adminMediaView === true && (offer.avatar.get('deleting') || (data.version && data.version !== (0, campaignSeats_1.sourceVersion)(offer))))
@@ -254,7 +259,7 @@ async function publishedOffer(uid, data) {
         if (creator) {
             if (offer.sellerId !== uid || offer.avatar.get('deleting') || data.version !== (0, campaignSeats_1.sourceVersion)(offer))
                 throw previewError();
-            return { ...offer, landingPhoto: false };
+            return { ...offer, landingPhoto: false, deadline };
         }
         const campaign = !curator && data.campaignId ? await (0, campaignOffers_1.accessibleCampaign)(tx, data.campaignId, offer, uid) : null;
         const available = curator || campaign || (!data.campaignId && (await (0, mediaTimeline_1.publishedItems)(tx, uid !== null && uid !== void 0 ? uid : null, offer.avatar, data, offer)).length > 0);
@@ -265,7 +270,7 @@ async function publishedOffer(uid, data) {
         if (!curator && offer.sellerId !== uid && !timelineSong && !await (0, mediaMusicLicense_1.permitsMusicSample)(offer))
             throw new functions.https.HttpsError('failed-precondition', 'Für diesen Inhalt steht keine öffentliche Vorschau zur Verfügung.');
         const landingPhoto = (campaign === null || campaign === void 0 ? void 0 : campaign.get('pageKind')) === 'creator' && !data.timelineVersion && offer.mediaType === 'image';
-        return { ...offer, landingPhoto };
+        return { ...offer, landingPhoto, deadline };
     }, { readOnly: true });
 }
 // The storage trigger and an on-demand request may run in separate instances.
@@ -398,7 +403,7 @@ async function landingPhotoPreview(offer, campaignId, knownVersion) {
 }
 exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds: 240 }).https.onCall(async (data, context) => {
     var _a, _b, _c, _d, _e, _f, _g;
-    const uid = ((_c = (_b = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.token) === null || _b === void 0 ? void 0 : _b.firebase) === null || _c === void 0 ? void 0 : _c.sign_in_provider) === 'anonymous' ? undefined : (_d = context.auth) === null || _d === void 0 ? void 0 : _d.uid;
+    const uid = (data === null || data === void 0 ? void 0 : data.embed) === true || ((_c = (_b = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.token) === null || _b === void 0 ? void 0 : _b.firebase) === null || _c === void 0 ? void 0 : _c.sign_in_provider) === 'anonymous' ? undefined : (_d = context.auth) === null || _d === void 0 ? void 0 : _d.uid;
     const recheck = () => publishedOffer(uid, data);
     // publishedOffer verifies the seller and the exact source version for creator previews.
     const ownerPhoto = !!uid && data.creatorPreview === true && data.mediaType === 'image';
@@ -471,6 +476,18 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
     if ('unchanged' in sample)
         return sample;
     const { cache, metadata } = sample;
+    if (offer.deadline !== undefined && offer.deadline <= Date.now())
+        throw previewError();
+    if (!data.adminPreview && !data.creatorPreview && offer.sellerId !== uid && (0, avatarPublication_1.isLiveAvatar)(offer.avatar) &&
+        (offer.mediaType === 'audio' || offer.mediaType === 'video')) {
+        const config = await (0, mediaDelivery_1.deliverySettings)();
+        if (config) {
+            const url = await (0, mediaDelivery_1.previewUrl)(config, cache, String(metadata.generation), offer.mediaType, Number(metadata.size), offer.deadline)
+                .catch(() => null);
+            if (url)
+                return { version: sample.version, url };
+        }
+    }
     // Storefront previews can use the same response as the timeline. The
     // separate timeline ad player still needs a streamable HTTP URL.
     const storefront = !data.timelineVersion && (data.campaignId || data.creatorPreview === true);

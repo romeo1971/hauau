@@ -1,5 +1,6 @@
 import {paintLook,sceneFor,sceneUrl,analyzeScene,defaultLead,defaultAccent} from './campaign-look.js';
 import {themePreset} from './campaign-themes.js';
+import {landingCatalog,landingDirection} from './campaign-language.js';
 
 // A saved campaign keeps its edition and custom copy for the lifetime of its offer.
 const styles = [
@@ -224,6 +225,20 @@ function openLegalPage(link,root,t,replace=false){
     if(!main?.querySelector('h1'))throw Error();
     if(!dialog.open||!dialog.isConnected)return;
     body.lang='de';body.dir='ltr';
+    // DOMParser does not run the standalone page's localization script.
+    // Reuse the requested shop catalogue, including for a restored header.
+    const locale=link.closest('[lang]')?.lang||'de';
+    if(locale!=='de'&&main.querySelector('[data-copy="privacy.retentionTitle"]')){
+      const labels=await landingCatalog(locale).catch(()=>null);
+      if(!dialog.open||!dialog.isConnected)return;
+      for(const field of main.querySelectorAll('[data-copy]')){
+        const value=labels?.[field.dataset.copy];
+        if(!value)continue;
+        field.textContent=value;
+        field.lang=locale;
+        field.dir=landingDirection(locale);
+      }
+    }
     const links=[...link.parentElement.querySelectorAll('a')];
     for(const a of main.querySelectorAll('a')){
       a.target='_blank';a.rel='noopener';

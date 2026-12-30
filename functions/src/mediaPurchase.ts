@@ -14,7 +14,7 @@ import {campaignAccess,campaignRef} from './campaignOffers';
 import * as functions from 'firebase-functions/v1';
 import * as admin from 'firebase-admin';
 import { requireCreditStage, reserveCreditStage } from './mediaCreditStaging';
-import { checkMediaQuote, checkedCreditPrice, legacyOwnership, MediaOffer, mediaKey, readMediaOffer, requireSingleOffer, runMediaTransaction, scopedReceipt, sourceVersion, validMediaId } from './mediaPricing';
+import { checkMediaQuote, checkedCreditPrice, legacyOwnership, MediaOffer, mediaKey, readMediaSource, requireGalleryMedia, requireSingleOffer, runMediaTransaction, scopedReceipt, sourceVersion, validMediaId } from './mediaPricing';
 import { copyPurchasedAsset, invoicePreviewPath, creditSourceMetadata, creditSourcePath, missingPaidOriginal,PurchasedAsset, purchasedMoment, recoverRetiredLink, releaseCheckoutFiles, sourcePath, stageCheckoutOriginal } from './mediaMoment';
 import { publishedItems, requireReadySeller } from './mediaTimeline';
 import { closeOrder, currentOrder, orderRef, StripeClient, withCartCheck } from './mediaCheckoutReservation';
@@ -126,9 +126,10 @@ async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot,
     const owned = buyer.collection('purchased_media');
     const scoped = owned.doc('media_' + mediaKey(key));
     let offer: MediaOffer;
+    let medium: FirebaseFirestore.DocumentSnapshot;
     try {
       if (data?.deliveryOnly === true) throw new functions.https.HttpsError('not-found', 'No existing delivery');
-      offer = await readMediaOffer(tx, data ?? {},'historical');
+      ({offer,medium}=await readMediaSource(tx,data ?? {}));
     } catch (error) {
       // Older clients can retry with a logical ID alone, even after the offer
       // row has gone. Recover only one unambiguous, server-issued receipt.
@@ -173,10 +174,10 @@ async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot,
       return historicalDelivery(tx, buyer, legacy, offer.mediaId);
     }
     requireSingleOffer(offer);
-    const ghostPoints=data.paymentMethod==='ghost' ? await ghostOffer(tx,uid,offer,data) : 0;
+    const ghostPoints=data.paymentMethod==='ghost' ? await ghostOffer(tx,uid,offer,data,snapshot?'reserved':undefined) : 0;
     const promoted=!ghostPoints && await campaignAccess(tx,data.campaignId,offer);
     if(data.campaignId && !promoted) throw new functions.https.HttpsError('failed-precondition','Kampagnenangebot nicht verfügbar.');
-    if (!ghostPoints && offer.sellerId !== uid && !promoted && !(await publishedItems(tx, uid, offer.avatar, data, offer)).length) {
+    if (!ghostPoints && offer.sellerId !== uid && !promoted && !(await publishedItems(tx, uid, offer.avatar, data, offer, undefined, 'reserved')).length) {
       throw new functions.https.HttpsError('permission-denied', 'Media is not published');
     }
     if (!ghostPoints) checkMediaQuote(offer, typeof data.price === 'number' ? Math.round(data.price * 100) : null, data.currency);
@@ -197,6 +198,9 @@ async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot,
       tx.update(orderRef(active.orderKey), {closing:true});
       return {action: 'close' as const, orderKey:active.orderKey};
     }
+    // Let an earlier card payment reconcile first. Only the server can
+    // supply the staged original on the second pass, checked again below.
+    if(!snapshot)await requireGalleryMedia(tx,medium);
     const path = creditSourcePath(offer);
     if((credits || ghostPoints)&&!path)throw new functions.https.HttpsError('failed-precondition',missingPaidOriginal);
     if (snapshot) {

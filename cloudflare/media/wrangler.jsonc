@@ -1,0 +1,22 @@
+{
+  "name": "hauau-media",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-03-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {"enabled": false},
+  "env": {
+    "dev": {
+      "name": "hauau-media-dev",
+      "vars": {"PROJECT": "hauau-dev"},
+      "r2_buckets": [{"binding": "MEDIA", "bucket_name": "hauau-media-dev", "jurisdiction": "eu"}],
+      "ratelimits": [{"name": "BURST", "namespace_id": "82361", "simple": {"limit": 240, "period": 10}}]
+    },
+    "prod": {
+      "name": "hauau-media-prod",
+      "vars": {"PROJECT": "hauau-prod"},
+      "r2_buckets": [{"binding": "MEDIA", "bucket_name": "hauau-media-prod", "jurisdiction": "eu"}],
+      "ratelimits": [{"name": "BURST", "namespace_id": "82362", "simple": {"limit": 240, "period": 10}}]
+    }
+  }
+}

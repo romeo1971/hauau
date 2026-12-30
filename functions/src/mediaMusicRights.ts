@@ -1,3 +1,4 @@
+import {galleryMediaUsable} from './galleryStorageTier';
 import * as admin from 'firebase-admin';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {identityUrl, mediaFolders, mediaKey, MediaType, runMediaTransaction, sourceVersion, validMediaId} from './mediaPricing';
@@ -34,6 +35,7 @@ export const manageMediaMusicRights = onCall({region:'us-central1',memory:'512Mi
       throw new HttpsError('permission-denied', 'Only the current avatar owner can declare music rights.');
     }
     if (!snapshot.exists) throw new HttpsError('not-found', 'Media not found.');
+    if(requested && !await galleryMediaUsable(snapshot,tx))throw new HttpsError('failed-precondition','Premium media locked.');
     const raw = snapshot.data()!;
     if (expectedUrl !== raw.url) throw new HttpsError('aborted', 'The source file changed.');
     const key = mediaKey([avatarId, mediaType, documentId]);

@@ -19,29 +19,33 @@ export function originalTarget(uid: string, avatar: string, row: Doc, digest: st
 // Only called after checking discussion access. IDs from the client identify
 // comments in this discussion, never accounts. Read each distinct profile once.
 export async function resolveCommentNames(tx: Tx, feed: Ref, ids: string[], viewer: string,
-  candidates: string[] = []) {
+  candidates: string[] = [], page?:ReadonlyMap<string,Doc>) {
   const threads = feed.collection('threads');
   const receipts = feed.collection('receipts');
   const read = async (keys: string[]) => {
-    const docs = await tx.getAll(...keys.flatMap(id => [threads.doc(id), receipts.doc(id)]),
-      {fieldMask: ['uid', 'erasingUid', 'digest', 'replyTo', 'comment', 'parentCommentId', 'authorDeleted']});
-    return keys.map((id, i) => ({id, row: docs[i * 2], proof: docs[i * 2 + 1]}));
+    if (!keys.length) return [];
+    const docs = await tx.getAll(...keys.flatMap(id => page?.has(id)
+      ? [receipts.doc(id)] : [threads.doc(id), receipts.doc(id)]),
+      {fieldMask: ['uid', 'erasingUid', 'digest', 'replyTo', 'comment', 'parentCommentId', 'authorDeleted', 'displayName']});
+    let pos = 0;
+    return keys.map(id => ({id, row: page?.get(id) ?? docs[pos++], proof: docs[pos++]}));
   };
   const avatar = feed.parent.parent!.id;
   const authors = new Map<string,string>();
-  const deleted = new Set<string>();
+  const deleted = new Map<string,string>();
   const targets = new Map<string,string>();
   const visible = await read(ids);
   const hints = [...new Set([...ids, ...candidates])];
   function identify({id, row, proof}: {id:string; row:Doc; proof:Doc}) {
     if (!row.exists) return;
     if (row.get('authorDeleted') === true) {
-      deleted.add(id);
+      deleted.set(id, commentName(row.get('displayName')));
       if (validMediaId(proof.get('replyTo'))) targets.set(id, proof.get('replyTo'));
       return;
     }
     if (!proof.exists || proof.get('erasingUid')) return;
     const known = proof.get('uid');
+    if (!viewer && !validMediaId(known)) return;
     const parent = row.get('parentCommentId');
     const storedTarget = proof.get('replyTo');
     let target: string | undefined;
@@ -72,10 +76,10 @@ export async function resolveCommentNames(tx: Tx, feed: Ref, ids: string[], view
     const target = targets.get(id) ?? '';
     const mentioned = authors.get(target);
     names[id] = {
-      displayName: uid ? labels.get(uid) ?? '' : '',
+      displayName: (uid ? labels.get(uid) : deleted.get(id)) ?? '',
       ...(deleted.has(id) && {authorDeleted:true}),
       ...(uid === viewer && {mine: true}),
-      ...(row.get('parentCommentId') && {replyToName: mentioned ? labels.get(mentioned) ?? '' : ''}),
+      ...(row.get('parentCommentId') && {replyToName: (mentioned ? labels.get(mentioned) : deleted.get(target)) ?? ''}),
       ...(deleted.has(target) && {replyToDeleted:true}),
       ...(target && {replyToId:target}),
       ...(mentioned === viewer && {mentionsMe: true}),

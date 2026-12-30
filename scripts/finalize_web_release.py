@@ -45,7 +45,7 @@ if config_import:
         raise ValueError("Missing public web Firebase options")
     if expected_project and options["projectId"] != expected_project:
         raise ValueError("Firebase project does not match Dart entry point")
-    for name in ("promotion", "kampagnen-admin", "creator-landing", "kasse", "ghost-return"):
+    for name in ("promotion", "kampagnen-admin", "creator-landing", "kasse", "ghost-return", "embed"):
         page = output / (name + ".html")
         page.write_text(bind_standalone_firebase(page.read_text(), options))
 
@@ -129,15 +129,22 @@ for script in ("avatar-playback-v1.js", "hero-sound.js", "home-video.js", "priva
 # The source HTML also carries these labels for an unfinalized Flutter debug
 # run. For every hosted build derive them from its actual LocalizationService catalogs.
 keys = set(re.findall(r'data-copy="([^"]+)"', html.split('id="guest-landing-template">', 1)[1].split('</template>', 1)[0]))
-keys.add("language.chooseTitle")
+keys.update(("language.chooseTitle", "profile", "avatars.setup.back"))
 language_dir = Path("assets/lang")
 english = json.loads((language_dir / "en.json").read_text())
 copy = {}
+embed_labels = {}
 for file in sorted(language_dir.glob("*.json")):
     if file.name == "lang.template.json":
         continue
     catalog = json.loads(file.read_text())
+    embed_labels[file.stem] = [catalog["avatars.details.playTooltip"], catalog["campaignShop.retryTranslation"]]
     copy[file.stem] = {key: catalog.get(key) or english[key] for key in sorted(keys)}
+embed_page = output / "embed.html"
+embed_page.write_text(embed_page.read_text().replace(
+    "bootstrap.src = 'flutter_bootstrap.js'", f"bootstrap.src = 'flutter_bootstrap.js?v={release}'").replace(
+    'id="embed-labels">{}</script>',
+    'id="embed-labels">' + json.dumps(embed_labels,ensure_ascii=False,separators=(",",":")).replace("<","\\u003c") + '</script>'))
 encoded_copy = json.dumps(copy, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
 html = re.sub(r'(<script type="application/json" id="guest-landing-labels">).*?(</script>)',
               lambda match: match[1] + encoded_copy + match[2], html, flags=re.DOTALL)

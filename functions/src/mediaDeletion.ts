@@ -1016,6 +1016,10 @@ export async function resolveAbandonedGalleryUpload(
     }
     if (data.explicitContent===true)fields.explicitContent=true;
     if (durationMs !== undefined) fields.durationMs = durationMs;
+    if(data.storagePermit?.storageTier==='premium'){
+      fields.storageTier='premium';
+      fields.storageTierOwner=data.ownerUid;
+    }
     tx.create(target, {...fields, url, storagePath:name, mediaCreatedAt:FieldValue.serverTimestamp()});
     if (expiredDeletion) tx.create(expiryReceipt, {handledAt:FieldValue.serverTimestamp()});
     else tx.delete(job.ref);

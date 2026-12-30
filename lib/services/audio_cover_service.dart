@@ -4,6 +4,7 @@ import 'package:firebase_storage/firebase_storage.dart';
 import 'package:image/image.dart' as img;
 import '../models/media_models.dart';
 import 'audio_cover_draft.dart';
+import 'embed_session.dart';
 import 'media_service.dart';
 
 class AudioCoverService {
@@ -34,6 +35,9 @@ class AudioCoverService {
     String? avatarId,
     bool readDocument = false,
   }) async {
+    // Guest embeds only use the published cover URLs supplied with the offer.
+    // Never probe the owner's legacy Storage directories from this frame.
+    if (EmbedSession.active) return media.coverImages ?? const [];
     final owner = avatarId ?? media.avatarId;
     if (readDocument) {
       final snapshot = await _document(

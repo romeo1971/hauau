@@ -3,6 +3,7 @@ import {https} from 'firebase-functions/v1';
 import {assertAvatarViewer} from './avatarAccess';
 import {validMediaId} from './mediaPricing';
 import {activeProjectId} from './config';
+import {galleryMediaUsable} from './galleryStorageTier';
 
 // The stored URL is a locator. It never grants direct Storage access.
 export function thumbnailUrl(avatar:string, image:string, file:string, generation:string, project=activeProjectId()) {
@@ -23,6 +24,7 @@ export async function thumbnailFile(db:FirebaseFirestore.Firestore, query:Record
         row.get('thumbnailSource')!==row.get('url') || row.get('rightsUid')!==profile.get('userId') ||
         row.get('saleSuspended')===true) return null;
     await assertAvatarViewer(tx,profile,authenticated ?? null);
+    if(authenticated!==profile.get('userId') && !await galleryMediaUsable(row,tx))return null;
     return {path:`avatars/${avatar}/images/thumbs/${image}_${file}.jpg`,generation};
   },{readOnly:true});
 }

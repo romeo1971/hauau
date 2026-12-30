@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:country_picker/country_picker.dart' show CountryLocalizations;
 import 'widgets/campaign_entry.dart';
 import 'widgets/app_drawer.dart';
+import 'widgets/avatar_embed.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -23,6 +24,7 @@ import 'widgets/responsive_content_wrapper.dart';
 import 'screens/auth_screen.dart';
 import 'services/video_stream_service.dart';
 import 'services/auth_service.dart';
+import 'services/embed_session.dart';
 import 'services/avatar_section_session.dart';
 import 'services/language_service.dart';
 import 'services/localization_service.dart';
@@ -40,10 +42,12 @@ import 'screens/bol_screen.dart';
 import 'screens/avatar_review_facts_screen.dart';
 import 'screens/credits_shop_screen.dart' deferred as credits;
 import 'screens/payment_overview_screen.dart';
+import 'screens/subscription_screen.dart';
 import 'screens/seller_sales_screen.dart' deferred as sales;
 import 'screens/payment_methods_screen.dart' deferred as payment_methods;
 import 'screens/home_navigation_screen.dart';
 import 'screens/explore_screen.dart';
+import 'services/public_avatar_service.dart';
 import 'widgets/guest_avatar_discovery.dart';
 import 'screens/user_profile_public_screen.dart';
 import 'screens/user_profile_screen.dart';
@@ -83,6 +87,7 @@ Future<void> bootstrapHauauApp({
   required FirebaseOptions firebaseOptions,
 }) async {
   WidgetsFlutterBinding.ensureInitialized();
+  final embedded = HauauApp._initialEmbedId != null;
   final detailsEntry =
       kIsWeb && Uri.base.fragment.split('?').first == '/avatar-details';
   final favoritesEntry =
@@ -91,7 +96,7 @@ Future<void> bootstrapHauauApp({
   final languageReady = localization?.useLanguageCode(
     HauauApp._favoriteStartLanguage(),
   );
-  if (kIsWeb) {
+  if (kIsWeb && !embedded) {
     final uri = Uri.tryParse(Uri.base.fragment);
     if (uri != null) {
       final page =
@@ -121,21 +126,20 @@ Future<void> bootstrapHauauApp({
       'Firebase build configuration does not match the Dart entry point',
     );
   }
-  if (kIsWeb) {
+  await EmbedSession.initialize(firebaseOptions);
+  if (kIsWeb && !embedded) {
     web.recordStartupFirebaseApp();
     if (web.hasHomeDiskHint) startPrivateHomeReload();
   }
 
   // Firestore: Offline-Persistenz deaktivieren, um LevelDB-LOCKs zu vermeiden (z.B. bei parallel laufenden Instanzen)
   try {
-    FirebaseFirestore.instance.settings = const Settings(
-      persistenceEnabled: false,
-    );
+    EmbedSession.firestore.settings = const Settings(persistenceEnabled: false);
   } catch (_) {
     // still starten – falls Settings bereits gesetzt wurden
   }
 
-  if (kIsWeb && FirebaseAuth.instance.currentUser != null) {
+  if (kIsWeb && !embedded && FirebaseAuth.instance.currentUser != null) {
     final initial = Uri.tryParse(Uri.base.fragment);
     if (initial != null && _isOwnerSection(initial)) {
       final id = PlaylistPage.match(initial.pathSegments) != null
@@ -159,12 +163,14 @@ Future<void> bootstrapHauauApp({
   if (!kIsWeb) await GoogleSignIn.instance.initialize();
 
   // Firebase Auth Sprache auf Gerätesprache setzen
-  final authLanguage = FirebaseAuth.instance.setLanguageCode(null);
-  if (detailsEntry) {
-    // The device language is independent of mounting the owner editor.
-    authLanguage.ignore();
-  } else {
-    await authLanguage;
+  if (!embedded) {
+    final authLanguage = FirebaseAuth.instance.setLanguageCode(null);
+    if (detailsEntry) {
+      // The device language is independent of mounting the owner editor.
+      authLanguage.ignore();
+    } else {
+      await authLanguage;
+    }
   }
 
   // Debug: Base-URL ausgeben immer
@@ -346,9 +352,25 @@ Widget _selectedPlaylist(
   );
 }
 
+// The app shares one selectable region. Never transfer its selection to the
+// next route or let copied text include the previous page after navigation.
+class _PageSelection extends NavigatorObserver {
+  final key = GlobalKey<SelectionAreaState>();
+
+  @override
+  void didChangeTop(Route<dynamic> topRoute, Route<dynamic>? previousTopRoute) {
+    if (previousTopRoute == null) return;
+    key.currentState?.selectableRegion.clearSelection();
+  }
+}
+
 class HauauApp extends StatelessWidget {
+  static final _selection = _PageSelection();
   const HauauApp({super.key, this.startupLocalization});
   final LocalizationService? startupLocalization;
+  // Keep the frame bound to its launch avatar when a child route opens.
+  static final _initialEmbedId = EmbedSession.avatarId;
+  static final _signInTarget = kIsWeb ? avatarSignInTarget(Uri.base) : null;
 
   static const _supportedLocales = <Locale>[
     Locale('en'),
@@ -440,6 +462,7 @@ class HauauApp extends StatelessWidget {
         }
         return MaterialApp(
           title: 'hauau - HOW•ARE•U',
+          navigatorObservers: [_selection],
           localizationsDelegates: const [
             CountryLocalizations.delegate,
             GlobalMaterialLocalizations.delegate,
@@ -628,9 +651,24 @@ class HauauApp extends StatelessWidget {
             ),
           ),
           builder: (context, child) {
-            return ResponsiveContentWrapper(child: child ?? const SizedBox());
+            if (_initialEmbedId case final id?) {
+              child = _AvatarEmbedGuard(
+                avatarId: id,
+                child: child ?? const SizedBox(),
+              );
+            }
+            return ResponsiveContentWrapper(
+              child: Overlay.wrap(
+                child: SelectionArea(
+                  key: _selection.key,
+                  child: child ?? const SizedBox(),
+                ),
+              ),
+            );
           },
-          home: landingSignIn
+          home: _initialEmbedId != null
+              ? null
+              : landingSignIn
               ? context.watch<LocalizationService>().canDisplay(desiredCode)
                     ? const PasswordGate(
                         child: Scaffold(
@@ -656,11 +694,65 @@ class HauauApp extends StatelessWidget {
                 )
               : const _ResumeRouter(),
           debugShowCheckedModeBanner: false,
+          // Start with just the bound card, without a home route underneath.
+          onGenerateInitialRoutes: _initialEmbedId != null
+              ? (name) => [
+                  MaterialPageRoute<void>(
+                    settings: RouteSettings(name: name),
+                    builder: (context) =>
+                        _embeddedFeed(context, _initialEmbedId!),
+                  ),
+                ]
+              : _signInTarget == null
+              ? null
+              : (_) => [
+                  publicFeedRoute(
+                    RouteSettings(name: publicFeedPath(_signInTarget!)),
+                    _signInTarget!,
+                  ),
+                  if (FirebaseAuth.instance.currentUser?.isAnonymous != false)
+                    PageRouteBuilder<void>(
+                      opaque: false,
+                      transitionDuration: Duration.zero,
+                      reverseTransitionDuration: Duration.zero,
+                      pageBuilder: (_, _, _) => const ScaffoldMessenger(
+                        child: Scaffold(
+                          backgroundColor: Colors.transparent,
+                          body: PasswordGate(
+                            child: FeedSignInScreen(returnToAvatar: true),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
           onGenerateRoute: (settings) {
+            if (_initialEmbedId case final id?) {
+              return _embeddedRoute(settings, id);
+            }
             final name = settings.name ?? '';
             // Public Avatar Route: /avatar/<slug>
             try {
               final uri = Uri.parse(name);
+              if (avatarEmbedId(uri) case final id?) {
+                if (kIsWeb) {
+                  // A late hash change must go through the public guest frame.
+                  web.navigateTo(avatarEmbedLink(Uri.base.origin, id)).ignore();
+                  return MaterialPageRoute<void>(
+                    settings: settings,
+                    builder: (_) => const SizedBox.shrink(),
+                  );
+                }
+                return MaterialPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => _AvatarEmbedGuard(
+                    avatarId: id,
+                    child: Navigator(
+                      onGenerateRoute: (settings) =>
+                          _embeddedRoute(settings, id),
+                    ),
+                  ),
+                );
+              }
               if (uri.path == '/media/checkout' &&
                   MediaCheckoutReturn.mediaSessionId(uri) != null) {
                 return MaterialPageRoute<void>(
@@ -822,96 +914,99 @@ class HauauApp extends StatelessWidget {
             } catch (_) {}
             return null; // Standard-Routing benutzen
           },
-          routes: {
-            for (final entry in _deferredRoutes.entries)
-              if (!_ownerSections.containsKey(entry.key))
-                entry.key: entry.value.build,
-            for (final entry in _legacyPlaylists.entries)
-              entry.key: (context) => _playlistPage(context, entry.value),
-            '/payment-overview': (_) => const PaymentOverviewScreen(),
-            '/home': (context) =>
-                const PasswordGate(child: HomeNavigationScreen()),
-            '/my-profile': (context) =>
-                const PasswordGate(child: HomeNavigationScreen.profile()),
-            '/seller-onboarding': (_) => StreamBuilder<User?>(
-              stream: FirebaseAuth.instance.authStateChanges(),
-              initialData: FirebaseAuth.instance.currentUser,
-              builder: (context, account) {
-                final user = account.data;
-                if (user == null &&
-                    account.connectionState == ConnectionState.waiting) {
-                  return const Scaffold(
-                    body: Center(child: CircularProgressIndicator()),
-                  );
-                }
-                if (web.hasSectionStart &&
-                    ModalRoute.isCurrentOf(context) == true) {
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (!context.mounted ||
-                        ModalRoute.isCurrentOf(context) != true ||
-                        !web.hasSectionStart) {
-                      return;
-                    }
-                    web.finishSectionStart();
-                    if (web.takeStartupTab() == '/home') {
-                      Navigator.of(context).maybePop();
-                    }
-                  });
-                }
-                return user == null
-                    ? const AuthScreen()
-                    : UserProfileScreen(key: ValueKey(user.uid));
-              },
-            ),
-            // Embed-Route: erwartet avatarId via Query (?avatarId=...) oder Route-Args
-            '/embed': (context) => const _EmbedAvatarPage(),
-            '/favorites': (context) {
-              final source = ModalRoute.settingsOf(context)?.arguments;
-              return PasswordGate(
-                child: HomeNavigationScreen(
-                  initialIndex: 2,
-                  initialFavoriteAvatar: source is FavoriteAvatarReturn
-                      ? source
-                      : null,
-                ),
-              );
-            },
-            '/profile': (context) => const UserProfilePublicScreen(),
-            '/avatar-upload': (context) => const AvatarUploadMemoriesScreen(),
-            '/avatar-list': (context) => const PasswordGate(
-              child: HomeNavigationScreen(initialIndex: 1),
-            ),
-            '/moments': (context) =>
-                const PasswordGate(child: HomeNavigationScreen.moments()),
-            '/shared-moments': (context) =>
-                const PasswordGate(child: HomeNavigationScreen.moments()),
-            // Stripe-Return-Ziel – wichtig, damit Uri (inkl. session_id) NICHT verloren geht
-            '/media/checkout': (context) => const _MediaCheckoutPage(),
-            '/legal-terms': (context) => const TermsWidget(),
-            '/legal-imprint': (context) => const ImprintWidget(),
-            '/legal-privacy': (context) => const PrivacyWidget(),
-            '/support': (context) => Scaffold(
-              appBar: AppBar(
-                title: Text(context.watch<LocalizationService>().t('help')),
-              ),
-              body: ListView(
-                padding: const EdgeInsets.all(16),
-                children: [
-                  const ContractLinks(),
-                  TextButton.icon(
-                    icon: const Icon(Icons.email_outlined),
-                    label: const Text('support@hauau.de'),
-                    onPressed: () =>
-                        launchUrl(Uri.parse('mailto:support@hauau.de')),
+          routes: _initialEmbedId != null
+              ? const {}
+              : {
+                  for (final entry in _deferredRoutes.entries)
+                    if (!_ownerSections.containsKey(entry.key))
+                      entry.key: entry.value.build,
+                  for (final entry in _legacyPlaylists.entries)
+                    entry.key: (context) => _playlistPage(context, entry.value),
+                  '/payment-overview': (_) => const PaymentOverviewScreen(),
+                  '/subscription': (_) =>
+                      const PasswordGate(child: SubscriptionScreen()),
+                  '/home': (context) =>
+                      const PasswordGate(child: HomeNavigationScreen()),
+                  '/my-profile': (context) =>
+                      const PasswordGate(child: HomeNavigationScreen.profile()),
+                  '/seller-onboarding': (_) => StreamBuilder<User?>(
+                    stream: FirebaseAuth.instance.authStateChanges(),
+                    initialData: FirebaseAuth.instance.currentUser,
+                    builder: (context, account) {
+                      final user = account.data;
+                      if (user == null &&
+                          account.connectionState == ConnectionState.waiting) {
+                        return const Scaffold(
+                          body: Center(child: CircularProgressIndicator()),
+                        );
+                      }
+                      if (web.hasSectionStart &&
+                          ModalRoute.isCurrentOf(context) == true) {
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (!context.mounted ||
+                              ModalRoute.isCurrentOf(context) != true ||
+                              !web.hasSectionStart) {
+                            return;
+                          }
+                          web.finishSectionStart();
+                          if (web.takeStartupTab() == '/home') {
+                            Navigator.of(context).maybePop();
+                          }
+                        });
+                      }
+                      return user == null
+                          ? const AuthScreen()
+                          : UserProfileScreen(key: ValueKey(user.uid));
+                    },
                   ),
-                ],
-              ),
-            ),
-            '/firebase-test': (context) => const FirebaseTestScreen(),
-            '/avatar-creation': (context) => const AvatarCreationScreen(),
-            '/language': (context) => const LanguageScreen(),
-            // Avatar Editor wird jetzt über Avatar Details aufgerufen
-          },
+                  '/favorites': (context) {
+                    final source = ModalRoute.settingsOf(context)?.arguments;
+                    return PasswordGate(
+                      child: HomeNavigationScreen(
+                        initialIndex: 2,
+                        initialFavoriteAvatar: source is FavoriteAvatarReturn
+                            ? source
+                            : null,
+                      ),
+                    );
+                  },
+                  '/profile': (context) => const UserProfilePublicScreen(),
+                  '/avatar-upload': (context) =>
+                      const AvatarUploadMemoriesScreen(),
+                  '/avatar-list': (context) => const PasswordGate(
+                    child: HomeNavigationScreen(initialIndex: 1),
+                  ),
+                  '/moments': (context) =>
+                      const PasswordGate(child: HomeNavigationScreen.moments()),
+                  '/shared-moments': (context) =>
+                      const PasswordGate(child: HomeNavigationScreen.moments()),
+                  // Stripe-Return-Ziel – wichtig, damit Uri (inkl. session_id) NICHT verloren geht
+                  '/media/checkout': (context) => const _MediaCheckoutPage(),
+                  ..._legalRoutes,
+                  '/support': (context) => Scaffold(
+                    appBar: AppBar(
+                      title: Text(
+                        context.watch<LocalizationService>().t('help'),
+                      ),
+                    ),
+                    body: ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        const ContractLinks(),
+                        TextButton.icon(
+                          icon: const Icon(Icons.email_outlined),
+                          label: const Text('support@hauau.de'),
+                          onPressed: () =>
+                              launchUrl(Uri.parse('mailto:support@hauau.de')),
+                        ),
+                      ],
+                    ),
+                  ),
+                  '/firebase-test': (context) => const FirebaseTestScreen(),
+                  '/avatar-creation': (context) => const AvatarCreationScreen(),
+                  '/language': (context) => const LanguageScreen(),
+                  // Avatar Editor wird jetzt über Avatar Details aufgerufen
+                },
           // Engineering-Observer entfernt
         );
       },
@@ -922,6 +1017,10 @@ class HauauApp extends StatelessWidget {
         Provider<AuthService>(create: (_) => AuthService()),
         ChangeNotifierProvider<LanguageService>(
           create: (_) => LanguageService(
+            auth: EmbedSession.auth,
+            watchProfile: EmbedSession.active
+                ? (_) => const Stream.empty()
+                : null,
             initialLanguageCode: initialCode,
             supportedLanguageCodes: _supportedLocales
                 .map((locale) => locale.toLanguageTag())
@@ -1071,76 +1170,75 @@ class _MediaCheckoutPageState extends State<_MediaCheckoutPage> {
   }
 }
 
-/// Leichte Embed-Seite: fordert Login, leitet danach in AvatarDetails (embed=true)
-class _EmbedAvatarPage extends StatefulWidget {
-  const _EmbedAvatarPage();
+final _legalRoutes = <String, WidgetBuilder>{
+  '/legal-terms': (_) => const TermsWidget(),
+  '/legal-imprint': (_) => const ImprintWidget(),
+  '/legal-privacy': (_) => const PrivacyWidget(),
+};
+
+Route<dynamic> _embeddedRoute(RouteSettings settings, String id) =>
+    avatarEmbedRoute(
+      settings,
+      avatar: (context) => _embeddedFeed(context, id),
+      legal: _legalRoutes,
+    );
+
+Widget _embeddedFeed(BuildContext context, String id) => ExploreScreen(
+  initialAvatarId: id,
+  publicEntry: true,
+  embeddedPages: context.read<PublicAvatarPages>(),
+);
+
+class _AvatarEmbedGuard extends StatefulWidget {
+  const _AvatarEmbedGuard({required this.avatarId, required this.child});
+  final String avatarId;
+  final Widget child;
+
   @override
-  State<_EmbedAvatarPage> createState() => _EmbedAvatarPageState();
+  State<_AvatarEmbedGuard> createState() => _AvatarEmbedGuardState();
 }
 
-class _EmbedAvatarPageState extends State<_EmbedAvatarPage> {
-  User? _user;
-  late final Stream<User?> _authStream;
-  String _avatarId = '';
-  bool _navigated = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _authStream = FirebaseAuth.instance.authStateChanges();
-    _extractAvatarId();
-  }
-
-  void _extractAvatarId() {
-    try {
-      // 1) Query ?avatarId=...
-      final uri = Uri.base;
-      final fromQuery = (uri.queryParameters['avatarId'] ?? '').trim();
-      if (fromQuery.isNotEmpty) {
-        _avatarId = fromQuery;
-        return;
-      }
-      // 2) Pfad /embed/<avatarId>
-      final seg = uri.pathSegments;
-      if (seg.isNotEmpty && seg.first == 'embed' && seg.length >= 2) {
-        _avatarId = seg[1].trim();
-      }
-    } catch (_) {}
-  }
+class _AvatarEmbedGuardState extends State<_AvatarEmbedGuard> {
+  late final pages = PublicAvatarService.embedded(widget.avatarId);
 
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<User?>(
-      stream: _authStream,
+    return StreamBuilder<List<AvatarData>?>(
+      stream: pages.results,
       builder: (context, snap) {
-        _user = snap.data;
-        if (snap.connectionState == ConnectionState.waiting) {
-          return const Scaffold(
-            backgroundColor: Colors.black,
-            body: Center(child: CircularProgressIndicator()),
+        final avatar = snap.data?.firstOrNull;
+        if (avatar != null &&
+            avatar.id == widget.avatarId &&
+            avatar.offersPrivateChat) {
+          return Provider<PublicAvatarPages>.value(
+            value: pages,
+            child: AvatarEmbed(avatarId: widget.avatarId, child: widget.child),
           );
         }
-        if (_user == null) {
-          // Login erforderlich
-          return const AuthScreen();
-        }
-        // Eingeloggt → sauber in Avatar Details navigieren (embed)
-        if (!_navigated) {
-          _navigated = true;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            Navigator.of(context).pushReplacementNamed(
-              '/avatar-details',
-              arguments: {
-                'avatarId': _avatarId,
-                'embed': true,
-                'fromScreen': 'embed',
-              },
-            );
-          });
-        }
-        return const Scaffold(
-          backgroundColor: Colors.black,
-          body: Center(child: CircularProgressIndicator()),
+        return Material(
+          color: Colors.black,
+          child: Center(
+            child:
+                snap.hasError ||
+                    widget.avatarId.isEmpty ||
+                    snap.connectionState == ConnectionState.done
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        context.watch<LocalizationService>().t(
+                          'access.unavailable',
+                        ),
+                      ),
+                      if (widget.avatarId.isNotEmpty)
+                        IconButton(
+                          onPressed: pages.retry,
+                          icon: const Icon(Icons.refresh),
+                        ),
+                    ],
+                  )
+                : const CircularProgressIndicator(),
+          ),
         );
       },
     );

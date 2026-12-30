@@ -94,7 +94,7 @@ test('name search uses real cursors, indexes legacy pages once and honors curren
   assert.deepEqual((await query('Hidden')).items,[]);
 });
 
-test('Live stays public while private playback and visitor chat follow the owner subscription', async () => {
+test('Live stays public while embeds, private playback and visitor chat follow the owner subscription', async () => {
   const db=admin.firestore(), owner='publishing-owner', fan='free-fan';
   const avatar=db.doc('avatars/term-test'), term=db.doc('ownerStorage/'+owner);
   const read=async (options={},auth)=> (await getPublicAvatars.run({auth,data:{id:avatar.id,...options}})).items;
@@ -103,6 +103,10 @@ test('Live stays public while private playback and visitor chat follow the owner
   const chat=uid=>beginChatTurn(db.doc('avatarUserChats/'+uid+'_'+avatar.id),uid,avatar.id,
     'term-test-question-001','Hi','circle','v1');
   await avatar.set({userId:owner,isPublic:true,training:{heroVideoUrl:'example.mp4'},publicationEpoch:7});
+  await db.doc('ownerStorage/'+fan).set({plan:'year',paidUntil:Date.now()+60000});
+  assert.deepEqual(await read({embed:true},visitor),[]);
+  await assert.rejects(read({embed:true,playback:true},visitor),{code:'invalid-argument'});
+  await assert.rejects(read({embed:true,favorite:true},visitor),{code:'invalid-argument'});
   assert.equal((await read())[0].privateChatForMs,0);
   assert.deepEqual(await read({playback:true},visitor),[]);
   assert.deepEqual(await read({feedVideo:true}),[{id:avatar.id,feedVideoUrl:'example.mp4'}]);
@@ -112,6 +116,11 @@ test('Live stays public while private playback and visitor chat follow the owner
   await assert.rejects(chat(fan),{code:'permission-denied'});
   await assert.rejects(chat(owner),{code:'permission-denied'});
   await term.set({plan:'year',paidUntil:Date.now()+60000});
+  const [embedded]=await read({embed:true});
+  assert.equal(embedded.id,avatar.id);
+  assert.ok(embedded.privateChatForMs>0);
+  assert.equal(embedded.feedVideoUrl,'example.mp4');
+  assert.equal(embedded.playback,undefined);
   assert.ok((await read())[0].privateChatForMs>0);
   assert.ok((await read({playback:true},visitor))[0].playback);
   const guest={uid:'guest-fixture',token:{firebase:{sign_in_provider:'anonymous'}}};
@@ -121,18 +130,82 @@ test('Live stays public while private playback and visitor chat follow the owner
   await assert.rejects(read({playback:true}),e=>e.code==='unauthenticated');
   const turn=await chat(fan);
   await term.update({paidUntil:Date.now()-1});
+  assert.deepEqual(await read({embed:true},visitor),[]);
   assert.equal((await read())[0].privateChatForMs,0);
   assert.deepEqual(await read({playback:true},visitor),[]);
   await assert.rejects(turn.finish('Old result',[],0),{code:'permission-denied'});
   await turn.release();
   await term.update({paidUntil:Date.now()+60000,publicationEpoch:1234});
+  assert.equal((await read({embed:true}))[0].id,avatar.id);
   assert.ok((await read())[0].privateChatForMs>0);
   const next=await beginChatTurn(db.doc('avatarUserChats/'+fan+'_'+avatar.id),fan,avatar.id,'renewed-question-0001','Hello','circle','v1');
   await next.finish('Hello',[],0);
   await avatar.update({isPublic:false});
+  assert.deepEqual(await read({embed:true}),[]);
   assert.deepEqual(await read(),[{id:avatar.id,isPublic:false,guestVisible:true}]);
   assert.deepEqual(await read({feedVideo:true}),[]);
   await assert.rejects(chat(fan),{code:'permission-denied'});
+});
+
+test('Premium gallery links expire in discovery, private access and campaigns, including pending profile updates',async()=>{
+  const {avatarAccess}=require('../lib/avatarAccess');
+  const {profileStoragePatch}=require('../lib/profileStorageTier');
+  const {avatarMedia}=require('../lib/campaignDiscovery');
+  const {getMomentAvatarLabels}=require('../lib/momentAvatarLabels');
+  const {mediaKey}=require('../lib/mediaPricing');
+  const db=admin.firestore(),avatar=db.collection('avatars').doc(),owner='profile-storage-owner';
+  const subscription=db.doc('ownerStorage/'+owner);
+  const path=name=>avatar.path+'/'+name, url=name=>'gs://'+project+'.appspot.com/'+path(name);
+  const cover=url('images/cover.jpg'),hidden=url('images/hidden.jpg'),basic=url('images/public.jpg'),hero=url('videos/clip.mp4');
+  const premium={storageTier:'premium',storageTierOwner:owner};
+  const photo=avatar.collection('images').doc('cover');
+  const before=await avatar.get();
+  await db.batch()
+    .set(photo,{...premium,url:cover,storagePath:path('images/cover.jpg')})
+    .set(avatar.collection('images').doc('basic'),{url:basic})
+    .set(avatar.collection('videos').doc('clip'),{...premium,url:hero,storagePath:path('videos/clip.mp4')})
+    .set(avatar,{userId:owner,isPublic:true,avatarImageUrl:cover,imageUrls:[cover,hidden,basic],
+      imageTimeline:{explorerVisible:{[basic]:true}},training:{heroVideoUrl:hero}})
+    .commit();
+  const read=async(extra={})=>(await getPublicAvatars.run({data:{id:avatar.id,...extra}})).items;
+  const checkpoint=async()=>(await getPublicAvatars.run({data:{checkpointIds:[avatar.id]}})).items[0];
+  const label=async uid=>(await getMomentAvatarLabels.run({auth:{uid},data:{ids:[avatar.id]}}))[0].image;
+  const changed=async(before,after)=>notifyPublicAvatarChange.run({params:{avatarId:avatar.id},data:{before,after}});
+  const created=await avatar.get();
+  assert.deepEqual((await read())[0].imageUrls,[basic]);
+  assert.deepEqual(await read({feedVideo:true}),[]);
+  await changed(before,created);
+  const indexed=await avatar.get();
+  assert.deepEqual(indexed.get('storagePremiumUrls'),[cover,hero]);
+  assert.deepEqual((await checkpoint()).imageUrls,[basic]);
+  assert.equal((await checkpoint()).feedVideoUrl,undefined);
+  assert.equal(await label('visitor'),null);
+  assert.equal(await label(owner),cover);
+  assert.deepEqual((await avatarMedia({avatarId:avatar.id})).items.map(item=>item.documentId),['basic']);
+  await subscription.set({plan:'year',paidUntil:Date.now()+86400000});
+  assert.deepEqual((await read())[0].imageUrls,[cover,basic]);
+  assert.equal((await checkpoint()).feedVideoUrl,hero);
+  assert.equal(await label('visitor'),cover);
+  await subscription.update({paidUntil:Date.now()-1});
+  assert.deepEqual((await read())[0].imageUrls,[basic]);
+  await avatar.update({isPublic:false});
+  const access=(action,auth,fields={})=>avatarAccess.run({auth,data:{avatarId:avatar.id,action,...fields}});
+  const guest=await access('open');
+  assert.deepEqual(guest.media.map(row=>row.type),['image']);
+  assert.equal(guest.media[0].key,mediaKey([path('images/public.jpg')]));
+  await assert.rejects(access('media',undefined,{accessVersion:guest.version,key:mediaKey([path('images/cover.jpg')])}),
+    {code:'permission-denied'});
+  const own=await access('open',{uid:owner,token:{firebase:{sign_in_provider:'password'}}});
+  assert.deepEqual(own.media.map(row=>row.type),['image','image','video']);
+  await db.runTransaction(async tx=>{
+    const root=await tx.get(avatar);
+    tx.update(avatar,profileStoragePatch(root,[{url:cover,storageTier:'basic'}]));
+    tx.update(photo,{storageTier:'basic'});
+  });
+  assert.equal((await access('open')).media.length,2);
+  await avatar.update({avatarImageUrl:basic,imageUrls:[basic],'training.heroVideoUrl':admin.firestore.FieldValue.delete()});
+  await changed(before,created); // A delayed event reconciles the current document.
+  assert.deepEqual((await avatar.get()).get('storagePremiumUrls'),[]);
 });
 
 test('seller contact uses the verified account email and is snapshotted at checkout',async t => {

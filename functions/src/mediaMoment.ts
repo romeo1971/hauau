@@ -295,7 +295,14 @@ export async function copyPurchasedAsset(ref: FirebaseFirestore.DocumentReferenc
   // Leave the moment pending until CREDIT staging cleanup also succeeds.
   // A retry can resume from the already durable buyer copy after this point.
   if (stagedOrder && asset.sourceGeneration) await releaseCheckoutFiles(stagedOrder);
-  await ref.update({storedUrl,thumbUrl,copyPending:false,...(downloadPage&&{downloadPage})});
+  // Storage finalization removes late copies under the erased buyer's prefix.
+  // Never publish the token back into a retained purchase receipt.
+  await ref.firestore.runTransaction(async tx=>{
+    if((await tx.get(ref.firestore.doc('accountErasures/'+uid))).get('erasePersonalData')===true) {
+      throw new https.HttpsError('permission-denied','Account unavailable');
+    }
+    tx.update(ref,{storedUrl,thumbUrl,copyPending:false,...(downloadPage&&{downloadPage})});
+  });
   return storedUrl;
 }
 

@@ -15,6 +15,8 @@ import {accessibleCampaign} from './campaignOffers';
 import {campaignRole} from './campaignCatalog';
 import {sourceVersion} from './campaignSeats';
 import { sourcePath } from './mediaMoment';
+import {isLiveAvatar,privateChatDeadline} from './avatarPublication';
+import {deliverySettings,previewUrl} from './mediaDelivery';
 import {videoStart} from './storedVideoPreview';
 
 const exec = promisify(execFile);
@@ -172,11 +174,13 @@ async function publishedOffer(uid: string | undefined, data: any) {
   if (!creator && !curator && !data?.campaignId && (!validMediaId(data?.playlistId) || !validMediaId(data?.itemId))) throw previewError();
   return admin.firestore().runTransaction(async tx => {
     const offer = await readMediaOffer(tx, data,creator||curator?'historical':'offer');
+    const deadline = data.embed===true ? await privateChatDeadline(offer.avatar,tx) : undefined;
+    if (deadline!==undefined && deadline<=Date.now()) throw previewError();
     if (data.timelineVersion && (data.timelineVersion!==sourceVersion(offer)||data.timelineGeneration!==offer.musicRights?.sourceGeneration)) throw previewError();
     if (data.adminMediaView===true && (offer.avatar.get('deleting') || (data.version && data.version!==sourceVersion(offer)))) throw previewError();
     if(creator){
       if(offer.sellerId!==uid||offer.avatar.get('deleting')||data.version!==sourceVersion(offer))throw previewError();
-      return {...offer,landingPhoto:false};
+      return {...offer,landingPhoto:false,deadline};
     }
     const campaign = !curator && data.campaignId ? await accessibleCampaign(tx, data.campaignId, offer, uid) : null;
     const available = curator || campaign || (!data.campaignId && (await publishedItems(tx, uid ?? null, offer.avatar, data, offer)).length > 0);
@@ -187,7 +191,7 @@ async function publishedOffer(uid: string | undefined, data: any) {
     if(!curator&&offer.sellerId!==uid&&!timelineSong&&!await permitsMusicSample(offer))
       throw new functions.https.HttpsError('failed-precondition','Für diesen Inhalt steht keine öffentliche Vorschau zur Verfügung.');
     const landingPhoto=campaign?.get('pageKind')==='creator'&&!data.timelineVersion&&offer.mediaType==='image';
-    return {...offer,landingPhoto};
+    return {...offer,landingPhoto,deadline};
   }, {readOnly:true});
 }
 
@@ -312,7 +316,7 @@ export async function landingPhotoPreview(offer:MediaOffer,campaignId:string,kno
 }
 
 export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeconds:240}).https.onCall(async (data, context) => {
-  const uid = context.auth?.token?.firebase?.sign_in_provider === 'anonymous' ? undefined : context.auth?.uid;
+  const uid = data?.embed===true || context.auth?.token?.firebase?.sign_in_provider === 'anonymous' ? undefined : context.auth?.uid;
   const recheck = () => publishedOffer(uid, data);
   // publishedOffer verifies the seller and the exact source version for creator previews.
   const ownerPhoto = !!uid && data.creatorPreview === true && data.mediaType === 'image';
@@ -376,6 +380,16 @@ export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeco
   const sample=await preparePreview(offer,recheck,offer.landingPhoto,timeline||guestImage ? data.knownVersion : undefined,(!!data.campaignId||data.creatorPreview===true) && offer.mediaType==='audio',!!data.timelineVersion&&!!data.campaignId&&offer.mediaType==='audio');
   if ('unchanged' in sample) return sample;
   const {cache,metadata}=sample;
+  if (offer.deadline!==undefined && offer.deadline<=Date.now()) throw previewError();
+  if (!data.adminPreview && !data.creatorPreview && offer.sellerId!==uid && isLiveAvatar(offer.avatar) &&
+      (offer.mediaType==='audio' || offer.mediaType==='video')) {
+    const config=await deliverySettings();
+    if (config) {
+      const url=await previewUrl(config,cache,String(metadata.generation),offer.mediaType,Number(metadata.size),offer.deadline)
+        .catch(()=>null);
+      if (url) return {version:sample.version,url};
+    }
+  }
   // Storefront previews can use the same response as the timeline. The
   // separate timeline ad player still needs a streamable HTTP URL.
   const storefront = !data.timelineVersion && (data.campaignId || data.creatorPreview === true);

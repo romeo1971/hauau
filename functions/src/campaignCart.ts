@@ -387,7 +387,7 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
           const member=line.bundle,input=inputs[member.inputIndex];
           let current=verifiedBundles.get(member.inputIndex);
           if(!current){
-            current=await readAvatarBundle(tx,await tx.get(db().collection('avatars').doc(line.avatarId).collection('bundles').doc(member.id)));
+            current=await readAvatarBundle(tx,await tx.get(db().collection('avatars').doc(line.avatarId).collection('bundles').doc(member.id)),undefined,'reserved');
             if(await ownsBundle(tx,await tx.get(bundleReceipt(uid!,line.avatarId,member.id,member.revision))))throw fail('Dieses Bundle gehört dir bereits.');
             if(current.revision!==member.revision)throw fail('Das Bundle wurde geändert.');
             checkMediaQuote(current.price,input.amount,input.currency);checkedCreditPrice(current.price,input.expectedCredits);
@@ -402,11 +402,13 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
           await quoteMusicLicense(tx,[file],{buyerId:uid!,grossCents:line.unit,currency:'eur',method,bundle:true});
           continue;
         }
-        const offer=await readMediaOffer(tx,line),input=inputs[line.inputIndex??i];
+        // The signed order above reserved this version before staging.
+        // Recheck price, publication and rights even if Premium has since ended.
+        const offer=await readMediaOffer(tx,line,'reserved'),input=inputs[line.inputIndex??i];
         requireSingleOffer(offer);
         await quoteMusicLicense(tx,[offer],{buyerId:uid!,grossCents:line.unit,currency:'eur',method,bundle:false});
         const accessible=state.campaign||line.campaignSource?await campaignAccess(tx,state.campaign||line.campaignSource,offer,undefined,line.position):
-          (await publishedItems(tx,uid!,offer.avatar,input,offer)).length>0;
+          (await publishedItems(tx,uid!,offer.avatar,input,offer,undefined,'reserved')).length>0;
         if(sourceVersion(offer)!==sourceVersion(line)||!accessible)throw fail('Angebot geändert.');
         checkMediaQuote(offer,line.cents,line.currency);checkedCreditPrice(offer,line.unit);
         if(offer.sellerId!==line.sellerId||await currentOrder(tx,uid!,offer))throw fail('Angebot geändert.');
@@ -732,8 +734,11 @@ export async function settleCampaignCart(session:Stripe.Checkout.Session,stripe:
       if((error as {details?:{reason?:string}}).details?.reason!=='music_review')throw error;
       tx.update(ref,{state:'review',session:session.id,intent,reason:'music_review',refundStatus:'pending'});return true;
     }
-    const receipts=buyerId?await Promise.all(c.lines.map(line=>receiptFor(tx,buyerId!,line))):[];
-    const buyer=buyerId?await tx.get(userRef(buyerId)):null;
+    // A verified guest email may have resolved to an account since erased.
+    // Keep the paid order claimable without recreating that user's library.
+    const recipient=buyerId && !(await tx.get(db().collection('accountErasures').doc(buyerId))).exists ? buyerId : null;
+    const receipts=recipient?await Promise.all(c.lines.map(line=>receiptFor(tx,recipient,line))):[];
+    const buyer=recipient?await tx.get(userRef(recipient)):null;
     if(buyerId && c.lines.some(line=>line.sellerId===buyerId && line.unit>0)){
       tx.update(ref,{state:'review',session:session.id,intent,reason:'seller_purchase'});return false;
     }
@@ -759,7 +764,7 @@ export async function settleCampaignCart(session:Stripe.Checkout.Session,stripe:
     const parts:{id:string;weight:number;sellerId?:string;gross?:number;commission?:number}[]=[];
     const transfers=new Map<string,{destination:string;amounts:TransferAmounts;members:{id:string;target:number;weight:number}[]}>();
     for(const [i,l] of c.lines.entries()){
-      if(buyerId)grant(tx,ref,{...c,session:session.id,intent,paidAt:charge.created*1000},buyerId,i,receipts[i],buyer?.data());
+      if(recipient)grant(tx,ref,{...c,session:session.id,intent,paidAt:charge.created*1000},recipient,i,receipts[i],buyer?.data());
       if(!l.unit)continue;
       const id=key+'_'+i, seller=sellers.find(s=>s.id===l.sellerId)!;
       const direct=directSettlement?.lines.find(line=>line.id===String(i));
@@ -773,7 +778,7 @@ export async function settleCampaignCart(session:Stripe.Checkout.Session,stripe:
       }
       if(account&&!direct)throw Error('Missing direct fee line');
       if(c.connectSettlementVersion===1&&!l.issuer)throw Error('Missing frozen Connect destination');
-      bookMediaSale(tx,seller,{id,buyerId:buyerId||'guest_'+key,avatarId:l.avatarId,mediaId:l.bundle?.id??l.mediaId,mediaName:l.bundle?.title??l.mediaName,
+      bookMediaSale(tx,seller,{id,buyerId:recipient||'guest_'+key,avatarId:l.avatarId,mediaId:l.bundle?.id??l.mediaId,mediaName:l.bundle?.title??l.mediaName,
         position:l.position,gross:direct?.grossCents??gross[i],minimumFeeCents:c.minimumFeeCents??0,commissionBps:c.commissionBps,stripeFee:direct?.stripeFeeCents??fees[i],method:'stripe',...(direct&&{directFee:direct}),
         destination:c.connectSettlementVersion===1?l.issuer:undefined,chargeAmountMinor:l.unit,liveMode:session.livemode,
         sellerCartFee,payout,musicLicense:account||c.platformPrice?musicQuotes[String(i)]:musicLicense,chargeCurrency:charge.currency,exchangeRate:bal.exchange_rate??null,
@@ -799,7 +804,7 @@ export async function settleCampaignCart(session:Stripe.Checkout.Session,stripe:
       ...(account&&{stripeAccount:account,payoutMethod:'stripe_direct'}),...(c.connectSettlementVersion&&{connectSettlementVersion:c.connectSettlementVersion}),...(c.processingCents&&{processingCents:c.processingCents,actualStripeFeeCents:bal.fee})});
     queueCartConfirmation(tx,ref,c,charge.created*1000,session.customer_details?.email);
     tx.update(ref,{state:'paid',session:session.id,intent,paidAt:charge.created*1000,
-      ...(musicIndex>=0&&session.customer_details?.address?.country&&{licenseCountry:session.customer_details.address.country}),...(buyerId&&{claimedBy:buyerId}),...(session.customer_details?.email&&{emailKey:mailHash(session.customer_details.email)})});
+      ...(musicIndex>=0&&session.customer_details?.address?.country&&{licenseCountry:session.customer_details.address.country}),...(recipient&&{claimedBy:recipient}),...(session.customer_details?.email&&{emailKey:mailHash(session.customer_details.email)})});
     return false;
   });
   if(requiresRefund)await updateCartMusicRefund(session,stripe,account);

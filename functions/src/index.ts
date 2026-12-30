@@ -43,14 +43,18 @@ export {indexAvatarFavoriteMembers} from './avatarFavoriteMembers';
 export {avatarAccess, indexPrivateAvatarNames} from './avatarAccess';
 export {resumeAvatarMediaRevocation} from './avatarMediaRevocation';
 export {moderateAvatar, resolveReportedAuthor} from './avatarModeration';
+export {trackCommentNames,pruneCommentNames,onDeletedAuthorTextRemoved,onDeletedAuthorHeldTextRemoved} from './commentNameHistory';
+import {expireDeletedAccountRecords} from './deletedAccountRecords';
 import {reconcileProfileUploads} from './accountErasure';
 import {reconcileHistoricalCopies} from './mediaMoment';
 export {manageAccountErasure, onHauauAccountDeleted, processAccountErasure, retireProfileImage} from './accountErasure';
 export * from './avatarChat';
 export {artistIndex} from './campaignArtistIndex';
+export {avatarEmbedPoster, evictAvatarPoster} from './avatarEmbedPoster';
+import {evictMedia} from './mediaDelivery';
 export {getPublicAvatars, notifyPublicAvatarChange} from './publicAvatarDirectory';
 export {indexOwnerAvatarList, prepareOwnerAvatarList} from './ownerAvatarListIndex';
-export {avatarCommunity} from './avatarCommunity';
+export {avatarCommunity,getEmbedComments} from './avatarCommunity';
 export {getMomentAvatarLabels} from './momentAvatarLabels';
 export * from './memoryApi';
 export * from './avatarMemoryFiles';
@@ -60,6 +64,8 @@ export * from './providerMedia';
 export * from './stripeCheckout';
 export {manageStorageSubscription} from './storageSubscription';
 export {reserveOwnerStorage, ownerObjectFinalized, ownerObjectDeleted} from './ownerStorage';
+export {manageGalleryStorage} from './galleryStorage';
+import {reconcileGalleryTiers} from './galleryStorage';
 export * from './invoiceGenerator';
 export {
   cancelMediaCheckout, copyMediaToMoments, createMediaCheckoutSession,
@@ -573,9 +579,13 @@ async function createVideoThumbFromFirstFrame(snapshot: FirebaseFirestore.Docume
 export const onMediaObjectDelete = functionsStorage.onObjectDeleted({region: 'us-central1', retry: true}, async event => {
   const name = event.data.name;
   const parts = name.split('/');
-  if (parts.length !== 4 || parts[0] !== 'avatars' || !parts[1]) return;
-  await cleanupDeletedObject(admin.firestore().collection('avatars').doc(parts[1]),
-    admin.storage().bucket(event.data.bucket), name, Date.parse(event.time));
+  if (parts.length === 4 && parts[0] === 'avatars' && parts[1]) {
+    await cleanupDeletedObject(admin.firestore().collection('avatars').doc(parts[1]),
+      admin.storage().bucket(event.data.bucket), name, Date.parse(event.time));
+  }
+  if (event.data.generation && /^(avatars\/[^/]+\/(?:images\/|videos\/|audios?\/|avatar_)|users\/[^/]+\/uploads\/|mediaOfferPreviews\/)/.test(name)) {
+    await evictMedia(name,String(event.data.generation));
+  }
 });
 
 function isMediaCollection(collectionId: string): boolean {
@@ -1139,6 +1149,8 @@ export const reconcileAbandonedGalleryUploads = functions.region('us-central1')
     const results = await Promise.allSettled([
       reconcileGalleryUploads(admin.firestore(), admin.storage().bucket(), Date.now()),
       reconcileProfileUploads(Date.now()),
+      reconcileGalleryTiers(),
+      expireDeletedAccountRecords(admin.firestore(),Date.now()),
       reconcileHistoricalCopies(Date.now()),
       reconcileMediaEdits(admin.firestore(), admin.storage().bucket(), Date.now()),
     ]);

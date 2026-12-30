@@ -48,6 +48,8 @@ const campaignSeats_1 = require("./campaignSeats");
 const campaignCatalog_1 = require("./campaignCatalog");
 const mediaPricing_1 = require("./mediaPricing");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
+const campaignArtistIndex_1 = require("./campaignArtistIndex");
+const galleryStorageTier_1 = require("./galleryStorageTier");
 const requests = () => admin.firestore().collection('campaignApplications');
 const refFor = (offer, genre) => requests().doc((0, mediaPricing_1.mediaKey)([offer.sellerId, (0, campaignSeats_1.sourceVersion)(offer), genre]));
 // One document prevents duplicate applications. Its public ID identifies just
@@ -120,18 +122,25 @@ async function currentSelections(items) {
     });
     const [accounts, documents] = await Promise.all([
         (0, stripeAccountOwner_1.activeAccountOwners)(db, candidates.map(i => i.ownerId)),
-        db.getAll(...refs.values(), { fieldMask: ['userId', 'deleting', 'id', 'url', 'downloadRotation'] }),
+        db.getAll(...refs.values(), { fieldMask: ['userId', 'deleting', 'id', 'url', 'downloadRotation', 'storageTier', 'storageTierOwner',
+                'avatarImageUrl', 'imageUrls', 'training.heroVideoUrl', 'storagePremiumUrls', 'storageProfileRevision'] }),
     ]);
-    const byPath = new Map(documents.map(doc => [doc.ref.path, doc]));
-    return pairs.flatMap(({ i, avatar, file }) => {
+    const byPath = new Map((await (0, galleryStorageTier_1.usableGalleryMedia)(documents)).map(doc => [doc.ref.path, doc]));
+    const pictures = new Map();
+    const current = pairs.flatMap(({ i, avatar, file }) => {
         const owner = byPath.get(avatar.path), source = byPath.get(file.path);
         if (!accounts.has(i.ownerId) || !owner || owner.get('userId') !== i.ownerId || owner.get('deleting') ||
             !source || !source.get('url') || (source.get('id') || source.id) !== i.mediaId)
             return [];
         const version = (0, campaignSeats_1.sourceVersion)({ key: (0, mediaPricing_1.mediaKey)([i.avatarId, i.mediaType, i.documentId]), sellerId: i.ownerId,
             mediaUrl: (0, mediaPricing_1.identityUrl)(source.data()), sourceCreatedAt: source.createTime });
-        return version === i.version ? [i] : [];
+        if (version !== i.version)
+            return [];
+        if (!pictures.has(avatar.id))
+            pictures.set(avatar.id, (0, campaignArtistIndex_1.artistPicture)(owner));
+        return [i];
     });
+    return Promise.all(current.map(async (i) => ({ ...i, picture: await pictures.get(i.avatarId) })));
 }
 async function listApplications(uid, after) {
     if (after && !(0, mediaPricing_1.validMediaId)(after))

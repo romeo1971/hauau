@@ -50,6 +50,8 @@ exports.offerPreviewVersion = offerPreviewVersion;
 exports.offerPreviewPath = offerPreviewPath;
 exports.runMediaTransaction = runMediaTransaction;
 exports.mediaCandidates = mediaCandidates;
+exports.readMediaSource = readMediaSource;
+exports.requireGalleryMedia = requireGalleryMedia;
 exports.readMediaOffer = readMediaOffer;
 exports.storedMediaOffer = storedMediaOffer;
 exports.historicalMatch = historicalMatch;
@@ -63,6 +65,7 @@ const v1_1 = require("firebase-functions/v1");
 const crypto_1 = require("crypto");
 const musicRightsDeclaration_1 = require("./musicRightsDeclaration");
 const mediaBuyerAccess_1 = require("./mediaBuyerAccess");
+const galleryStorageTier_1 = require("./galleryStorageTier");
 exports.mediaFolders = { image: 'images', video: 'videos', audio: 'audios', document: 'documents' };
 function releaseDetails(media) {
     const date = media.releaseDate;
@@ -182,7 +185,9 @@ async function mediaCandidates(tx, avatar, type, key, exact) {
     }
     return rows;
 }
-async function readMediaOffer(tx, input, use = 'offer') {
+// Direct checkout must recover an existing receipt or reservation before
+// requiring a new sale. Keep the source snapshot out of the stored offer.
+async function readMediaSource(tx, input, use = 'historical') {
     var _a;
     const { avatarId, mediaId, documentId } = input;
     const mediaType = input.mediaType;
@@ -198,7 +203,18 @@ async function readMediaOffer(tx, input, use = 'offer') {
     if (!snap || (documentId && (snap.get('id') || snap.id) !== mediaId) || !avatar.exists) {
         throw new v1_1.https.HttpsError('not-found', 'Media not found');
     }
-    return storedMediaOffer(avatar, snap, mediaType, mediaPrice(snap.data(), (_a = avatar.get('globalPricing')) === null || _a === void 0 ? void 0 : _a[mediaType], use));
+    const offer = storedMediaOffer(avatar, snap, mediaType, mediaPrice(snap.data(), (_a = avatar.get('globalPricing')) === null || _a === void 0 ? void 0 : _a[mediaType], use));
+    return { offer, medium: snap };
+}
+async function requireGalleryMedia(tx, medium) {
+    if (!await (0, galleryStorageTier_1.galleryMediaUsable)(medium, tx))
+        throw new v1_1.https.HttpsError('failed-precondition', 'Media is not available', { reason: 'gallery_media_unavailable' });
+}
+async function readMediaOffer(tx, input, use = 'offer') {
+    const { offer, medium } = await readMediaSource(tx, input, use === 'published' || use === 'historical' ? 'historical' : 'offer');
+    if (use === 'offer' || use === 'published')
+        await requireGalleryMedia(tx, medium);
+    return offer;
 }
 function storedMediaOffer(avatar, snap, mediaType, quoted) {
     var _a, _b;

@@ -55,6 +55,7 @@ const mediaDeletion_1 = require("./mediaDeletion");
 const heroPoster_1 = require("./heroPoster");
 const avatarMediaRevocation_1 = require("./avatarMediaRevocation");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
+const profileStorageTier_1 = require("./profileStorageTier");
 const derive = (0, util_1.promisify)(crypto_1.scrypt);
 const denied = () => new https_1.HttpsError('permission-denied', 'Access denied.');
 const invalid = () => new https_1.HttpsError('invalid-argument', 'Invalid avatar request.');
@@ -200,9 +201,8 @@ function guestGalleryName(avatar) {
         .filter((name) => typeof name === 'string' && !!name.trim());
     return names.join(' ') || 'Avatar';
 }
-function visibleMedia(avatar) {
+function visibleMedia(avatar, data) {
     var _a;
-    const data = avatar.data();
     const images = Array.isArray(data.imageUrls) ? data.imageUrls : [];
     const cover = data.avatarImageUrl || images[0];
     const hero = (_a = data.training) === null || _a === void 0 ? void 0 : _a.heroVideoUrl;
@@ -344,7 +344,7 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
         throw invalid();
     let hero;
     const result = await db.runTransaction(async (tx) => {
-        var _a;
+        var _a, _b, _c;
         const avatar = await tx.get(ref);
         if (!avatar.exists || avatar.get('deleting') || !(0, mediaPricing_1.validMediaId)(avatar.get('userId')))
             return { state: 'missing' };
@@ -389,13 +389,14 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
             const version = credential.get('version') || 'initial';
             if (action === 'open' && data.statusOnly === true)
                 return { state: 'guestGallery', version };
-            const media = visibleMedia(avatar);
+            const source = await (0, profileStorageTier_1.profileForViewer)(avatar, tx);
+            const media = visibleMedia(avatar, source);
             if (action === 'media') {
                 if (data.accessVersion !== version)
                     throw denied();
                 return selectedMedium(media, data.key);
             }
-            hero = avatar.get('training.heroVideoUrl');
+            hero = (_b = source.training) === null || _b === void 0 ? void 0 : _b.heroVideoUrl;
             return { state: 'granted', guest: true, isOwner: false, version, name: guestGalleryName(avatar),
                 bio: avatar.get('shortBio') || '', greeting: avatar.get('greetingText') || '',
                 media: media.map(({ key, type }) => ({ key, type })) };
@@ -455,6 +456,7 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
             return { state: 'public' };
         const granted = hasCurrentGrant(member, credential);
         const passwordless = allowsPasswordlessAvatarAccess(avatar, credential);
+        let source;
         if (!owner && !granted && (!passwordless || action === 'unlock')) {
             if (action === 'media')
                 throw denied();
@@ -479,16 +481,18 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
                 }
                 tx.delete(attempt);
             }
+            source = await (0, profileStorageTier_1.profileForViewer)(avatar, tx);
             tx.set(member.ref, { uid, version, joined: true, following: true,
                 passwordJoined: !!credential.get('hash') || !!earlierPassword || member.get('passwordJoined') === true, name: String(person.get('displayName') || (auth === null || auth === void 0 ? void 0 : auth.token.name) || uid), blocked: false, updatedAt: time() }, { merge: true });
             tx.set(profile, { favoriteAvatarIds: firestore_1.FieldValue.arrayUnion(ref.id) }, { merge: true });
         }
         if (action === 'open' && data.statusOnly === true)
             return { state: 'granted', ...(passwordless && { passwordless: true }) };
-        const media = visibleMedia(avatar);
+        source !== null && source !== void 0 ? source : (source = owner ? avatar.data() : await (0, profileStorageTier_1.profileForViewer)(avatar, tx));
+        const media = visibleMedia(avatar, source);
         if (action === 'media')
             return selectedMedium(media, data.key, version);
-        hero = avatar.get('training.heroVideoUrl');
+        hero = (_c = source.training) === null || _c === void 0 ? void 0 : _c.heroVideoUrl;
         const gallery = { state: 'granted', name: passwordless && !owner ? guestGalleryName(avatar) : label(avatar),
             bio: avatar.get('shortBio') || '', greeting: avatar.get('greetingText') || '',
             media: media.map(({ key, type }) => ({ key, type })), version, isOwner: owner, ...(passwordless && { passwordless: true }) };

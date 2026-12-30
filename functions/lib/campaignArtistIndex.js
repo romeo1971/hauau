@@ -34,6 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.artistIndex = exports.eligible = void 0;
+exports.artistPicture = artistPicture;
 exports.avatarRow = avatarRow;
 exports.projectArtist = projectArtist;
 exports.projectArtistMedium = projectArtistMedium;
@@ -48,6 +49,7 @@ const firestore_1 = require("firebase-functions/v2/firestore");
 const https_1 = require("firebase-functions/v2/https");
 const campaignCatalog_1 = require("./campaignCatalog");
 const mediaPricing_1 = require("./mediaPricing");
+const profileStorageTier_1 = require("./profileStorageTier");
 const db = () => admin.firestore();
 const directory = () => db().collection('campaignArtistDirectory');
 const coverage = () => db().doc('campaignArtistIndex/coverage');
@@ -60,6 +62,13 @@ const fold = (s) => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerC
 const words = (v) => Array.isArray(v) ? v.filter(s => typeof s === 'string') : [];
 const eligible = (a) => a.exists && !a.get('deleting') && (0, mediaPricing_1.validMediaId)(a.get('userId'));
 exports.eligible = eligible;
+async function artistPicture(avatar, tx) {
+    var _a;
+    if (!(0, exports.eligible)(avatar))
+        return '';
+    const data = await (0, profileStorageTier_1.profileForViewer)(avatar, tx);
+    return (0, campaignCatalog_1.clean)(data.avatarImageUrl, 3000) || (0, campaignCatalog_1.clean)((_a = data.imageUrls) === null || _a === void 0 ? void 0 : _a[0], 3000);
+}
 function avatarRow(a) {
     var _a;
     const name = (0, campaignCatalog_1.clean)(a.get('name')) || [(0, campaignCatalog_1.clean)(a.get('firstName')), (0, campaignCatalog_1.clean)(a.get('lastName'))].filter(Boolean).join(' ') || (0, campaignCatalog_1.clean)(a.get('nickname')) || 'Avatar';
@@ -142,9 +151,10 @@ async function projectArtistFavorites(uid, touched = []) {
                 return [];
             const refs = page.map(id => db().collection('avatars').doc(id));
             const members = await tx.getAll(...refs.map(ref => ref.collection('avatarMembers').doc(uid)));
-            const additions = refs.filter(ref => wanted.has(ref.id));
-            const roots = additions.length ? await tx.getAll(...additions, { fieldMask: ['userId', 'deleting', 'deletionReceipt'] }) : [];
-            const retired = roots.filter(doc => doc.get('deleting') || doc.get('deletionReceipt')).map(doc => doc.id);
+            // A late unfavorite can arrive after the directory row was purged.
+            // Read the retirement marker in the same transaction as the counter.
+            const roots = await tx.getAll(...refs, { fieldMask: ['userId', 'deleting', 'deletionReceipt'] });
+            const retired = roots.filter(doc => wanted.has(doc.id) && (doc.get('deleting') || doc.get('deletionReceipt'))).map(doc => doc.id);
             if (retired.length) {
                 tx.update(source, { favoriteAvatarIds: admin.firestore.FieldValue.arrayRemove(...retired) });
                 for (const id of retired)
@@ -159,7 +169,8 @@ async function projectArtistFavorites(uid, touched = []) {
                 if (add === applied.has(id))
                     continue;
                 countsChanged = true;
-                tx.set(directory().doc(id), { hearts: increment(add ? 1 : -1) }, { merge: true });
+                if (!roots[index].get('deletionReceipt'))
+                    tx.set(directory().doc(id), { hearts: increment(add ? 1 : -1) }, { merge: true });
                 if (add)
                     applied.add(id);
                 else
@@ -328,7 +339,16 @@ async function artistPage(d) {
         const lastSize = total === null ? size : total % size || size;
         const snap = await tx.get(edge === 'before' || edge === 'last' ? query.limitToLast(edge === 'last' ? lastSize : size) : query.limit(size));
         const key = (row) => ({ scope, values: order.slice(0, lead ? 2 : 1).map(f => row.get(f)) });
-        return { searchVersion: 2, total, items: snap.docs.map(doc => ({ ...doc.get('avatar'), hearts: doc.get('hearts'), lastLoginAt: doc.get('login') || null })),
+        // The search index can outlive a subscription or a selected profile photo.
+        const pictures = snap.docs.filter(row => row.get('avatar.picture')).map(row => db().collection('avatars').doc(row.id));
+        const profiles = pictures.length ? await tx.getAll(...pictures, { fieldMask: ['userId', 'deleting', 'avatarImageUrl', 'imageUrls',
+                'training.heroVideoUrl', 'storagePremiumUrls', 'storageProfileRevision'] }) : [];
+        const fresh = new Map(await Promise.all(profiles.map(async (a) => [a.id, await artistPicture(a, tx)])));
+        return { searchVersion: 2, total, items: snap.docs.map(doc => {
+                var _a;
+                return ({ ...doc.get('avatar'), picture: (_a = fresh.get(doc.id)) !== null && _a !== void 0 ? _a : '',
+                    hearts: doc.get('hearts'), lastLoginAt: doc.get('login') || null });
+            }),
             first: snap.empty ? null : key(snap.docs[0]), last: snap.empty ? null : key(snap.docs[snap.size - 1]) };
     }, { readOnly: true });
 }

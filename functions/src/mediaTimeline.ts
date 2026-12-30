@@ -10,6 +10,9 @@ import { hasSaleRights,historicalMatch, isBundleOnly, mediaCandidates, mediaFold
 import {permitsMusicSample, publicMusicOffer} from './mediaMusicLicense';
 import { storageObjectPath } from './mediaDeletion';
 import {sourcePath} from './mediaMoment';
+import {deliverySettings,publicMediaUrl} from './mediaDelivery';
+import {isLiveAvatar,privateChatDeadline} from './avatarPublication';
+import {premiumDeadline} from './galleryStorageTier';
 
 // The avatar publishes a bounded audio sample by scheduling this exact file.
 // Sale and campaign permissions are evaluated independently.
@@ -184,7 +187,7 @@ async function firstOccurrences(tx:FirebaseFirestore.Transaction, lists:Firebase
 
 /** Only currently published occurrences can expose an offer to a buyer. */
 export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: string | null, avatar: FirebaseFirestore.DocumentSnapshot,
-    input: any, wanted?: {documentId: string; mediaType: string}, page?:TimelinePage) {
+    input: any, wanted?: {documentId: string; mediaType: string}, page?:TimelinePage, use?:'reserved') {
   const owner = !!uid && avatar.exists && avatar.get('userId') === uid;
   const access = await assertAvatarViewer(tx, avatar, uid);
   const named=owner || avatar.get('isPublic') !== true ? avatar.data() : projectPublicAvatar(avatar.id,avatar.data());
@@ -242,6 +245,7 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
   const details = Promise.all([sellerTerms, ...history] as const);
   const result: any[] = [];
   const sources = new Map<string, Awaited<ReturnType<typeof linkedMedia>>>();
+  const deadlines = new Map<string, Promise<number>>();
   const aliases = new Map<string, FirebaseFirestore.DocumentSnapshot[]>();
   const confirmationLists: FirebaseFirestore.DocumentReference[] = [];
   async function readConfirmations() {
@@ -287,10 +291,17 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
       if (!sources.has(link.key)) {
         const ref = mediaRefs.get(link.key);
         const doc = ref && direct.get(ref.path);
-        sources.set(link.key, doc ? (doc.exists ? {doc, type:link.type as MediaType} : null)
-          : await linkedMedia(tx, avatar.ref, link.type, link.id, link.exact));
+        const found = doc ? (doc.exists ? {doc, type:link.type as MediaType} : null)
+          : await linkedMedia(tx, avatar.ref, link.type, link.id, link.exact);
+        sources.set(link.key, found);
       }
-      return sources.get(link.key);
+      const found=sources.get(link.key);
+      if (!found || (wanted && (found.type !== wanted.mediaType || found.doc.id !== wanted.documentId))) return null;
+      // Only a server-side reservation may bypass the storage check on a sale.
+      if ((wanted ? use === 'reserved' : owner) || found.doc.get('storageTier') !== 'premium') return found;
+      const account=found.doc.get('storageTierOwner');
+      if (!deadlines.has(account)) deadlines.set(account,premiumDeadline(found.doc,tx));
+      return await deadlines.get(account)! > Date.now() ? found : null;
     }
     if (page && buyer) {
       const unique = new Map([...links.values()].filter(link => !!link).map(link => [link!.key, link!]));
@@ -324,7 +335,7 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
       }
       if (!link) continue;
       const found = await resolve(link);
-      if (!found || (wanted && (found.type !== wanted.mediaType || found.doc.id !== wanted.documentId))) continue;
+      if (!found) continue;
       if (wanted) return [true];
       const m = found.doc.data()!;
       const logical = m.id || found.doc.id;
@@ -397,17 +408,33 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
 
 export const getMediaTimelineOffers = https.onCall(async (data, context) => {
   if (!validKey(data?.avatarId)) throw new https.HttpsError('invalid-argument', 'Invalid avatar');
-  const uid = context.auth?.token?.firebase?.sign_in_provider === 'anonymous' ? null : context.auth?.uid ?? null;
+  const uid = data.embed===true || context.auth?.token?.firebase?.sign_in_provider === 'anonymous' ? null : context.auth?.uid ?? null;
   const db = admin.firestore();
   const after = data.after;
   if (data.paged === true && (data.playlistId != null || data.itemId != null ||
       (after != null && (!Number.isFinite(after.order) || !validKey(after.playlistId) || !validKey(after.itemId))))) {
     throw new https.HttpsError('invalid-argument', 'Invalid timeline page');
   }
-  return db.runTransaction(async tx => {
+  const {items,next,publicOwner,deadline} = await db.runTransaction(async tx => {
     const avatar = await tx.get(db.collection('avatars').doc(data.avatarId));
+    const deadline = data.embed===true ? await privateChatDeadline(avatar,tx) : undefined;
+    if (deadline!==undefined && deadline<=Date.now()) {
+      throw new https.HttpsError('permission-denied','Avatar unavailable.');
+    }
     const page:TimelinePage | undefined = data.paged === true ? {after} : undefined;
     const items = await publishedItems(tx, uid, avatar, data, undefined, page);
-    return page ? {items, next:page.next ?? null} : items;
+    const publicOwner = isLiveAvatar(avatar) && avatar.get('userId')!==uid ? avatar.get('userId') : null;
+    return {items,next:page?.next ?? null,publicOwner,deadline};
   }, {readOnly: true});
+  // Only rewrite the final visitor response, never the canonical offer used for
+  // eligibility, receipts or fulfillment. Restricted rows have no public source.
+  if (publicOwner) {
+    const rows = items.filter(({media})=>media.isFree && !media.bundleOnly && media.url &&
+      (media.type==='audio' || media.type==='video'));
+    const config = rows.length && await deliverySettings();
+    if (config) for (const {media} of rows) {
+      media.url = publicMediaUrl(config,data.avatarId,publicOwner,media.type,media.url,deadline);
+    }
+  }
+  return data.paged === true ? {items,next} : items;
 });

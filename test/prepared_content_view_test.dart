@@ -436,8 +436,16 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump();
-      expect(find.text('shop.monthly'), findsOneWidget);
-      expect(find.text('storage.year'), findsOneWidget);
+      expect(find.text('storage.monthly'), findsOneWidget);
+      expect(find.text('storage.yearly'), findsOneWidget);
+      expect(find.text('storage.year'), findsNothing);
+      expect(find.text('storage.cancel'), findsNothing);
+      expect(find.text('creatorAd.pay'), findsNothing);
+      await tester.tap(find.text('storage.yearly'));
+      // The voice action behind the modal is busy until the dialog closes.
+      await tester.pump();
+      expect(find.text('creatorAd.pay'), findsOneWidget);
+      expect(find.text('storage.yearTerms'), findsOneWidget);
       await tester.tap(find.text('avatars.setup.back'));
       await tester.pumpAndSettle();
       backend.needsPremium = false;
@@ -616,13 +624,17 @@ void main() {
       await tester.tap(offer);
       await tester.pumpAndSettle();
       expect(find.textContaining('qa.answerVoicePrice'), findsOneWidget);
+      expect(find.textContaining('shop.yearly'), findsOneWidget);
+      expect(find.textContaining('storage.year ·'), findsNothing);
       expect(
         find.textContaining('avatars.details.cloneVoiceButton'),
         findsNothing,
       );
       await tester.tap(find.text('Premium'));
       await tester.pumpAndSettle();
-      expect(find.text('shop.monthly'), findsOneWidget);
+      expect(find.text('storage.monthly'), findsOneWidget);
+      expect(find.text('storage.yearly'), findsOneWidget);
+      expect(find.text('storage.year'), findsNothing);
       await tester.tap(find.text('avatars.setup.back'));
       await tester.pumpAndSettle();
       expect(find.text('Clip.mp4'), findsOneWidget);

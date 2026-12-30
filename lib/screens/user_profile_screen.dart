@@ -9,13 +9,15 @@ import 'package:crop_your_image/crop_your_image.dart' as cyi;
 import 'package:path_provider/path_provider.dart';
 import 'package:image/image.dart' as img;
 import '../services/user_service.dart';
+import '../services/auth_service.dart';
 import '../services/account_profile_documents.dart';
 import '../services/owner_start_session.dart'
-    show OwnerStartSession, ownerLoginFor;
+    show OwnerLogin, OwnerStartSession, ownerLoginFor;
 import '../web/web_helpers.dart' as web;
 import '../models/user_profile.dart';
 import '../services/localization_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/account_deletion_dialog.dart';
 import '../widgets/custom_text_field.dart';
 import '../widgets/custom_date_field.dart';
 import 'package:cloud_functions/cloud_functions.dart';
@@ -76,8 +78,19 @@ class _UserProfileScreenState extends State<UserProfileScreen>
 
   String? _profileImageUrl;
   ImageProvider? _portrait;
+  VoidCallback? _portraitReady;
+
+  void _finishPortraitFrame() {
+    final ready = _portraitReady;
+    if (ready == null) return;
+    _portraitReady = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) => ready());
+  }
+
   void _showProfilePhoto(String? url) {
     if (_profileImageUrl == url) return;
+    _portraitReady?.call();
+    _portraitReady = null;
     _profileImageUrl = url;
     if (url != null && url == _uploadedPhotoUrl && _localPhoto != null) {
       _portrait = _localPhoto;
@@ -95,6 +108,9 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     }
     final cached = session.personalPhoto(url);
     if (cached != null) {
+      // Only a thumbnail already visible in the HTML preview holds the handoff.
+      // A network request must never block the profile.
+      _portraitReady = web.holdProfileStart('photo');
       _portrait = MemoryImage(cached);
       return;
     }
@@ -426,12 +442,14 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                                   color: Colors.grey.shade800,
                                   borderRadius: BorderRadius.circular(12),
                                 ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
                                   child: Center(
                                     child: Text(
-                                      'Abbrechen',
-                                      style: TextStyle(
+                                      _label('buttons.cancel'),
+                                      style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w600,
                                       ),
@@ -473,12 +491,14 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                                   ),
                                   borderRadius: BorderRadius.circular(12),
                                 ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
                                   child: Center(
                                     child: Text(
-                                      'Zuschneiden',
-                                      style: TextStyle(
+                                      _label('avatars.details.cropImage'),
+                                      style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w700,
                                       ),
@@ -525,14 +545,9 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       }
       if (decoded == null) {
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Dieses Bildformat wird im Web-Profil nicht unterstützt (z.B. HEIC). '
-                'Bitte JPEG/PNG verwenden oder mobil zuschneiden.',
-              ),
-            ),
-          );
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(_label('gallery.cropFormat'))));
         }
         return null;
       }
@@ -632,12 +647,14 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                                   color: Colors.grey.shade800,
                                   borderRadius: BorderRadius.circular(12),
                                 ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
                                   child: Center(
                                     child: Text(
-                                      'Abbrechen',
-                                      style: TextStyle(
+                                      _label('buttons.cancel'),
+                                      style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w600,
                                       ),
@@ -679,12 +696,14 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                                   ),
                                   borderRadius: BorderRadius.circular(12),
                                 ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
                                   child: Center(
                                     child: Text(
-                                      'Zuschneiden',
-                                      style: TextStyle(
+                                      _label('avatars.details.cropImage'),
+                                      style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w700,
                                       ),
@@ -722,17 +741,17 @@ class _UserProfileScreenState extends State<UserProfileScreen>
             children: [
               ListTile(
                 leading: const Icon(Icons.photo_library, color: Colors.white),
-                title: const Text(
-                  'Aus Galerie wählen',
-                  style: TextStyle(color: Colors.white),
+                title: Text(
+                  _label('gallery.source.gallery'),
+                  style: const TextStyle(color: Colors.white),
                 ),
                 onTap: () => Navigator.pop(ctx, ImageSource.gallery),
               ),
               ListTile(
                 leading: const Icon(Icons.photo_camera, color: Colors.white),
-                title: const Text(
-                  'Mit Kamera aufnehmen',
-                  style: TextStyle(color: Colors.white),
+                title: Text(
+                  _label('gallery.source.camera'),
+                  style: const TextStyle(color: Colors.white),
                 ),
                 onTap: () => Navigator.pop(ctx, ImageSource.camera),
               ),
@@ -770,7 +789,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           if (!req.isGranted) {
             if (mounted && current()) {
               ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Kamera-Zugriff verweigert')),
+                SnackBar(content: Text(_label('profile.cameraDenied'))),
               );
             }
             return;
@@ -911,12 +930,12 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           content: Text(context.read<LocalizationService>().t('profile.saved')),
         ),
       );
-    } catch (e) {
+    } catch (_) {
       if (!mounted || !current()) return;
       setState(() => _savingFields = null);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Fehler beim Speichern: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_label('avatars.details.saveFailed'))),
+      );
     }
   }
 
@@ -976,31 +995,105 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                 },
               ),
             )
-          : SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(child: _personalSection()),
-                      const SizedBox(width: 14),
-                      _buildPhotoSection(),
-                    ],
+          : LayoutBuilder(
+              builder: (context, viewport) => SingleChildScrollView(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: viewport.maxHeight),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _profileSections(browserProfile),
+                        if (_editingPersonal) _accountDeletion(),
+                      ],
+                    ),
                   ),
-                  const SizedBox(height: 24),
-                  if (browserProfile)
-                    _browserPaymentSummary()
-                  else
-                    _heading(_label('menu.paymentMethods')),
-                  if (_connectionLabels['sellerStatus'] != null)
-                    _buildPaymentSection(browserSummary: browserProfile),
-                  if (_profile == null && _confirmedFields.isEmpty)
-                    const LinearProgressIndicator(),
-                ],
+                ),
               ),
             ),
+    );
+  }
+
+  Widget _profileSections(bool browserProfile) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(child: _personalSection()),
+          const SizedBox(width: 14),
+          _buildPhotoSection(),
+        ],
+      ),
+      const SizedBox(height: 48),
+      if (browserProfile)
+        _browserPaymentSummary()
+      else
+        _heading(_label('menu.paymentMethods')),
+      if (_connectionLabels['sellerStatus'] != null)
+        _buildPaymentSection(browserSummary: browserProfile),
+      if (_profile == null && _confirmedFields.isEmpty)
+        const LinearProgressIndicator(),
+    ],
+  );
+
+  Widget _accountDeletion() {
+    final user = _auth.currentUser;
+    final owner = ownerLoginFor(user, _auth);
+    final email = user?.email?.trim() ?? '';
+    if (owner == null ||
+        _profile?.uid != owner.uid ||
+        email.isEmpty ||
+        isPrincipalAdminEmail(email)) {
+      return const SizedBox.shrink();
+    }
+    final label = _label('profile.deleteAccount');
+    final VoidCallback? openDialog =
+        _saving || _photoOperation != null || _openingConnect
+        ? null
+        : () => _confirmAccountDeletion(owner, email);
+    return Padding(
+      padding: const EdgeInsets.only(top: 96),
+      child: web.usesBrowserProfile
+          ? web.BrowserProfilePart(
+              part: 'account',
+              data: {'label': label},
+              initialHeight: 44,
+              onAction: openDialog,
+            )
+          : Center(
+              child: TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.white60,
+                  textStyle: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w400,
+                  ),
+                  minimumSize: const Size(44, 44),
+                ),
+                onPressed: openDialog,
+                child: Text(label, textAlign: TextAlign.center),
+              ),
+            ),
+    );
+  }
+
+  Future<void> _confirmAccountDeletion(OwnerLogin owner, String email) async {
+    bool current() =>
+        ownerLoginFor(_auth.currentUser, _auth) == owner &&
+        _auth.currentUser?.email?.trim() == email;
+    if (!current() ||
+        !_editingPersonal ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) =>
+          AccountDeletionDialog(auth: _auth, owner: owner, email: email),
     );
   }
 
@@ -1144,7 +1237,16 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                 Image(
                   image: photo,
                   fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) => placeholder,
+                  frameBuilder: _portraitReady == null
+                      ? null
+                      : (_, child, frame, _) {
+                          if (frame != null) _finishPortraitFrame();
+                          return child;
+                        },
+                  errorBuilder: (_, _, _) {
+                    _finishPortraitFrame();
+                    return placeholder;
+                  },
                 ),
               if (_localPhoto != null)
                 const Center(child: CircularProgressIndicator()),
@@ -1170,6 +1272,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       initialHeight: status == null ? 22 : 90,
       data: {
         'title': _label('menu.paymentMethods'),
+        'provider': _label('payment.stripe'),
         'status': status == null ? null : _label(status),
         'connected': status != 'profile.sellerDisconnected',
         'action': action == null ? null : _label(action),
@@ -1198,9 +1301,12 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           const SizedBox(height: 16),
           Row(
             children: [
-              const Text(
-                'Stripe',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
+              Text(
+                _label('payment.stripe'),
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 17,
+                ),
               ),
               const SizedBox(width: 14),
               if (action != null)
@@ -1379,9 +1485,9 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                 ? null
                 : _openStripeDashboard,
             icon: const Icon(Icons.open_in_new, color: Colors.white70),
-            label: const Text(
-              'Stripe Dashboard öffnen',
-              style: TextStyle(color: Colors.white70),
+            label: Text(
+              _label('payment.dashboard'),
+              style: const TextStyle(color: Colors.white70),
             ),
           ),
         ],
@@ -1491,11 +1597,9 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       final url = data['url'] as String?;
       if (url == null || url.isEmpty) {
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Kein Onboarding‑Link von Stripe erhalten'),
-            ),
-          );
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(_label('seller.linkFailed'))));
         }
         return;
       }
@@ -1530,20 +1634,21 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       }
     } on FirebaseFunctionsException catch (e) {
       if (!mounted || !current()) return;
-      String msg = e.message ?? 'Unbekannter Fehler';
-      if (e.code == 'failed-precondition' &&
-          (msg.contains('Stripe Secret Key') || msg.contains('Webhook'))) {
-        msg =
-            'Stripe‑Konfiguration fehlt am Server. Bitte STRIPE_SECRET_KEY/WEBHOOK_SECRET setzen.';
-      } else if (e.code == 'unauthenticated') {
-        msg = 'Bitte erst anmelden, um Stripe Connect zu starten.';
-      } else if (e.details is Map && e.details['reason'] == 'email_changed') {
+      final emailChanged =
+          e.details is Map && e.details['reason'] == 'email_changed';
+      if (emailChanged) {
         await _auth.currentUser?.reload();
         if (!mounted || !current()) return;
       }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Fehler: $msg')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _label(
+              emailChanged ? 'seller.verifyAccountEmail' : 'seller.linkFailed',
+            ),
+          ),
+        ),
+      );
     } catch (_) {
       if (!mounted || !current()) return;
       ScaffoldMessenger.of(
@@ -1578,9 +1683,9 @@ class _UserProfileScreenState extends State<UserProfileScreen>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Stripe Connect einrichten',
-                  style: TextStyle(
+                Text(
+                  strings.t('seller.setupTitle'),
+                  style: const TextStyle(
                     color: Colors.white,
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
@@ -1613,7 +1718,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                     Expanded(
                       child: ElevatedButton(
                         onPressed: () => Navigator.pop(ctx, true),
-                        child: const Text('Weiter zu Stripe'),
+                        child: Text(strings.t('seller.toStripe')),
                       ),
                     ),
                   ],
@@ -1678,6 +1783,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
 
   @override
   void dispose() {
+    _portraitReady?.call();
     _dismissPhotoDialog();
     _displayNameController.dispose();
     _firstNameController.dispose();

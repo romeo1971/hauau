@@ -288,7 +288,7 @@ async function settleGhostCash(stripe, session, paidRecovery = false) {
                 throw review();
             try {
                 const reservedTariff = ((_a = order.license) === null || _a === void 0 ? void 0 : _a.schema) === 'society-download-v1';
-                const offer = await (0, ghostLabels_1.cashWhiteLabel)(tx, order.labelId, order.uid, order.amount, time, reservedTariff);
+                const offer = await (0, ghostLabels_1.cashWhiteLabel)(tx, order.labelId, order.uid, order.amount, time, reservedTariff, 'reserved');
                 if (offer.data.version !== order.version || ((order.directCountries || offer.directCountries) && offer.declarationId !== order.declarationId) || (reservedTariff ? offer.declarationId !== order.license.declarationId :
                     ((_b = offer.license) === null || _b === void 0 ? void 0 : _b.declarationId) !== ((_c = order.license) === null || _c === void 0 ? void 0 : _c.declarationId) || ((_d = offer.license) === null || _d === void 0 ? void 0 : _d.contractRevision) !== ((_e = order.license) === null || _e === void 0 ? void 0 : _e.contractRevision)))
                     throw review();

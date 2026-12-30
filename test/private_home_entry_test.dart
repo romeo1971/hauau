@@ -36,6 +36,9 @@ import 'package:sunriza26/screens/avatar_list_screen.dart'
     show AvatarListScreen;
 import 'package:sunriza26/screens/moments_screen.dart' show MomentsScreen;
 import 'package:sunriza26/widgets/home_tab_bar.dart';
+import 'package:sunriza26/widgets/avatar_embed.dart';
+import 'package:sunriza26/widgets/avatar_community.dart';
+import 'package:sunriza26/widgets/embed_community.dart';
 import 'package:sunriza26/screens/explore_screen.dart' show ExploreScreen;
 import 'package:sunriza26/screens/deferred_avatar_chat.dart'
     show publicFeedRoute;
@@ -1500,17 +1503,28 @@ void main() {
       expect(paymentBounds.left, headerBounds.left);
       expect(
         paymentBounds.top - tester.getRect(portrait).bottom,
-        greaterThanOrEqualTo(24),
+        greaterThanOrEqualTo(48),
       );
       expect(tester.getRect(portrait).right, 320 - headerBounds.left);
       expect(
-        tester.getRect(find.text('Stripe')).right,
+        tester.getRect(find.text('payment.stripe')).right,
         lessThan(tester.getRect(find.text('seller.connect')).left),
       );
       expect(find.byType(CustomTextField), findsNothing);
+      final deletion = find.text('profile.deleteAccount');
+      final edit = find.byKey(const ValueKey('editPersonal'));
+      expect(deletion, findsNothing);
       expect(tester.getRect(personal), headerBounds);
-      await tester.tap(find.byKey(const ValueKey('editPersonal')));
+      await tester.tap(edit);
+      await tester.pump();
+      expect(deletion, findsOneWidget);
       await tester.pumpAndSettle();
+      expect(
+        tester.getRect(deletion).top -
+            tester.getRect(find.text('seller.connect')).bottom,
+        greaterThanOrEqualTo(96),
+      );
+      expect(tester.getRect(deletion).bottom, greaterThan(690));
       expect(
         tester
             .widgetList<EditableText>(find.byType(EditableText))
@@ -1521,6 +1535,10 @@ void main() {
       );
       expect(find.byType(LinearProgressIndicator), findsNothing);
       expect(tester.widget<GestureDetector>(portrait).onTap, isNotNull);
+      await tester.tap(edit);
+      await tester.pumpAndSettle();
+      expect(deletion, findsNothing);
+      expect(tester.getRect(find.text('menu.paymentMethods')), paymentBounds);
       expect(reads, 1);
       await tester.pumpWidget(const SizedBox());
       docs.dispose();
@@ -1726,10 +1744,10 @@ void main() {
       openPhoto();
       openPhoto();
       await tester.pumpAndSettle();
-      expect(find.text('Aus Galerie wählen'), findsOneWidget);
-      Navigator.of(tester.element(find.text('Aus Galerie wählen'))).pop();
+      expect(find.text('gallery.source.gallery'), findsOneWidget);
+      Navigator.of(tester.element(find.text('gallery.source.gallery'))).pop();
       await tester.pumpAndSettle();
-      expect(find.text('Aus Galerie wählen'), findsNothing);
+      expect(find.text('gallery.source.gallery'), findsNothing);
       expect(tester.widget<GestureDetector>(photoButton).onTap, isNotNull);
 
       await tester.tap(find.byKey(const ValueKey('editPersonal')));
@@ -1945,6 +1963,7 @@ void main() {
       expect(backend.document['firstName'], 'Offener Entwurf');
       expect(backend.document['street'], 'Externe Straße');
       expect(find.byIcon(Icons.save_outlined), findsNothing);
+      expect(find.text('profile.deleteAccount'), findsNothing);
       expect(field, findsNothing);
       final editPersonal = find.byKey(const ValueKey('editPersonal'));
       await tester.ensureVisible(editPersonal);
@@ -2186,6 +2205,7 @@ void main() {
     _FeedAuth auth,
     Future<bool> Function() checkRole, {
     bool discovery = true,
+    bool returnToAvatar = false,
     String? entry,
   }) async {
     setupFirebaseCoreMocks();
@@ -2229,8 +2249,11 @@ void main() {
               opaque: false,
               transitionDuration: Duration.zero,
               reverseTransitionDuration: Duration.zero,
-              pageBuilder: (_, _, _) =>
-                  FeedSignInScreen(auth: auth, checkAdminRole: checkRole),
+              pageBuilder: (_, _, _) => FeedSignInScreen(
+                auth: auth,
+                checkAdminRole: checkRole,
+                returnToAvatar: returnToAvatar,
+              ),
             );
           },
         ),
@@ -2343,6 +2366,124 @@ void main() {
       expect(feed.isCurrent, isTrue);
       expect(find.byType(FeedSignInScreen), findsNothing);
       await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'embed sign-in returns to the same feed without building Home or administration',
+    (tester) async {
+      final auth = _FeedAuth();
+      addTearDown(auth.changes.close);
+      var checks = 0;
+      final feed = await openFeedSignIn(
+        tester,
+        auth,
+        () async {
+          checks++;
+          return true;
+        },
+        discovery: false,
+        returnToAvatar: true,
+      );
+      auth.signIn(_NewAdmin('appointed@example.test'));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(feed.isCurrent, isTrue);
+      expect(find.byType(FeedSignInScreen), findsNothing);
+      expect(
+        find.byType(HomeNavigationScreen, skipOffstage: false),
+        findsNothing,
+      );
+      expect(
+        tester
+            .widget<ExploreScreen>(find.byType(ExploreScreen))
+            .initialAvatarId,
+        'shared',
+      );
+      expect(checks, 0);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'embed renders only the guest controls even with a signed-in owner and rejects a different card',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+      store.FirebaseFirestorePlatform.instance = homeBackend;
+      final previous = FirebaseFunctionsPlatform.instance;
+      final api = _FavoriteFunctions(const [])
+        ..answers['getMediaTimelineOffers'] = {'items': []}
+        ..answers['campaignMediaCheckout'] = {'items': []};
+      FirebaseFunctionsPlatform.instance = api;
+      addTearDown(() => FirebaseFunctionsPlatform.instance = previous);
+      SharedPreferences.setMockInitialValues({});
+      final owner = FirebaseAuth.instance.currentUser!;
+      final profileWatches = homeBackend.profileWatches;
+      final queries = homeBackend.avatarQueries;
+      final writes = homeBackend.writes.length;
+      final changes = StreamController<AvatarData?>.broadcast();
+      addTearDown(changes.close);
+      final pages = PublicAvatarPages(
+        () => fail('Unexpected public directory watch'),
+        (_) async => fail('Unexpected public directory read'),
+        liveProfile: () => changes.stream,
+      );
+      AvatarData row(String id) => AvatarData.fromMap({
+        'id': id,
+        'firstName': id,
+        'userId': owner.uid,
+        'isPublic': true,
+        'hasCircles': true,
+        'privateChatUntilMs': DateTime.now()
+            .add(const Duration(hours: 1))
+            .millisecondsSinceEpoch,
+      });
+      await tester.pumpWidget(
+        ChangeNotifierProvider<LocalizationService>(
+          create: (_) => _DelayedTranslations()..complete(),
+          child: MaterialApp(
+            theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+            home: AvatarEmbed(
+              avatarId: 'original',
+              child: ExploreScreen(
+                initialAvatarId: 'original',
+                publicEntry: true,
+                embeddedPages: pages,
+              ),
+            ),
+          ),
+        ),
+      );
+      changes.add(row('original'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 220));
+      await tester.pump();
+      expect(
+        tester.widget<EmbedCommunity>(find.byType(EmbedCommunity)).avatarId,
+        'original',
+      );
+      expect(find.byType(CommunityActions), findsNothing);
+      expect(find.byType(AvatarSignInButton), findsOneWidget);
+      expect(find.byIcon(Icons.timeline), findsOneWidget);
+      expect(find.byIcon(Icons.shopping_cart_outlined), findsOneWidget);
+      expect(find.byIcon(Icons.search), findsNothing);
+      expect(find.byIcon(Icons.trip_origin), findsNothing);
+      expect(find.byType(HomeTabBar), findsNothing);
+      expect(find.byType(AppDrawer, skipOffstage: false), findsNothing);
+      expect(homeBackend.profileWatches, profileWatches);
+      expect(homeBackend.avatarQueries, queries);
+      expect(homeBackend.writes, hasLength(writes));
+      expect(api.batches, isEmpty);
+      changes.add(row('different'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(EmbedCommunity), findsNothing);
+      expect(find.text('different'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
     },
   );
 

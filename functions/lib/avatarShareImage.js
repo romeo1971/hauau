@@ -48,15 +48,16 @@ const mediaMaintenance_1 = require("./mediaMaintenance");
 const mediaPricing_1 = require("./mediaPricing");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
+const profileStorageTier_1 = require("./profileStorageTier");
 const edge = 600;
 const maxBytes = 300000;
 // Only the explicitly published profile picture, including the directory's
 // first-photo fallback. Never fetch a client-supplied URL over HTTP.
-function hero(avatar) {
+function hero(avatar, data = avatar.data()) {
     var _a, _b;
     if (!(0, avatarPublication_1.isLiveAvatar)(avatar) || avatar.ref.parent.path !== 'avatars')
         return null;
-    const url = (_a = (0, publicAvatarDirectory_1.projectPublicAvatar)(avatar.id, avatar.data())) === null || _a === void 0 ? void 0 : _a.avatarImageUrl;
+    const url = (_a = (0, publicAvatarDirectory_1.projectPublicAvatar)(avatar.id, data)) === null || _a === void 0 ? void 0 : _a.avatarImageUrl;
     if (!url)
         return null;
     const owner = avatar.get('userId');
@@ -78,7 +79,7 @@ function missing(error) {
 }
 async function source(avatar) {
     var _a, _b;
-    const photo = hero(avatar);
+    const photo = hero(avatar, await (0, profileStorageTier_1.profileForViewer)(avatar));
     if (!photo)
         return null;
     try {
@@ -102,7 +103,7 @@ async function source(avatar) {
 async function allowed(tx, avatar, photo) {
     var _a;
     const latest = await tx.get(avatar.ref);
-    return ((_a = hero(latest)) === null || _a === void 0 ? void 0 : _a.key) === photo.key &&
+    return ((_a = hero(latest, await (0, profileStorageTier_1.profileForViewer)(latest, tx))) === null || _a === void 0 ? void 0 : _a.key) === photo.key &&
         (await (0, stripeAccountOwner_1.activeAccountOwners)(avatar.ref.firestore, [photo.owner], tx)).has(photo.owner);
 }
 async function avatarShareImageVersion(avatar) {

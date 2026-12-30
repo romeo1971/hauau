@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../services/localization_service.dart';
+import '../../services/embed_session.dart';
 import '../../services/media_purchase_service.dart';
 import '../../services/owner_start_session.dart';
 import '../../theme/app_theme.dart';
@@ -174,7 +175,7 @@ class _SongPreviewButtonState extends State<SongPreviewButton> {
   Future<void> _prepare() => _preparation ??= _loadSource(_sourceGeneration);
 
   Future<void> _loadSource(int generation) async {
-    final auth = FirebaseAuth.instance;
+    final auth = EmbedSession.auth;
     final uid = auth.currentUser?.uid;
     bool current() =>
         mounted &&
@@ -194,7 +195,7 @@ class _SongPreviewButtonState extends State<SongPreviewButton> {
     if (_busy || !_visible) return;
     setState(() => _busy = true);
     final intent = ++_intent;
-    final auth = FirebaseAuth.instance;
+    final auth = EmbedSession.auth;
     final uid = auth.currentUser?.uid;
     bool current() =>
         mounted && intent == _intent && uid == auth.currentUser?.uid;

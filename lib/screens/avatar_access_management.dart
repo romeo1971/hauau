@@ -5,6 +5,7 @@ import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
+import '../widgets/deleted_comment_author.dart';
 import 'private_avatar_screen.dart';
 import 'fan_videos_screen.dart';
 
@@ -185,7 +186,15 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
     final retired = row['authorDeleted'] == true;
     return ExpansionTile(
       key: PageStorageKey((widget.id, row['kind'], row['circleId'], row['id'])),
-      title: Text(retired ? loc.t('feed.deletedUser') : row['name'] ?? ''),
+      title: retired
+          ? Text.rich(
+              deletedCommentAuthor(
+                context,
+                row['name'] as String?,
+                loc.t('feed.deletedUser'),
+              ),
+            )
+          : Text(row['name'] ?? ''),
       subtitle: Text(
         [
           if (circle != null)

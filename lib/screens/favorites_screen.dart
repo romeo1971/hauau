@@ -19,6 +19,7 @@ import '../widgets/avatar_bookmark.dart';
 import '../widgets/app_drawer.dart';
 import '../web/web_helpers.dart' as web;
 import '../widgets/avatar_list_portraits.dart';
+import 'circles_screen.dart' show showGhostJournal;
 import 'private_avatar_screen.dart' show PrivateFavoritePortrait;
 
 Map<String, dynamic> _favoriteReloadRow(AvatarData row, OwnerLogin owner) => {
@@ -768,6 +769,14 @@ class _FavoritesScreenState extends State<FavoritesScreen>
             ),
             actions: [
               if (!_credits) _favoriteMenu(),
+              if (_credits && !widget.browseOnly)
+                IconButton(
+                  icon: const Icon(Icons.receipt_long_outlined),
+                  tooltip: context.watch<LocalizationService>().t(
+                    'payment.history',
+                  ),
+                  onPressed: () => showGhostJournal(context, userId),
+                ),
               if (_walletReady != null)
                 IconButton(
                   icon: Icon(

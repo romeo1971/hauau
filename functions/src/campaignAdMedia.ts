@@ -12,6 +12,7 @@ import {Candidate} from './campaignSeats';
 import {MediaOffer,mediaKey} from './mediaPricing';
 import {preparedOfferPreview} from './mediaOfferPreview';
 import {sourcePath} from './mediaMoment';
+import {profileForViewer} from './profileStorageTier';
 
 const exec = promisify(execFile);
 const width = 720, height = 1280;
@@ -22,6 +23,10 @@ async function ownedCover(offer:MediaOffer,item:Candidate) {
   const bucket = admin.storage().bucket();
   for (const url of [offer.thumbUrl,item.picture]) {
     if (!url || url===offer.mediaUrl) continue;
+    if(url===item.picture){
+      const current=await profileForViewer(offer.avatar);
+      if(url!==(current.avatarImageUrl || current.imageUrls?.[0]))continue;
+    }
     const path=sourcePath(offer,url);
     if (!path || path===sourcePath(offer,offer.mediaUrl)) continue;
     const file=bucket.file(path);

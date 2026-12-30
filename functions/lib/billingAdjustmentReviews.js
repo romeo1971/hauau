@@ -40,6 +40,28 @@ const admin = __importStar(require("firebase-admin"));
 const shopCheckoutRecovery_1 = require("./shopCheckoutRecovery");
 const idOf = (value) => typeof value === 'string' ? value : value === null || value === void 0 ? void 0 : value.id;
 const stamp = () => admin.firestore.FieldValue.serverTimestamp();
+// A confirmed refund for a self-service cancellation is already reflected in the entitlement.
+// Keep unrelated refunds in review, even on the same invoice.
+async function isCancellationRefund(stripe, purchase, refund) {
+    var _a;
+    const { orderId, stripeInvoiceId: invoice, plan, product, userId } = purchase;
+    if (product !== 'storage_subscription' || plan !== 'year' || !invoice || !orderId)
+        return false;
+    const order = admin.firestore().collection('storageSubscriptions').doc(userId).collection('orders').doc(orderId);
+    const receipt = await order.collection('invoices').doc(invoice).get();
+    if (receipt.get('refundId'))
+        return receipt.get('refundId') === refund.id && receipt.get('refundAmount') === refund.amount;
+    if ((await order.get()).get('cancelInvoiceId') !== invoice)
+        return false;
+    // Stripe may deliver the event before the callable saves the credit note.
+    for await (const note of stripe.creditNotes.list({ invoice, limit: 100 })) {
+        if (((_a = note.metadata) === null || _a === void 0 ? void 0 : _a.storageCancellation) === orderId && idOf(note.invoice) === invoice &&
+            note.status === 'issued' && note.amount === refund.amount && note.refunds.length === 1 &&
+            idOf(note.refunds[0].refund) === refund.id)
+            return true;
+    }
+    return false;
+}
 // Keep the initial invoice and entitlement intact. A dispute is not a second
 // refund. Give its provider ID one case with an append-only status history.
 async function review(stripe, event, purchase, charge, kind, sourceId) {
@@ -58,8 +80,10 @@ async function review(stripe, event, purchase, charge, kind, sourceId) {
             (source.object === 'dispute' && source.livemode !== event.livemode))
             throw Error('Billing movement mismatch');
         const status = (_b = source.status) !== null && _b !== void 0 ? _b : 'pending';
+        const automatic = source.object === 'refund' && await isCancellationRefund(stripe, purchase, source);
         const state = kind === 'dispute' ? (status === 'lost' ? 'review' : ['won', 'warning_closed', 'prevented'].includes(status) ? 'released' : 'pending') :
-            status === 'succeeded' ? 'review' : ['failed', 'canceled'].includes(status) ? 'released' : 'pending';
+            automatic ? (status === 'succeeded' ? 'released' : ['failed', 'canceled'].includes(status) ? 'review' : 'pending') :
+                status === 'succeeded' ? 'review' : ['failed', 'canceled'].includes(status) ? 'released' : 'pending';
         const committed = await db.runTransaction(async (tx) => {
             var _a;
             const current = await tx.get(ref);
@@ -70,7 +94,7 @@ async function review(stripe, event, purchase, charge, kind, sourceId) {
             // Reload the provider if another delivery committed during the request.
             if (current.get('revision') !== snapshot.get('revision'))
                 return false;
-            if (current.get('providerStatus') === status && current.get('movementAmount') === source.amount)
+            if (current.get('providerStatus') === status && current.get('movementAmount') === source.amount && current.get('state') === state)
                 return true;
             const revision = ((_a = current.get('revision')) !== null && _a !== void 0 ? _a : 0) + 1;
             const change = { providerStatus: status, state, revision, movementAmount: source.amount,
@@ -104,9 +128,9 @@ async function reviewPackageDispute(stripe, event, session, chargeId) {
 }
 async function reviewSources(stripe, event, purchase, charge) {
     const source = event.data.object;
-    const yearly = purchase.product === 'storage_subscription' && purchase.plan === 'year';
+    const oneTimeYear = purchase.product === 'storage_subscription' && purchase.plan === 'year' && !purchase.stripeInvoiceId;
     if (source.object === 'refund' || source.object === 'dispute') {
-        if (yearly && source.object === 'refund' && source.amount === charge.amount)
+        if (oneTimeYear && source.object === 'refund' && source.amount === charge.amount)
             return;
         await review(stripe, event, purchase, charge, source.object, source.id);
     }
@@ -114,7 +138,7 @@ async function reviewSources(stripe, event, purchase, charge) {
         let found = false;
         for await (const part of stripe.refunds.list({ charge: charge.id, limit: 100 })) {
             found = true;
-            if (yearly && part.amount === charge.amount)
+            if (oneTimeYear && part.amount === charge.amount)
                 continue;
             await review(stripe, event, purchase, charge, 'refund', part.id);
         }

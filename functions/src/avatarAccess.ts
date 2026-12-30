@@ -9,6 +9,7 @@ import {storageObjectPath} from './mediaDeletion';
 import {privateHeroPoster} from './heroPoster';
 import {stageRevocation,finishRevocation} from './avatarMediaRevocation';
 import {accountDeletionPending,activeAccountOwners} from './stripeAccountOwner';
+import {profileForViewer} from './profileStorageTier';
 
 type Doc = FirebaseFirestore.DocumentSnapshot;
 type Tx = FirebaseFirestore.Transaction;
@@ -140,8 +141,7 @@ export function guestGalleryName(avatar: Doc): string {
     .filter((name): name is string => typeof name === 'string' && !!name.trim());
   return names.join(' ') || 'Avatar';
 }
-function visibleMedia(avatar:Doc) {
-  const data = avatar.data()!;
+function visibleMedia(avatar:Doc,data:FirebaseFirestore.DocumentData) {
   const images: string[] = Array.isArray(data.imageUrls) ? data.imageUrls : [];
   const cover = data.avatarImageUrl || images[0];
   const hero = data.training?.heroVideoUrl;
@@ -294,12 +294,13 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
       }
       const version = credential.get('version') || 'initial';
       if (action === 'open' && data.statusOnly === true) return {state:'guestGallery', version};
-      const media = visibleMedia(avatar);
+      const source=await profileForViewer(avatar,tx);
+      const media = visibleMedia(avatar,source);
       if (action === 'media') {
         if (data.accessVersion !== version) throw denied();
         return selectedMedium(media, data.key);
       }
-      hero = avatar.get('training.heroVideoUrl');
+      hero = source.training?.heroVideoUrl;
       return {state:'granted', guest:true, isOwner:false, version, name:guestGalleryName(avatar),
         bio:avatar.get('shortBio') || '', greeting:avatar.get('greetingText') || '',
         media:media.map(({key,type}) => ({key,type}))};
@@ -346,6 +347,7 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
     if(avatar.get('isPublic')===true) return {state:'public'};
     const granted=hasCurrentGrant(member,credential);
     const passwordless = allowsPasswordlessAvatarAccess(avatar,credential);
+    let source:FirebaseFirestore.DocumentData|undefined;
     if(!owner && !granted && (!passwordless || action === 'unlock')){
       if(action==='media') throw denied();
       if(action!=='unlock') return {state:credential.get('hash')?'password':'join'};
@@ -367,14 +369,16 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
         }
         tx.delete(attempt);
       }
+      source=await profileForViewer(avatar,tx);
       tx.set(member.ref,{uid,version,joined:true,following:true,
         passwordJoined: !!credential.get('hash') || !!earlierPassword || member.get('passwordJoined') === true,name:String(person.get('displayName') || auth?.token.name || uid),blocked:false,updatedAt:time()},{merge:true});
       tx.set(profile,{favoriteAvatarIds:FieldValue.arrayUnion(ref.id)},{merge:true});
     }
     if (action === 'open' && data.statusOnly === true) return {state:'granted',...(passwordless && {passwordless:true})};
-    const media=visibleMedia(avatar);
+    source??=owner ? avatar.data()! : await profileForViewer(avatar,tx);
+    const media=visibleMedia(avatar,source);
     if(action==='media') return selectedMedium(media, data.key, version);
-    hero = avatar.get('training.heroVideoUrl');
+    hero = source.training?.heroVideoUrl;
     const gallery = {state:'granted' as const,name:passwordless && !owner ? guestGalleryName(avatar) : label(avatar),
       bio:avatar.get('shortBio')||'',greeting:avatar.get('greetingText')||'',
       media:media.map(({key,type})=>({key,type})),version,isOwner:owner,...(passwordless && {passwordless:true})};

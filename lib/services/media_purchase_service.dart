@@ -3,7 +3,7 @@ import 'dart:math';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
+import 'embed_session.dart';
 import 'package:flutter/foundation.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import '../models/media_models.dart';
@@ -263,8 +263,9 @@ String mediaPurchaseError(Object error, LocalizationService localization) {
 
 /// Service für Media-Käufe (Credits oder Stripe)
 class MediaPurchaseService {
-  final _firestore = FirebaseFirestore.instance;
-  final _functions = FirebaseFunctions.instance;
+  final _firestore = EmbedSession.firestore;
+  final _functions = EmbedSession.functions;
+  final _auth = EmbedSession.auth;
   static ({String key, String version, String url})? _lastPreview;
   static ({String key, MediaBasketQuote quote})? _lastBasketQuote;
 
@@ -273,7 +274,7 @@ class MediaPurchaseService {
     if (kIsWeb &&
         port > 0 &&
         port <= 65535 &&
-        FirebaseAuth.instance.currentUser == null &&
+        _auth.currentUser == null &&
         const {'localhost', '127.0.0.1'}.contains(Uri.base.host)) {
       return _functions.httpsCallableFromUri(
         Uri(scheme: 'http', host: Uri.base.host, port: port, path: name),
@@ -297,6 +298,7 @@ class MediaPurchaseService {
     Map<String, dynamic>? after,
   }) => _guestMediaRead('getMediaTimelineOffers').call({
     'avatarId': avatarId,
+    if (EmbedSession.active) 'embed': true,
     if (paged) 'paged': true,
     'after': ?after,
     'utcOffsetMinutes': DateTime.now().timeZoneOffset.inMinutes,
@@ -338,6 +340,7 @@ class MediaPurchaseService {
         'bundles': _functions.httpsCallable('campaignMediaCheckout').call({
           'action': 'listAvatarBundles',
           'avatarId': avatarId,
+          if (EmbedSession.active) 'embed': true,
           if (after != null) 'after': after['bundles'],
         }),
       if (after == null || after['files'] != null)
@@ -359,7 +362,7 @@ class MediaPurchaseService {
     Map<String, dynamic> occurrence,
   ) async {
     final request = _offer(media, occurrence);
-    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final uid = _auth.currentUser?.uid;
     final key = jsonEncode([uid, request]);
     final previous = _lastPreview;
     final cached = previous?.key == key ? previous : null;
@@ -373,9 +376,10 @@ class MediaPurchaseService {
         : _functions.httpsCallable('getMediaOfferPreview', options: options);
     final result = await callable.call({
       ...request,
+      if (EmbedSession.active) 'embed': true,
       if (cached != null) 'knownVersion': cached.version,
     });
-    if (uid != FirebaseAuth.instance.currentUser?.uid) {
+    if (uid != _auth.currentUser?.uid) {
       throw StateError('Preview session changed');
     }
     if (cached != null &&
@@ -439,7 +443,7 @@ class MediaPurchaseService {
     String buyer, {
     required bool cash,
   }) async {
-    if (FirebaseAuth.instance.currentUser?.uid != buyer) {
+    if (_auth.currentUser?.uid != buyer) {
       throw StateError('Checkout session changed');
     }
     if (!supportedMediaCurrency(offer.currency)) {
@@ -462,7 +466,7 @@ class MediaPurchaseService {
     final key =
         'hauau.avatarBundle.${_firestore.app.options.projectId}.$buyer.$fingerprint';
     final requestId = await _requestId(key, fingerprint);
-    if (FirebaseAuth.instance.currentUser?.uid != buyer) {
+    if (_auth.currentUser?.uid != buyer) {
       throw StateError('Checkout session changed');
     }
     final result = await _startOrder(key, requestId, {
@@ -470,7 +474,7 @@ class MediaPurchaseService {
       'expectedBuyer': buyer,
     });
     final data = result.data as Map;
-    if (FirebaseAuth.instance.currentUser?.uid != buyer ||
+    if (_auth.currentUser?.uid != buyer ||
         card && data['quotedTotal'] != total ||
         !card && data['ok'] != true) {
       throw StateError('Checkout not confirmed');
@@ -502,13 +506,13 @@ class MediaPurchaseService {
     String order,
     String uid,
   ) async {
-    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+    if (_auth.currentUser?.uid != uid) {
       throw StateError('Checkout session changed');
     }
     final result = await _functions.httpsCallable('campaignMediaCheckout').call(
       {'action': 'avatarOrderStatus', 'order': order},
     );
-    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+    if (_auth.currentUser?.uid != uid) {
       throw StateError('Checkout session changed');
     }
     return Map<String, dynamic>.from(result.data as Map);
@@ -531,7 +535,7 @@ class MediaPurchaseService {
     List<TimelineOffer> offers, {
     bool refresh = false,
   }) async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final uid = _auth.currentUser?.uid;
     final cacheKey = jsonEncode([
       _firestore.app.options.projectId,
       uid,
@@ -555,7 +559,7 @@ class MediaPurchaseService {
           if (kIsWeb) 'origin': Uri.base.origin,
         });
     final quote = MediaBasketQuote.read(response.data as Map, offers);
-    if (!quote.valid || FirebaseAuth.instance.currentUser?.uid != uid) {
+    if (!quote.valid || _auth.currentUser?.uid != uid) {
       throw StateError('Checkout quote expired');
     }
     _lastBasketQuote = (key: cacheKey, quote: quote);
@@ -580,7 +584,7 @@ class MediaPurchaseService {
     List<TimelineOffer> offers,
     String buyer,
   ) async {
-    if (FirebaseAuth.instance.currentUser?.uid != buyer) {
+    if (_auth.currentUser?.uid != buyer) {
       throw StateError('Checkout session changed');
     }
     final lines = [
@@ -598,7 +602,7 @@ class MediaPurchaseService {
     final key =
         'hauau.avatarCartCredits.${_firestore.app.options.projectId}.$buyer.$fingerprint';
     final request = await _requestId(key, fingerprint);
-    if (FirebaseAuth.instance.currentUser?.uid != buyer) {
+    if (_auth.currentUser?.uid != buyer) {
       throw StateError('Checkout session changed');
     }
     final result = await _startOrder(key, request, {
@@ -609,7 +613,7 @@ class MediaPurchaseService {
       'expectedTotal': credits,
       if (kIsWeb) 'origin': Uri.base.origin,
     });
-    if (FirebaseAuth.instance.currentUser?.uid != buyer) {
+    if (_auth.currentUser?.uid != buyer) {
       throw StateError('Checkout session changed');
     }
     final data = result.data as Map;
@@ -640,7 +644,7 @@ class MediaPurchaseService {
     String? buyer,
     MediaBasketQuote quote,
   ) async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final uid = _auth.currentUser?.uid;
     if (buyer != null && uid != buyer) {
       throw StateError('Checkout session changed');
     }
@@ -653,15 +657,13 @@ class MediaPurchaseService {
         'hauau.basket.${_firestore.app.options.projectId}.${buyer ?? 'guest'}.$fingerprint';
     final request = await _requestId(key, fingerprint);
     final token = await _requestId('$key.resume', request, bytes: 32);
-    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+    if (_auth.currentUser?.uid != uid) {
       throw StateError('Checkout session changed');
     }
     final response = await _startOrder(key, request, {
       'action': 'basketStart',
       'source': 'avatars',
-      'expectedBuyer': FirebaseAuth.instance.currentUser?.isAnonymous == true
-          ? null
-          : uid,
+      'expectedBuyer': _auth.currentUser?.isAnonymous == true ? null : uid,
       'items': lines,
       'expectedTotals': _basketTotals(lines),
       'quoteId': quote.id,
@@ -670,7 +672,7 @@ class MediaPurchaseService {
       if (kIsWeb) 'origin': Uri.base.origin,
     });
     final data = response.data as Map;
-    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+    if (_auth.currentUser?.uid != uid) {
       throw StateError('Checkout session changed');
     }
     final page = Uri.parse(data['resumePage'] as String);
@@ -808,7 +810,7 @@ class MediaPurchaseService {
     Map<String, dynamic>? occurrence,
   }) async {
     try {
-      if (FirebaseAuth.instance.currentUser?.uid != userId ||
+      if (_auth.currentUser?.uid != userId ||
           !supportedMediaCurrency(media.currency)) {
         return null;
       }
@@ -824,7 +826,7 @@ class MediaPurchaseService {
       final row = result.data as Map;
       if (row['ok'] != true ||
           row['downloadUrl'] is! String ||
-          FirebaseAuth.instance.currentUser?.uid != userId) {
+          _auth.currentUser?.uid != userId) {
         return null;
       }
       MomentsService.notifyDelivery(row, avatarId: media.avatarId);
@@ -854,7 +856,7 @@ class MediaPurchaseService {
     Map<String, dynamic>? occurrence,
   }) async {
     final cents = mediaPriceCents(media.price ?? 0);
-    if (FirebaseAuth.instance.currentUser?.uid != userId ||
+    if (_auth.currentUser?.uid != userId ||
         occurrence?['previewOnly'] == true ||
         occurrence?['cardSellerReady'] == false ||
         !mediaCardAvailable(
@@ -874,12 +876,12 @@ class MediaPurchaseService {
           'amount': cents,
           if (kIsWeb) 'origin': Uri.base.origin,
         });
-    if (FirebaseAuth.instance.currentUser?.uid != userId) return null;
+    if (_auth.currentUser?.uid != userId) return null;
     await MediaCheckoutReturn.bindBuyer(
       result.data['sessionId'] as String,
       userId,
     );
-    if (FirebaseAuth.instance.currentUser?.uid != userId) return null;
+    if (_auth.currentUser?.uid != userId) return null;
     return (
       url: result.data['url'] as String?,
       sessionId: result.data['sessionId'] as String,
@@ -936,7 +938,7 @@ class MediaPurchaseService {
         return result.data['owned'] == true;
       },
     );
-    if (!allowed || FirebaseAuth.instance.currentUser?.uid != userId) return;
+    if (!allowed || _auth.currentUser?.uid != userId) return;
     final buyer = _firestore.collection('users').doc(userId);
     yield* buyer
         .collection('transactions')
@@ -969,7 +971,7 @@ class MediaPurchaseService {
               .snapshots()
               .where((s) {
                 final moment = s.data();
-                return FirebaseAuth.instance.currentUser?.uid == userId &&
+                return _auth.currentUser?.uid == userId &&
                     moment != null &&
                     moment['copyPending'] != true &&
                     (moment['userId'] == null || moment['userId'] == userId) &&

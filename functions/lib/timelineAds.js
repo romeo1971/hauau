@@ -51,10 +51,12 @@ const mediaMoment_1 = require("./mediaMoment");
 const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const marketWallet_1 = require("./marketWallet");
 const centWallet_1 = require("./centWallet");
+const accountPrivacy_1 = require("./accountPrivacy");
 const ghostWallet_1 = require("./ghostWallet");
 const sellerDisclosure_1 = require("./sellerDisclosure");
 const mediaTimeline_1 = require("./mediaTimeline");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
+const profileStorageTier_1 = require("./profileStorageTier");
 const mediaPricing_2 = require("./mediaPricing");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const purchaseConfirmation_1 = require("./purchaseConfirmation");
@@ -119,7 +121,7 @@ async function track(tx, page, slot, owner, withArtwork = false) {
     const thumb = (0, mediaTimeline_1.separatePreviewUrl)(row.thumbnail || offer.thumbUrl, offer.mediaUrl);
     const artwork = withArtwork ? await tx.get(offer.avatar.ref.collection('audios').doc(offer.documentId)) : null;
     const occurrence = { documentId: offer.documentId, campaignId: page.id, avatarName: row.owner, sellerKey: (0, mediaPricing_1.mediaKey)(['storefront', owner]),
-        ...(artwork && { avatarHeroImageUrl: (_d = (_c = (0, publicAvatarDirectory_1.projectPublicAvatar)(offer.avatarId, offer.avatar.data())) === null || _c === void 0 ? void 0 : _c.avatarImageUrl) !== null && _d !== void 0 ? _d : null }),
+        ...(artwork && { avatarHeroImageUrl: (_d = (_c = (0, publicAvatarDirectory_1.projectPublicAvatar)(offer.avatarId, await (0, profileStorageTier_1.profileForViewer)(offer.avatar, tx))) === null || _c === void 0 ? void 0 : _c.avatarImageUrl) !== null && _d !== void 0 ? _d : null }),
         sellerReady: offer.cents === 0 || !!seller, sellerDisclosure: seller !== null && seller !== void 0 ? seller : null, musicTdmReserved: offer.musicRights.kind === 'gemaFull',
         media: { id: offer.mediaId, avatarId: offer.avatarId, type: 'audio', originalFileName: offer.mediaName, explicitContent: offer.explicitContent === true,
             ...(artwork && { coverImages: (0, mediaTimeline_1.timelineCoverImages)(artwork.get('coverImages'), offer.mediaUrl, true) }),
@@ -330,7 +332,7 @@ async function manage(uid, data, orderEmail) {
     });
 }
 // Return exactly the unused part, including its original withdrawal rights.
-async function close(tx, ad, state) {
+async function close(tx, ad, state, scheduled = false) {
     var _a, _b, _c, _d, _e;
     if (ad.get('packageSize') === impressions) {
         tx.update(ad.ref, { state, serving: del(), stoppedAt: Date.now() });
@@ -338,11 +340,28 @@ async function close(tx, ad, state) {
     }
     const amount = ((_a = ad.get('reserved')) !== null && _a !== void 0 ? _a : 0) - ((_b = ad.get('spent')) !== null && _b !== void 0 ? _b : 0) - ((_c = ad.get('returned')) !== null && _c !== void 0 ? _c : 0);
     if (amount > 0) {
-        const user = db().collection('users').doc(ad.get('owner')), profile = (await tx.get(user)).data();
-        if (!profile)
+        const user = db().collection('users').doc(ad.get('owner')), wallet = await tx.get(user);
+        const profile = wallet.data();
+        if (!profile) {
+            if (scheduled)
+                return;
             throw (0, campaignOffers_1.problem)('Guthabenkonto fehlt.');
-        const earned = Math.min(amount, (_d = ad.get('reservedEarned')) !== null && _d !== void 0 ? _d : 0), funds = (0, marketWallet_1.postSellerFunds)(profile, earned);
-        tx.update(user, { ...funds.changes, ...(0, centWallet_1.walletChanges)(profile, { credits: amount - earned + funds.walletDelta, creditsSpent: -amount }) });
+        }
+        const earned = Math.min(amount, (_d = ad.get('reservedEarned')) !== null && _d !== void 0 ? _d : 0);
+        const action = await (0, accountPrivacy_1.refundWalletAction)(tx, wallet, ad, earned);
+        if (action === 'hold') {
+            if (scheduled)
+                return;
+            throw deny();
+        }
+        const funds = (0, marketWallet_1.postSellerFunds)(profile, earned);
+        const changes = { ...funds.changes, ...(0, centWallet_1.walletChanges)(profile, { credits: amount - earned + funds.walletDelta, creditsSpent: -amount }) };
+        // Commit the refund receipt and final wallet removal together. Returning
+        // earned funds can create a withdrawable balance even on a zero wallet.
+        if (action === 'remove')
+            tx.delete(user);
+        else
+            tx.update(user, changes);
         tx.create(user.collection('transactions').doc('timeline_ad_return_' + ad.id), { userId: user.id, campaignId: ad.id,
             type: 'wallet_adjustment', action: 'timeline_ad_return', credits: amount - earned + funds.walletDelta, returnedCents: amount, creditUnit: 'cent', status: 'completed', createdAt: (0, campaignOffers_1.stamp)() });
     }
@@ -800,11 +819,15 @@ exports.timelineAdAction = (0, https_1.onCall)({ region: 'us-central1' }, async 
     }
 });
 exports.closeTimelineAds = (0, scheduler_1.onSchedule)({ region: 'us-central1', schedule: 'every 15 minutes', timeZone: 'UTC' }, async () => {
+    // Leave ownership conflicts due for a later run. A page of held refunds
+    // must not prevent the next owner from receiving their settlement.
+    const query = ads().where('closeAt', '<=', Date.now()).orderBy('closeAt').limit(40);
+    let page = query;
     for (;;) {
-        const due = await ads().where('closeAt', '<=', Date.now()).limit(40).get();
+        const due = await page.get();
         if (due.empty)
             return;
-        await Promise.all(due.docs.map(row => db().runTransaction(async (tx) => {
+        await Promise.all(due.docs.map(row => (0, mediaPricing_2.runMediaTransaction)(db(), async (tx) => {
             const ad = await tx.get(row.ref);
             if (typeof ad.get('closeAt') !== 'number' || ad.get('closeAt') > Date.now())
                 return;
@@ -812,10 +835,11 @@ exports.closeTimelineAds = (0, scheduler_1.onSchedule)({ region: 'us-central1', 
                 tx.update(ad.ref, { closeAt: del() });
                 return;
             }
-            await close(tx, ad, ad.get('state') === 'exhausted' ? 'exhausted' : 'ended');
+            await close(tx, ad, ad.get('state') === 'exhausted' ? 'exhausted' : 'ended', true);
         })));
         if (due.size < 40)
             return;
+        page = query.startAfter(due.docs[due.size - 1]);
     }
 });
 //# sourceMappingURL=timelineAds.js.map

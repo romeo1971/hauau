@@ -142,6 +142,7 @@ async function showRoute(){
   const visit=++routeVersion,rights=adminRights;
   const needsCampaign=id==='pricing'?!rights.pricesReady:['catalog','applications','overview'].includes(id)&&!rights.campaignReady;
   const previous=activeTab;activeTab=id;
+  if(previous==='roles' && id!=='roles')closePrivateInfo();
   for(const link of links){
     if(link.hash==='#'+id)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
   }
@@ -1131,7 +1132,145 @@ el('accountErasure').append(button(adminText('checkAccount'),async()=>{
 let adminRights;
 let deletedPage = 0;
 const deletedList = el('deletedList'), deletedPages = el('deletedPages');
+const dispute=el('disputeLookup'), disputedAccount=dispute.elements.namedItem('account');
+const caseNumber=dispute.elements.namedItem('caseId'), disputeResult=el('disputeResult');
+const contactButton=dispute.querySelector('button');
+const adminCopy=key=>shopLabels['adminComments.'+key];
+const dateTime=stamp=>new Date(stamp).toLocaleString(language);
+let disputeVersion=0, openHistory, disputeExpiry;
+// A page left open across a deadline must not keep showing the expired response.
+function untilExpiry(at,close){
+  let timer;
+  function check(){
+    const remaining=at-Date.now();
+    if(!(remaining>0)){close();return;}
+    timer=setTimeout(check,Math.min(remaining,2147483647));
+  }
+  check();
+  return ()=>clearTimeout(timer);
+}
+function clearDispute(){
+  ++disputeVersion;
+  disputeExpiry?.();
+  disputeResult.replaceChildren();
+  contactButton.disabled=false;
+}
+function closePrivateInfo(){
+  openHistory?.close();
+  clearDispute();
+}
+dispute.oninput=clearDispute;
+dispute.onsubmit=async event=>{
+  event.preventDefault();
+  const rights=adminRights, account=disputedAccount.value.trim(), caseId=caseNumber.value.trim();
+  if(!rights?.platformAdmin || !rights.current() || contactButton.disabled || !account || !caseId)return;
+  clearDispute();
+  const version=disputeVersion;
+  const valid=()=>rights.current() && version===disputeVersion && !dispute.hidden && !el('roles').hidden;
+  contactButton.disabled=true;
+  disputeResult.textContent=shopLabels['creatorAd.loading'];
+  try{
+    const reply=await invoke('moderateAvatar',{action:'businessDeleted',account,caseId});
+    if(!valid())return;
+    if(!reply.commentContact && !reply.items.length){disputeResult.textContent=adminCopy('noBusiness');return;}
+    disputeResult.replaceChildren(node('p',adminCopy('reference')+' · '+reply.uid),
+      node('small',adminText('deleted')+' '+dateTime(reply.deletedAtMs)));
+    if(reply.commentContact){
+      const card=node('article');
+      card.append(node('strong',adminCopy('commentContact')));
+      for(const field of [reply.commentContact.name,reply.commentContact.email]){
+        if(field)card.append(node('bdi',field));
+      }
+      disputeResult.append(card);
+    }
+    for(const entry of reply.items){
+      const card=node('article');
+      const heading=entry.role==='seller'?adminText('sale'):shopLabels['payment.purchases'];
+      card.append(node('strong',heading),node('small',dateTime(entry.transactionAtMs)+' · '+entry.reference.split('/')[1]));
+      for(const field of [entry.name,entry.email,entry.phone]){
+        if(field)card.append(node('bdi',field));
+      }
+      card.append(node('small',adminCopy('expires')+' · '+dateTime(entry.expiresAtMs)));
+      disputeResult.append(card);
+    }
+    disputeResult.append(button(shopLabels['campaignShop.close'],clearDispute));
+    if(reply.items.length)disputeExpiry=untilExpiry(Math.min(...reply.items.map(entry=>entry.expiresAtMs)),clearDispute);
+  }catch(error){
+    if(valid())disputeResult.textContent=adminError(error);
+  }finally{if(valid())contactButton.disabled=false;}
+};
+function historyInfo(header,item,held,current){
+  const info=node('button','i'),popup=node('span');
+  header.className='author-line';
+  popup.className='history-popup';popup.hidden=true;
+  popup.setAttribute('role','status');
+  info.className='history-info';info.type='button';
+  info.setAttribute('aria-label',adminCopy('history'));
+  info.setAttribute('aria-expanded','false');
+  let pinned=false;
+  function show(){
+    if(!current() || !adminRights?.platformAdmin || el('roles').hidden || !popup.hidden)return;
+    openHistory?.close();
+    const view=openHistory={header,close(){
+      if(openHistory!==view)return;
+      openHistory=undefined;pinned=false;
+      popup.hidden=true;popup.replaceChildren();
+      info.setAttribute('aria-expanded','false');
+    }};
+    popup.hidden=false;info.setAttribute('aria-expanded','true');
+    const entries=node('span'),controls=node('span'),details=node('span');
+    popup.replaceChildren(node('strong',adminCopy('history')),entries,controls,details);
+    async function load(after){
+      controls.textContent=shopLabels['creatorAd.loading'];
+      try{
+        const data=await invoke('moderateAvatar',{action:'historyDeleted',held,path:item.path,after});
+        if(!current() || openHistory!==view || !header.isConnected)return;
+        controls.replaceChildren();
+        if(!data.reference){
+          entries.textContent=adminCopy('noHistory');details.replaceChildren();return;
+        }
+        if(!after){
+          if(data.nameAtPost)entries.append(node('small',adminCopy('atPost')+' · '+dateTime(data.atMs)),node('bdi',data.nameAtPost));
+          else entries.append(node('small',adminCopy('noHistory')));
+          details.append(node('small',adminCopy('reference')+' · '+data.reference),
+            button(adminCopy('contacts'),()=>{
+              if(!current() || openHistory!==view)return;
+              view.close();clearDispute();dispute.reset();
+              disputedAccount.value=data.reference;caseNumber.focus();
+            }));
+        }
+        for(const row of data.items)entries.append(node('small',dateTime(row.atMs)),node('bdi',row.name));
+        if(data.next)controls.append(button(shopLabels['timelineAd.more'],()=>load(data.next)));
+      }catch(error){
+        if(current() && openHistory===view)
+          controls.replaceChildren(adminError(error),' ',button(shopLabels['offer.retry'],()=>load(after)));
+      }
+    }
+    load(null);
+  }
+  info.onpointerenter=event=>{if(event.pointerType==='mouse')show();};
+  info.onclick=()=>{
+    if(pinned){openHistory?.close();return;}
+    show();pinned=!popup.hidden;
+  };
+  header.onpointerleave=()=>{if(!pinned && !popup.hidden && !header.contains(document.activeElement))openHistory?.close();};
+  header.onkeydown=event=>{
+    if(event.key==='Escape' && !popup.hidden){openHistory?.close();info.focus();}
+  };
+  header.onfocusout=event=>{
+    if(event.relatedTarget && !header.contains(event.relatedTarget) && !popup.hidden)openHistory?.close();
+  };
+  header.append(info,popup);
+}
+document.addEventListener('pointerdown',event=>{
+  if(openHistory && !openHistory.header.contains(event.target))openHistory.close();
+});
+window.addEventListener('pagehide',closePrivateInfo);
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)closePrivateInfo();
+});
 function resetDeletedComments() {
+  openHistory?.close();
   ++deletedPage;
   deletedList.replaceChildren();
   deletedPages.replaceChildren();
@@ -1144,14 +1283,14 @@ async function loadDeletedComments(held,after=null) {
     resetDeletedComments();
   }
   const page=deletedPage;
-  const current=()=>rights===adminRights && page===deletedPage;
+  const current=()=>rights===adminRights && rights.current() && page===deletedPage;
   const result=await invoke('moderateAvatar',{action:'listDeleted',held,after});
   if(!current())return;
   for(const item of result.items){
     const card=node('article');
     const stamp=item.createdAt?new Date(item.createdAt).toLocaleString(language):'';
     const location=item.path.split('/');
-    const context=[shopLabels['feed.deletedUser'],stamp,held?shopLabels['access.held']:'',
+    const context=[stamp,held?shopLabels['access.held']:'',
       shopLabels['moments.avatar']+' '+location[1],location[3]==='feed'?'':'Circle',location[5]].filter(Boolean).join(' · ');
     const original=node('p',item.text);
     original.style.whiteSpace='pre-wrap';
@@ -1179,6 +1318,8 @@ async function loadDeletedComments(held,after=null) {
           held,path:item.path,version:item.version,...(!deleting&&{note:value})});
         if(!current())return;
         if(deleting){
+          clearDispute();
+          if(openHistory && card.contains(openHistory.header))openHistory.close();
           card.remove();
           if(!deletedList.childElementCount&&!deletedPages.childElementCount)
             deletedList.append(node('p',shopLabels['access.empty']));
@@ -1197,7 +1338,11 @@ async function loadDeletedComments(held,after=null) {
     }
     note.oninput=update;save.onclick=()=>apply(false);remove.onclick=()=>apply(true);update();
     actions.append(save,remove,response);
-    card.append(node('p',context),original,label,actions);deletedList.append(card);
+    const header=node('p');
+    if(item.displayName)header.append(node('strong',item.displayName),' ');
+    historyInfo(header,item,held,current);
+    header.append(node('small',shopLabels['feed.deletedUser']),' · '+context);
+    card.append(header,original,label,actions);deletedList.append(card);
   }
   deletedPages.replaceChildren();
   if(!deletedList.childElementCount)deletedList.append(node('p',shopLabels['access.empty']));
@@ -1260,7 +1405,7 @@ adminSession(async (user,authenticated)=>{
   rights=adminRights={user,role,platformAdmin,current};
   el('accountEmail').textContent=user.email||'';
   setAdminFooter(role==='principal'?user:null);
-  el('deletedAuthors').hidden=!platformAdmin;
+  el('deletedAuthors').hidden=dispute.hidden=!platformAdmin;
   el('appoint').closest('.block').hidden=role!=='principal';
   currentUser=user.uid;
   el('adminLabel').hidden=false;el('account').hidden=false;
@@ -1297,7 +1442,8 @@ adminSession(async (user,authenticated)=>{
 function clearAdminSession(){
   adminRights=undefined;
   clearDeclarations();
-  resetDeletedComments();el('deletedAuthors').hidden=true;
+  resetDeletedComments();clearDispute();dispute.reset();
+  el('deletedAuthors').hidden=dispute.hidden=true;
   ++overviewGeneration;overviewRequest=null;overviewLoaded=false;overviewCampaigns=[];el('bookings').replaceChildren();
   el('desk').hidden=true;el('menuToggle').hidden=true;el('adminLabel').hidden=true;
   currentUser=undefined;ghostSession=null;setAdminFooter(null);

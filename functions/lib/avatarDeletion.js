@@ -33,11 +33,13 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.deleteOwnedAvatar = exports.prepareAccountDeletion = void 0;
+exports.chatFields = exports.deleteOwnedAvatar = exports.prepareAccountDeletion = exports.deletionLeaseMs = void 0;
 exports.checkLegacyAvatars = checkLegacyAvatars;
 exports.protectAccountPurchases = protectAccountPurchases;
 exports.checkPendingOrders = checkPendingOrders;
 exports.assertDeletableAccount = assertDeletableAccount;
+exports.compatibleChat = compatibleChat;
+exports.eraseChatDocuments = eraseChatDocuments;
 exports.removeChatMemory = removeChatMemory;
 exports.eraseOwnedAvatar = eraseOwnedAvatar;
 const admin = __importStar(require("firebase-admin"));
@@ -53,6 +55,7 @@ const mediaDeletion_1 = require("./mediaDeletion");
 const memorySourceVisibility_1 = require("./memorySourceVisibility");
 const knowledgeIndex_1 = require("./knowledgeIndex");
 const mediaCheckoutReservation_1 = require("./mediaCheckoutReservation");
+const campaignCatalog_1 = require("./campaignCatalog");
 // Receipts survive a seller deletion. Finish any delivery that still depends
 // on this avatar's Storage prefix before releasing that prefix.
 async function protectPurchases(db, id, owner) {
@@ -72,7 +75,12 @@ async function protectPurchases(db, id, owner) {
             throw new Error('Invalid purchased moment reference');
         if (linked.startsWith('cs_') && await db.runTransaction(tx => (0, mediaBuyerAccess_1.revokedPurchase)(tx, data, linked, undefined, buyer.id), { readOnly: true }))
             continue;
-        const moment = await buyer.collection('moments').doc(linked).get();
+        // The immutable purchase receipt outlives self-deletion. It must not
+        // cause a later seller deletion to recreate the former buyer's files.
+        const erasure = db.doc('accountErasures/' + buyer.id);
+        const [moment, job] = await db.getAll(buyer.collection('moments').doc(linked), erasure);
+        if (job.get('erasePersonalData') === true)
+            continue;
         const buyerCopy = async (url) => {
             const path = (0, mediaDeletion_1.storageObjectPath)(url, bucket.name);
             return (path === null || path === void 0 ? void 0 : path.startsWith('users/' + buyer.id + '/moments/' + id + '/')) &&
@@ -101,9 +109,11 @@ async function protectPurchases(db, id, owner) {
                 }
                 const target = 'users/' + buyer.id + '/moments/' + id + '/verified/' + (0, mediaPricing_1.mediaKey)([row.id, path, String(proof.generation)]);
                 const { meta, url } = await (0, mediaMoment_1.recoverPurchasedCopy)(path, target, proof, String(data.mediaName || row.id));
-                await db.runTransaction(async (tx) => {
+                const keep = await db.runTransaction(async (tx) => {
                     var _a;
-                    const [current, active, record] = await tx.getAll(row.ref, moment.ref, (0, libraryDelivery_1.libraryRef)(buyer.id, linked));
+                    const [current, active, record, deleted] = await tx.getAll(row.ref, moment.ref, (0, libraryDelivery_1.libraryRef)(buyer.id, linked), erasure);
+                    if (deleted.get('erasePersonalData') === true)
+                        return false;
                     if (!((_a = current.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(row.updateTime)))
                         throw Error('Purchase changed during recovery');
                     const related = await tx.get(db.collection('mediaLibraryDeliveries')
@@ -128,7 +138,10 @@ async function protectPurchases(db, id, owner) {
                     if (active.get('avatarId') === id && active.get('originalUrl') === original &&
                         active.get('storedUrl') === moment.get('storedUrl'))
                         tx.update(moment.ref, { storedUrl: url, copyPending: false });
+                    return true;
                 });
+                if (!keep)
+                    await bucket.file(target, { generation: meta.generation }).delete({ ignoreNotFound: true });
                 continue;
             }
             if (version) {
@@ -165,7 +178,10 @@ async function protectPurchases(db, id, owner) {
             await (0, libraryDelivery_1.preserveHistoricalCopies)(buyer.id, row.id, id, path, asset.sourceGeneration, copy);
         }
         if (ref.path !== row.ref.path)
-            await row.ref.update({ storedUrl: url });
+            await db.runTransaction(async (tx) => {
+                if ((await tx.get(erasure)).get('erasePersonalData') !== true)
+                    tx.update(row.ref, { storedUrl: url });
+            });
     }
 }
 // Apply the same legacy ownership test as Storage. Never remove a shared
@@ -248,8 +264,9 @@ async function assertDeletableAccount(tx, uid) {
         throw new https_1.HttpsError('failed-precondition', 'Bitte zuerst die offenen Zahlungsvorgänge klären.');
     }
 }
+exports.deletionLeaseMs = 540000;
 exports.prepareAccountDeletion = (0, https_1.onCall)({ region: 'us-central1', timeoutSeconds: 540 }, async ({ auth, data }) => {
-    if (!auth || auth.uid !== (data === null || data === void 0 ? void 0 : data.uid) || auth.token.firebase.sign_in_provider === 'anonymous') {
+    if (!auth || auth.uid === 'global' || auth.uid !== (data === null || data === void 0 ? void 0 : data.uid) || auth.token.firebase.sign_in_provider === 'anonymous') {
         throw new https_1.HttpsError('permission-denied', 'Account confirmation required.');
     }
     const root = admin.firestore().collection('creditPackageOrders').doc(auth.uid);
@@ -257,10 +274,20 @@ exports.prepareAccountDeletion = (0, https_1.onCall)({ region: 'us-central1', ti
         await root.firestore.runTransaction(async (tx) => {
             const current = await tx.get(root);
             if (data.guard && current.get('deletionGuard') === data.guard) {
-                tx.update(root, { deletionUntil: admin.firestore.FieldValue.delete(), deletionGuard: admin.firestore.FieldValue.delete() });
+                // A lost Auth response can look like a failed deletion on the
+                // device. A stale token must not revoke a completed confirmation.
+                if (current.get('erasePersonalData') === true)
+                    await admin.auth().getUser(auth.uid);
+                tx.update(root, { deletionUntil: admin.firestore.FieldValue.delete(), deletionGuard: admin.firestore.FieldValue.delete(),
+                    erasePersonalData: admin.firestore.FieldValue.delete() });
             }
         });
         return { ready: false };
+    }
+    const erasePersonalData = data.erasePersonalData === true;
+    if ((auth.token.email && (0, campaignCatalog_1.isPrincipalAddress)(auth.token.email)) ||
+        (erasePersonalData && (0, campaignCatalog_1.isPrincipalAddress)((await admin.auth().getUser(auth.uid)).email))) {
+        throw new https_1.HttpsError('failed-precondition', 'Das Hauptkonto kann nicht gelöscht werden.');
     }
     await protectAccountPurchases(auth.uid);
     await checkPendingOrders(auth.uid);
@@ -274,9 +301,10 @@ exports.prepareAccountDeletion = (0, https_1.onCall)({ region: 'us-central1', ti
             throw new https_1.HttpsError('aborted', 'Account deletion already in progress');
         }
         await assertDeletableAccount(tx, auth.uid);
-        tx.set(root, { deletionGuard: guard, deletionUntil: Date.now() + 540000 }, { merge: true });
+        tx.set(root, { deletionGuard: guard, deletionUntil: Date.now() + exports.deletionLeaseMs,
+            erasePersonalData: erasePersonalData || admin.firestore.FieldValue.delete() }, { merge: true });
     });
-    return { ready: true, guard };
+    return { ready: true, guard, ...(erasePersonalData && { erasePersonalData: true }) };
 });
 async function removeMemory(uid, id, pinecone, indexes, recorded = new Set()) {
     var _a;
@@ -294,7 +322,12 @@ async function removeMemory(uid, id, pinecone, indexes, recorded = new Set()) {
         if (!recorded.has(name) && !((_a = (await index.describeIndexStats()).namespaces) === null || _a === void 0 ? void 0 : _a[namespace]))
             continue;
         try {
-            await index.namespace(namespace).deleteAll();
+            // Legacy avatar namespaces can also be another account's UID, or a
+            // different UID/avatar pair. Both import formats record the owner.
+            await index.namespace(namespace).deleteMany({ $or: [
+                    { userId: { $eq: uid } },
+                    { $and: [{ user_id: { $eq: uid } }, { avatar_id: { $eq: id } }] },
+                ] });
         }
         catch (error) {
             if (!(error instanceof pinecone_1.Errors.PineconeNotFoundError))
@@ -316,10 +349,47 @@ exports.deleteOwnedAvatar = (0, https_1.onCall)({
     }
     return eraseOwnedAvatar(uid, id);
 });
+exports.chatFields = ['userId', 'user_id', 'avatarId', 'avatar_id'];
+function compatibleChat(row, uid, id) {
+    return exports.chatFields.every((field, i) => row.get(field) == null || row.get(field) === (i < 2 ? uid : id));
+}
+// An underscore inside either ID makes the legacy document key ambiguous.
+// Separate mixed messages by their recorded identities, never by key prefix.
+async function eraseChatDocuments(chat, uid, id) {
+    if (chat.id !== uid + '_' + id)
+        throw Error('Chat identity mismatch');
+    if (!uid.includes('_') && !id.includes('_'))
+        return chat.firestore.recursiveDelete(chat);
+    const parent = await chat.get();
+    const matches = (row) => compatibleChat(row, uid, id) &&
+        exports.chatFields.some(field => row.get(field) != null);
+    const ownsParent = matches(parent);
+    const messages = chat.collection('messages').select(...exports.chatFields);
+    let mixed = parent.exists && !ownsParent;
+    for await (const row of messages.stream()) {
+        if (matches(row) || (ownsParent && compatibleChat(row, uid, id))) {
+            await row.ref.delete({ lastUpdateTime: row.updateTime });
+        }
+        else
+            mixed = true;
+    }
+    // An unrelated active account can write to the same path. Never recurse
+    // through that path after inspection, or drop unassigned turn receipts.
+    if (!ownsParent)
+        return;
+    if (!mixed) {
+        for await (const turn of chat.collection('turns').select().stream()) {
+            await turn.ref.delete({ lastUpdateTime: turn.updateTime });
+        }
+    }
+    await chat.delete({ lastUpdateTime: parent.updateTime });
+}
 async function removeChatMemory(uid, id) {
-    var _a;
     const pc = new pinecone_1.Pinecone({ apiKey: process.env.PINECONE_API_KEY });
-    await removeMemory(uid, id, pc, new Set((_a = (await pc.listIndexes()).indexes) === null || _a === void 0 ? void 0 : _a.map(index => index.name)));
+    const inventory = (await pc.listIndexes()).indexes;
+    if (!Array.isArray(inventory) || inventory.some(index => !(index === null || index === void 0 ? void 0 : index.name)))
+        throw Error('Memory index list incomplete');
+    await removeMemory(uid, id, pc, new Set(inventory.map(index => index.name)));
 }
 // Explicit avatar deletion locks publication first. Retire only this owner's
 // pages and signal existing guest tabs before potentially slow provider work.
@@ -362,10 +432,12 @@ async function retireAvatarPages(uid, id) {
         });
     }
 }
-async function eraseOwnedAvatar(uid, id, options = {}) {
+async function eraseOwnedAvatar(uid, id, accountRemoval) {
     var _a, _b;
     const db = admin.firestore();
     const root = db.collection('avatars').doc(id);
+    // Both account modes handle all pages, author identities and shared
+    // uploads in the account job. Only standalone avatar removal does so here.
     const receipt = (0, mediaPricing_1.mediaKey)([uid, id]);
     const phase = await db.runTransaction(async (tx) => {
         const current = await tx.get(root);
@@ -382,13 +454,13 @@ async function eraseOwnedAvatar(uid, id, options = {}) {
         // Account erasure releases uploads once, after all avatars and purchases.
         // Preserve the original cutoff if that job resumes an individual deletion.
         tx.update(root, { deleting: true, isPublic: false,
-            ...(!current.get('deleting') && { uploadCutoff: options.retainComments ? null : current.updateTime }) });
+            ...(!current.get('deleting') && { uploadCutoff: accountRemoval ? null : current.updateTime }) });
         if (current.get('isPublic') === true) {
             tx.set(db.doc('publicAvatarDirectory/changes'), { revision: admin.firestore.FieldValue.serverTimestamp() });
         }
         return 'check';
     });
-    if (!options.retainComments)
+    if (!accountRemoval)
         await retireAvatarPages(uid, id);
     // A slug can be reassigned concurrently. Never delete its new binding or
     // replace a user's list with a stale snapshot.
@@ -409,16 +481,20 @@ async function eraseOwnedAvatar(uid, id, options = {}) {
             }
         });
     }
-    if (phase === 'done')
+    // An individual deletion may predate the current cleanup. A matching
+    // receipt reserves this ID permanently and proves that buyer deliveries
+    // were already protected before the original files were released.
+    if (phase === 'done' && (accountRemoval === null || accountRemoval === void 0 ? void 0 : accountRemoval.retainComments) !== false)
         return { deleted: true };
     if (phase === 'release')
         return releaseAvatarFiles(root, id, receipt);
     // A missing historical file must not strand the server-owned voice.
     await (0, avatarTraining_1.removeOwnedClone)(uid, id);
-    await protectPurchases(db, id, uid);
+    if (phase !== 'done')
+        await protectPurchases(db, id, uid);
     // Account erasure already walks all of the account's comments, including
     // those without an author avatar. A single avatar must never touch those.
-    if (!options.retainComments)
+    if (!accountRemoval)
         await (0, commentErasure_1.retireAvatarComments)(db, uid, id);
     await (0, avatarTraining_1.clearTrainingContent)(uid, id);
     const chats = db.collection('avatarUserChats');
@@ -449,7 +525,7 @@ async function eraseOwnedAvatar(uid, id, options = {}) {
         throw Error('Memory index list incomplete');
     const indexes = new Set(inventory.map(index => index.name));
     const recorded = await (0, memorySourceVisibility_1.recordedIndexes)(root, uid);
-    await (0, knowledgeIndex_1.removeKnowledge)(root, uid, pc, indexes, recorded);
+    await (0, knowledgeIndex_1.removeKnowledge)(root, uid, pc, indexes, recorded, (accountRemoval === null || accountRemoval === void 0 ? void 0 : accountRemoval.retainComments) === false);
     for (const user of users) {
         await removeMemory(user, id, pc, indexes, user === uid ? recorded : undefined);
         const privateState = db.collection('users').doc(user).collection('avatars').doc(id);
@@ -461,19 +537,18 @@ async function eraseOwnedAvatar(uid, id, options = {}) {
             }
         }
         // Keep the discoverable conversation until its other private data is gone.
-        await db.recursiveDelete(chats.doc(user + '_' + id));
+        await eraseChatDocuments(chats.doc(user + '_' + id), user, id);
     }
     for (const fact of facts.docs)
         await fact.ref.delete();
     for (const collection of await root.listCollections()) {
-        // Account erasure leaves discussions under the inaccessible avatar marker.
-        // An explicitly requested avatar deletion still removes the entire tree.
-        if (options.retainComments && collection.id === 'community') {
+        // Only the administrative retention policy preserves discussions.
+        if ((accountRemoval === null || accountRemoval === void 0 ? void 0 : accountRemoval.retainComments) && collection.id === 'community') {
             for (const feed of await collection.listDocuments()) {
                 await db.recursiveDelete(feed.collection('viewers'));
             }
         }
-        else if (options.retainComments && collection.id === 'commentReports') {
+        else if ((accountRemoval === null || accountRemoval === void 0 ? void 0 : accountRemoval.retainComments) && collection.id === 'commentReports') {
             for (const report of (await collection.select('kind').get()).docs) {
                 if (report.get('kind') !== 'text')
                     await db.recursiveDelete(report.ref);
@@ -482,6 +557,8 @@ async function eraseOwnedAvatar(uid, id, options = {}) {
         else
             await db.recursiveDelete(collection);
     }
+    if (phase === 'done')
+        return releaseAvatarFiles(root, id, receipt, true);
     // Commit only after checking every receipt under the deletion lock and
     // completing document cleanup. A partially deleted prefix cannot prove a
     // historical purchase again. Never re-create a concurrently finished job.
@@ -496,23 +573,27 @@ async function eraseOwnedAvatar(uid, id, options = {}) {
     });
     return release ? releaseAvatarFiles(root, id, receipt) : { deleted: true };
 }
-async function releaseAvatarFiles(root, id, receipt) {
+async function releaseAvatarFiles(root, id, receipt, recheck = false) {
     const bucket = admin.storage().bucket();
     const avatar = await root.get();
-    if (avatar.get('deletionReceipt') === receipt && !avatar.get('userId'))
+    const retired = avatar.get('deletionReceipt') === receipt && !avatar.get('userId');
+    if (retired && !recheck)
         return { deleted: true };
-    if (!avatar.get('deleting') || avatar.get('buyerCopiesConfirmed') !== receipt ||
-        !(0, mediaPricing_1.validMediaId)(avatar.get('userId')) || (0, mediaPricing_1.mediaKey)([avatar.get('userId'), id]) !== receipt)
-        throw Error('Deletion changed');
-    if (avatar.get('uploadCutoff') !== null)
-        await (0, mediaDeletion_1.releaseAvatarUploads)(avatar, bucket);
+    if (!retired) {
+        if (recheck || !avatar.get('deleting') || avatar.get('buyerCopiesConfirmed') !== receipt ||
+            !(0, mediaPricing_1.validMediaId)(avatar.get('userId')) || (0, mediaPricing_1.mediaKey)([avatar.get('userId'), id]) !== receipt)
+            throw Error('Deletion changed');
+        if (avatar.get('uploadCutoff') !== null)
+            await (0, mediaDeletion_1.releaseAvatarUploads)(avatar, bucket);
+    }
     await bucket.deleteFiles({ prefix: 'avatars/' + id + '/' });
     // Legacy chat uploads are keyed by this same avatar ID (storage.rules).
     // Keep the trailing slash so similarly named avatars cannot be matched.
     await Promise.all(['fanMedia/' + id + '/', 'fanUploads/' + id + '/', 'chats/' + id + '/files/']
         .map(prefix => bucket.deleteFiles({ prefix })));
     // A minimal marker prevents a late retry or legacy mapping from claiming this ID.
-    await root.set({ deletionReceipt: receipt });
+    if (!retired)
+        await root.set({ deletionReceipt: receipt });
     return { deleted: true };
 }
 //# sourceMappingURL=avatarDeletion.js.map

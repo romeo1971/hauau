@@ -2,6 +2,14 @@
 
 Vergleichsstand ist GO LIVE 0.1 vom 10. Dezember, `f14ea421`. Die Fallbeschreibung unterscheidet den bestätigten Zugriff auf einen Avatar von der Auswahl und Wiedergabe seines Mediums. Das öffentliche Verzeichnis und die private Freigabe haben verschiedene Quellen. Sobald der Zugriff bestätigt ist, sollen Hinweg, Rückweg und Medienwechsel in beiden Fällen dieselbe Auswahl und Position zeigen.
 
+## HOME-Klickflächen am 30.12.2026
+
+**Befund und Gegenprobe.** Auf der laufenden Videokarte im angemeldeten Codex-Tab erreichten Klicks auf Foto, Suche, Warenkorb und Kommentare den Tonschalter. Seine Flutter-Semantik belegte 430 × 790 Pixel. Die bisherige Größenprüfung am sichtbaren IconButton allein erkannte das nicht. Die ergänzte Prüfung in `test/hero_media_toggle_test.dart` maß vor der Korrektur 800 × 600 statt 48 × 48 Pixel.
+
+**Bestätigter Lösungsweg.** Hauptagent und Lösungspartner haben den tatsächlichen Klickempfänger mit der sichtbaren Schaltfläche verglichen. In `lib/widgets/hero_sound_button.dart` grenzt `Semantics(container: true)` den Schalter vom übergeordneten Bereich ab. Die Prüfung vergleicht jetzt die Größe des Semantikknotens mit der des IconButton. In der neuen lokalen Vorschau maß der Schalter 48 × 48 Pixel. Foto und Video, Lupe, Warenkorb, Kommentare, Timeline und Menü ließen sich öffnen. Über „Meine Avatare“ und über „Abonnement“ gelang die Rückkehr zur Startseite. Nach zwei Reloads mit Video reagierten Suche bzw. Warenkorb. Bei einem dritten Reload nach kurzer Pause blieb der gewählte Fotoausschnitt in den geprüften Ansichten sichtbar.
+
+**Grenzen.** 37 Flutter-Tests, 21 Chrome-Tests und alle 9 Tests in `test/hero_sound.cjs` bestanden. Acht zusätzliche Fälle in `test/owner_hero_reload.cjs` scheiterten im JavaScript-Testaufbau bei der Einbindung der Listenfunktionen und fehlendem DOM. Die leere Favoritenliste und die eigene Avatarliste wurden im Browser nach dem Neuladen angezeigt. Das deckt weder gefüllte Favoriten noch die Filter- und Seitenwechsel der fehlgeschlagenen Tests ab. Der simulierte Klick auf die Mitte der Menü-Hintergrundfläche traf den darüberliegenden Datenschutz-Eintrag. Der Rückweg wurde über sichtbare Menüeinträge geprüft. Kein bestätigter Wechsel zur nächsten Karte per Scrollen, kein Langzeittest, keine Veröffentlichung.
+
 ## Beobachtungen in der angemeldeten lokalen Vorschau
 
 | Einstieg und Schritte | Beobachtung vor den letzten Korrekturen |

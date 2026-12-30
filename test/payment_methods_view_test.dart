@@ -8,7 +8,7 @@ import 'package:cloud_functions_platform_interface/cloud_functions_platform_inte
 import 'package:firebase_auth_platform_interface/firebase_auth_platform_interface.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_core_platform_interface/test.dart';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kDoubleTapTimeout;
 import 'package:flutter/material.dart';
@@ -20,19 +20,40 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sunriza26/screens/payment_methods_screen.dart';
 import 'package:sunriza26/screens/payment_overview_screen.dart';
+import 'package:sunriza26/screens/subscription_screen.dart';
 import 'package:sunriza26/screens/transactions_screen.dart';
 import 'package:sunriza26/screens/user_profile_screen.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/services/user_service.dart';
 import 'package:sunriza26/theme/app_theme.dart';
 import 'package:sunriza26/widgets/account_session_view.dart';
+import 'package:sunriza26/widgets/legal/contract_links.dart';
 import 'package:sunriza26/widgets/storage_plan_card.dart';
 import 'package:url_launcher_platform_interface/link.dart' show LinkDelegate;
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
+import 'support/browser_history_stub.dart'
+    if (dart.library.js_interop) 'support/browser_history_web.dart';
+
 class _LoginMetadata extends Fake implements UserMetadata {
+  _LoginMetadata(this.at);
+  final int at;
   @override
-  DateTime get lastSignInTime => DateTime.fromMillisecondsSinceEpoch(1000);
+  DateTime get lastSignInTime => DateTime.fromMillisecondsSinceEpoch(at);
+}
+
+class _Provider extends Fake implements UserInfo {
+  _Provider(this.providerId);
+  @override
+  final String providerId;
+}
+
+class _Confirmation extends Fake
+    with MockPlatformInterfaceMixin
+    implements UserCredentialPlatform {
+  _Confirmation(this.user);
+  @override
+  final UserPlatform user;
 }
 
 class _User extends Fake
@@ -44,9 +65,43 @@ class _User extends Fake
   @override
   String get email => '$uid@example.invalid';
   @override
+  bool get isAnonymous => false;
+  List<String> providers = ['password'];
+  int verifications = 0;
+  Future<UserPlatform> Function()? onVerify;
+  @override
+  List<UserInfo> get providerData => providers.map(_Provider.new).toList();
+  Future<UserCredentialPlatform> _confirm() async {
+    verifications++;
+    return _Confirmation(await onVerify?.call() ?? this);
+  }
+
+  @override
+  Future<UserCredentialPlatform> reauthenticateWithCredential(
+    AuthCredential credential,
+  ) {
+    expect(credential.providerId, 'password');
+    expect((credential as EmailAuthCredential).email, email);
+    expect(credential.password, ' test phrase ');
+    return _confirm();
+  }
+
+  @override
+  Future<UserCredentialPlatform> reauthenticateWithPopup(
+    AuthProvider provider,
+  ) {
+    expect(provider.providerId, 'google.com');
+    return _confirm();
+  }
+
+  Future<void> Function()? onDelete;
+  @override
+  Future<void> delete() => onDelete!();
+  @override
   bool get isEmailVerified => true;
   @override
-  UserMetadata get metadata => _LoginMetadata();
+  UserMetadata get metadata => _LoginMetadata(loginTime);
+  int loginTime = 1000;
 }
 
 class _Auth extends FirebaseAuthPlatform {
@@ -74,6 +129,7 @@ class _Profiles extends FirebaseFirestorePlatform {
   final documents = <String, Map<String, dynamic>>{};
   int requests = 0;
   int documentReads = 0;
+  Completer<void>? delayedDeletionCheck;
   int documentWatches = 0;
   final ownership = StreamController<String>.broadcast();
   final ledger = StreamController<QuerySnapshotPlatform>.broadcast();
@@ -158,7 +214,9 @@ class _Profile extends DocumentReferencePlatform {
   _Profile(super.firestore, super.path);
   @override
   CollectionReferencePlatform collection(String collectionPath) =>
-      collectionPath == 'transactions' || collectionPath == 'sales'
+      collectionPath == 'accountChecks'
+      ? _Users(firestore as _Profiles, '$path/$collectionPath')
+      : collectionPath == 'transactions' || collectionPath == 'sales'
       ? _Ledger(firestore as _Profiles, '$path/$collectionPath')
       : super.collection(collectionPath);
   @override
@@ -196,7 +254,12 @@ class _Profile extends DocumentReferencePlatform {
   Future<DocumentSnapshotPlatform> get([
     GetOptions options = const GetOptions(),
   ]) async {
-    (firestore as _Profiles).documentReads++;
+    final profiles = firestore as _Profiles;
+    profiles.documentReads++;
+    if (path.endsWith('/accountChecks/deletion') &&
+        profiles.delayedDeletionCheck != null) {
+      await profiles.delayedDeletionCheck!.future;
+    }
     return _value();
   }
 
@@ -213,7 +276,10 @@ class _Profile extends DocumentReferencePlatform {
 }
 
 class _Backend extends FirebaseFunctionsPlatform {
-  bool editorPlan = false;
+  final storageCalls = <Map<String, dynamic>>[];
+  FirebaseFunctionsException? storageFailure;
+  Completer<void>? delayedStart;
+  Map<String, dynamic> storage = {'status': 'none'};
   _Backend() : super(null, 'us-central1');
   List<String> cards = [];
   int reads = 0;
@@ -229,6 +295,8 @@ class _Backend extends FirebaseFunctionsPlatform {
   final setups = <String>[];
   final disclosures = <Map<String, dynamic>>[];
   final onboarding = <Map<String, dynamic>>[];
+  final deletionCalls = <Map<String, dynamic>>[];
+  Completer<Map<String, dynamic>>? prepared;
   @override
   FirebaseFunctionsPlatform delegateFor({
     FirebaseApp? app,
@@ -242,6 +310,15 @@ class _Backend extends FirebaseFunctionsPlatform {
   ) => _Call(this, name, options);
   Future<dynamic> dispatch(String name, dynamic data) async {
     switch (name) {
+      case 'prepareAccountDeletion':
+        deletionCalls.add(Map<String, dynamic>.from(data as Map));
+        if (data['cancel'] == true) return {'ready': false};
+        if (prepared case final wait?) return wait.future;
+        return {
+          'ready': true,
+          'guard': 'owned-request',
+          'erasePersonalData': true,
+        };
       case 'setDefaultPaymentMethod':
       case 'deletePaymentMethod':
         changes.add(name);
@@ -262,22 +339,36 @@ class _Backend extends FirebaseFunctionsPlatform {
         disclosures.add(Map<String, dynamic>.from(data as Map));
         return {'ok': true};
       case 'manageStorageSubscription':
-        expect(data['action'], 'status');
-        if (editorPlan) expect(data['expectedUserId'], 'seller');
+        storageCalls.add(Map<String, dynamic>.from(data as Map));
+        if (storageFailure case final exception?) {
+          storageFailure = null;
+          throw exception;
+        }
+        if (data['action'] == 'start') {
+          if (delayedStart case final delay?) await delay.future;
+          storage = {
+            'status': 'open',
+            'plan': data['plan'] == 'annual' ? 'year' : data['plan'],
+            'orderId': storage['orderId'] ?? 'new',
+            'oneTimeYear': data['plan'] == 'year',
+          };
+        } else if (data['action'] == 'cancel') {
+          expect(data['orderId'], storage['orderId']);
+          if (storage['status'] == 'open') storage = {'status': 'none'};
+        } else if (data['action'] == 'cancelSubscription') {
+          storage = {...storage, 'status': 'ending', 'periodEnd': 2000000000};
+        } else {
+          expect(data['action'], 'status');
+        }
         return {
-          'status': editorPlan ? 'active' : 'none',
-          if (editorPlan) ...{
-            'plan': 'month',
-            'orderId': 'active',
-            'giftUntil': DateTime.now()
-                .add(const Duration(days: 7))
-                .millisecondsSinceEpoch,
-          },
+          ...storage,
+          if (data['action'] == 'start')
+            'url': 'https://checkout.example/storage',
           'usedBytes': 0,
-          'limitBytes': 1000,
+          'limitBytes': 250000000,
           'plans': {
-            for (final plan in ['month', 'year'])
-              plan: {'bytes': 1000, 'cents': 100},
+            'month': {'bytes': 5000000000, 'cents': 199},
+            'year': {'bytes': 10000000000, 'cents': 2388},
           },
         };
       case 'getPaymentMethods':
@@ -331,6 +422,7 @@ class _Call extends HttpsCallablePlatform {
 
 class _Launcher extends UrlLauncherPlatform {
   Completer<bool>? available;
+  bool opensCheckout = true;
   @override
   LinkDelegate? get linkDelegate => null;
   final opened = <String>[];
@@ -344,7 +436,7 @@ class _Launcher extends UrlLauncherPlatform {
       url == 'https://connect.example/onboarding' ? '_blank' : '_self',
     );
     opened.add(url);
-    return true;
+    return opensCheckout;
   }
 }
 
@@ -363,7 +455,11 @@ void main() {
     UrlLauncherPlatform.instance = launcher;
   });
   setUp(() {
-    backend.editorPlan = false;
+    backend.storage = {'status': 'none'};
+    backend.storageCalls.clear();
+    backend.storageFailure = null;
+    backend.delayedStart = null;
+    launcher.opensCheckout = true;
     backend.cards = ['4242'];
     backend.fail = false;
     backend.denial = null;
@@ -379,6 +475,10 @@ void main() {
     backend.setups.clear();
     backend.disclosures.clear();
     backend.onboarding.clear();
+    backend.deletionCalls.clear();
+    backend.prepared = null;
+    profiles.documentReads = 0;
+    profiles.delayedDeletionCheck = null;
     profiles.documents.clear();
     launcher.opened.clear();
     auth.currentUser = _User('seller');
@@ -417,11 +517,15 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> openSellerProfile(WidgetTester tester, String uid) async {
+  Future<void> openSellerProfile(
+    WidgetTester tester,
+    String uid, {
+    bool loadCatalog = true,
+  }) async {
     auth.signIn(uid);
     final loc = LocalizationService();
     addTearDown(loc.dispose);
-    await tester.runAsync(() => loc.useLanguageCode('de'));
+    if (loadCatalog) await tester.runAsync(() => loc.useLanguageCode('de'));
     await tester.binding.setSurfaceSize(const Size(430, 780));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(
@@ -440,9 +544,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final section = find.text('Zahlungsmethoden');
+    final section = find.text(loc.t('menu.paymentMethods'));
     await tester.ensureVisible(section);
-    expect(find.text('Stripe'), findsOneWidget);
+    expect(find.text(loc.t('payment.stripe')), findsOneWidget);
     expect(find.byType(ExpansionTile), findsNothing);
   }
 
@@ -453,6 +557,471 @@ void main() {
     await tester.tap(start);
     await tester.pumpAndSettle();
   }
+
+  Future<void> editProfile(WidgetTester tester) async {
+    final loc = tester
+        .element(find.byType(UserProfileScreen))
+        .read<LocalizationService>();
+    final deletion = find.text(loc.t('profile.deleteAccount'));
+    expect(deletion, findsNothing);
+    final edit = find.byKey(const ValueKey('editPersonal'));
+    await tester.ensureVisible(edit);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    expect(deletion, findsOneWidget);
+    expect(backend.deletionCalls, isEmpty);
+  }
+
+  final passwordField = find.byKey(const ValueKey('deletePassword'));
+  Future<void> verifyPassword(WidgetTester tester) async {
+    final loc = tester
+        .element(find.byType(UserProfileScreen))
+        .read<LocalizationService>();
+    await tester.ensureVisible(passwordField);
+    expect(tester.widget<TextField>(passwordField).obscureText, isTrue);
+    await tester.enterText(passwordField, ' test phrase ');
+    await tester.pump();
+    final verify = find.text(loc.t('profile.deleteVerifyPassword'));
+    await tester.ensureVisible(verify);
+    await tester.tap(verify);
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> confirmAddress(
+    WidgetTester tester,
+    String uid, {
+    bool verify = true,
+  }) async {
+    final loc = tester
+        .element(find.byType(UserProfileScreen))
+        .read<LocalizationService>();
+    final open = find.text(loc.t('profile.deleteAccount'));
+    await tester.ensureVisible(open);
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(find.text('$uid@example.invalid'), findsOneWidget);
+    final field = find.byKey(const ValueKey('deleteEmail'));
+    await tester.ensureVisible(field);
+    final submit = find.widgetWithText(
+      FilledButton,
+      loc.t('campaignAdmin.erase'),
+    );
+    expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+    await tester.enterText(field, 'someone-else@example.invalid');
+    await tester.pump();
+    expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+    await tester.enterText(field, ' ${uid.toUpperCase()}@example.invalid ');
+    await tester.pump();
+    expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+    if (!verify) return;
+    await verifyPassword(tester);
+    expect(find.text(loc.t('profile.deleteVerified')), findsOneWidget);
+    expect(passwordField, findsNothing);
+    expect(tester.widget<FilledButton>(submit).onPressed, isNotNull);
+  }
+
+  testWidgets(
+    'profile deletion rejects a wrong password and permits an inline retry',
+    (tester) async {
+      await openSellerProfile(tester, 'member');
+      await editProfile(tester);
+      final user = auth.currentUser as _User;
+      user.onVerify = () async =>
+          throw FirebaseAuthException(code: 'invalid-credential');
+      await confirmAddress(tester, 'member', verify: false);
+      await verifyPassword(tester);
+      expect(find.text('Das Passwort ist falsch.'), findsOneWidget);
+      expect(tester.widget<TextField>(passwordField).controller!.text, isEmpty);
+      expect(backend.deletionCalls, isEmpty);
+      expect(auth.currentUser, same(user));
+      user.onVerify = null;
+      await verifyPassword(tester);
+      expect(user.verifications, 2);
+      expect(
+        find.textContaining('Deine Identität ist bestätigt'),
+        findsOneWidget,
+      );
+      expect(backend.deletionCalls, isEmpty);
+      await tester.tap(find.text('Abbrechen'));
+      await tester.pumpAndSettle();
+      await confirmAddress(tester, 'member', verify: false);
+      expect(passwordField, findsOneWidget);
+      expect(auth.currentUser, same(user));
+    },
+  );
+
+  testWidgets(
+    'profile deletion rejects late verification after account switch',
+    (tester) async {
+      await openSellerProfile(tester, 'member');
+      await editProfile(tester);
+      final user = auth.currentUser as _User;
+      final result = Completer<UserPlatform>();
+      user.onVerify = () => result.future;
+      await confirmAddress(tester, 'member', verify: false);
+      await tester.enterText(passwordField, ' test phrase ');
+      await tester.pump();
+      final verify = tester
+          .widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, 'Mit Passwort bestätigen'),
+          )
+          .onPressed!;
+      verify();
+      verify();
+      await tester.pump();
+      expect(user.verifications, 1);
+      auth.signIn('other');
+      result.complete(user);
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(auth.currentUser?.uid, 'other');
+      expect(backend.deletionCalls, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'profile deletion uses a linked Google popup without changing accounts',
+    (tester) async {
+      await openSellerProfile(tester, 'member', loadCatalog: false);
+      final user = auth.currentUser as _User;
+      user.providers = ['google.com'];
+      await editProfile(tester);
+      await confirmAddress(tester, 'member', verify: false);
+      expect(passwordField, findsNothing);
+      final google = find.text('profile.deleteVerifyGoogle');
+      await tester.ensureVisible(google);
+      user.onVerify = () async =>
+          throw FirebaseAuthException(code: 'popup-closed-by-user');
+      await tester.tap(google);
+      await tester.pumpAndSettle();
+      expect(find.text('auth.errorPopupClosed'), findsOneWidget);
+      user.onVerify = () async => _User('wrong');
+      await tester.ensureVisible(google);
+      await tester.tap(google);
+      await tester.pumpAndSettle();
+      expect(find.text('profile.deleteVerifyFailed'), findsOneWidget);
+      user.onVerify = null;
+      await tester.ensureVisible(google);
+      await tester.tap(google);
+      await tester.pumpAndSettle();
+      expect(find.text('profile.deleteVerified'), findsOneWidget);
+      expect(auth.currentUser, same(user));
+      expect(backend.deletionCalls, isEmpty);
+    },
+    skip: !kIsWeb,
+  );
+
+  testWidgets(
+    'profile deletion accepts only the confirmed session after metadata refresh',
+    (tester) async {
+      await openSellerProfile(tester, 'member');
+      await editProfile(tester);
+      final user = auth.currentUser as _User;
+      user.onVerify = () async {
+        user.loginTime = 2000;
+        return user;
+      };
+      await confirmAddress(tester, 'member');
+      final submit = tester
+          .widget<FilledButton>(
+            find.widgetWithText(FilledButton, 'Konto dauerhaft löschen'),
+          )
+          .onPressed!;
+      auth.signIn('member');
+      submit();
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(backend.deletionCalls, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'profile deletion only offers linked methods and stays locked without one',
+    (tester) async {
+      await openSellerProfile(tester, 'member');
+      await editProfile(tester);
+      final user = auth.currentUser as _User;
+      user.providers = ['password', 'google.com'];
+      await confirmAddress(tester, 'member', verify: false);
+      expect(find.text('Mit Google bestätigen'), findsOneWidget);
+      expect(find.text('Mit Passwort bestätigen'), findsOneWidget);
+      await tester.tap(find.text('Abbrechen'));
+      await tester.pumpAndSettle();
+      user.providers = [];
+      await confirmAddress(tester, 'member', verify: false);
+      expect(
+        find.textContaining('keine unterstützte Anmeldemethode'),
+        findsOneWidget,
+      );
+      expect(passwordField, findsNothing);
+      expect(find.text('Mit Google bestätigen'), findsNothing);
+      expect(user.verifications, 0);
+      expect(backend.deletionCalls, isEmpty);
+    },
+  );
+
+  testWidgets('profile deletion uses the current locale on a narrow screen', (
+    tester,
+  ) async {
+    await openSellerProfile(tester, 'member');
+    final strings = tester
+        .element(find.byType(UserProfileScreen))
+        .read<LocalizationService>();
+    await tester.runAsync(() => strings.useLanguageCode('ar'));
+    await tester.binding.setSurfaceSize(const Size(320, 568));
+    await tester.pumpAndSettle();
+    await editProfile(tester);
+    final open = find.text(strings.t('profile.deleteAccount'));
+    expect(strings.activeCode, 'ar');
+    await tester.ensureVisible(open);
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(find.text(strings.t('profile.deleteWarning')), findsOneWidget);
+    expect(find.text('member@example.invalid'), findsOneWidget);
+    expect(find.text('Konto dauerhaft löschen'), findsNothing);
+    await tester.tap(find.text(strings.t('buttons.cancel')));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(backend.deletionCalls, isEmpty);
+  });
+
+  testWidgets(
+    'profile deletion preserves edits on cancel and drops the open dialog on account change',
+    (tester) async {
+      await openSellerProfile(tester, 'member');
+      await tester.binding.setSurfaceSize(const Size(320, 640));
+      await tester.pumpAndSettle();
+      await editProfile(tester);
+      await tester.enterText(find.byType(TextField).first, 'My draft');
+      final reads = profiles.documentReads;
+      await confirmAddress(tester, 'member');
+      await tester.tap(find.text('Abbrechen'));
+      await tester.pumpAndSettle();
+      expect(find.text('My draft'), findsOneWidget);
+      expect(profiles.documentReads, reads);
+      expect(profiles.updates, isEmpty);
+      expect(backend.deletionCalls, isEmpty);
+      await confirmAddress(tester, 'member');
+      auth.signIn('other');
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(backend.deletionCalls, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'profile deletion fails closed on legacy server and releases the guard on stale authentication',
+    (tester) async {
+      await openSellerProfile(tester, 'member');
+      await editProfile(tester);
+      var deletes = 0;
+      (auth.currentUser as _User).onDelete = () async {
+        deletes++;
+        throw FirebaseAuthException(code: 'requires-recent-login');
+      };
+      await confirmAddress(tester, 'member');
+      final submit = find.text('Konto dauerhaft löschen');
+      backend.prepared = Completer()
+        ..complete({'ready': true, 'guard': 'legacy'});
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      final warning = find.textContaining('Serverupdate erforderlich');
+      expect(warning, findsOneWidget);
+      expect(find.textContaining('prüfe deine Verbindung'), findsNothing);
+      expect(deletes, 0);
+      expect(backend.deletionCalls.last, {
+        'uid': 'member',
+        'cancel': true,
+        'guard': 'legacy',
+      });
+      backend.prepared = null;
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(deletes, 1);
+      expect(backend.deletionCalls.last, {
+        'uid': 'member',
+        'cancel': true,
+        'guard': 'owned-request',
+      });
+      expect(
+        find.textContaining('Bitte bestätige hier zu deiner Sicherheit erneut'),
+        findsOneWidget,
+      );
+      expect(auth.currentUser?.uid, 'member');
+      expect(profiles.updates, isEmpty);
+      expect(passwordField, findsOneWidget);
+      await verifyPassword(tester);
+      expect(
+        find.textContaining('Deine Identität ist bestätigt'),
+        findsOneWidget,
+      );
+      expect(deletes, 1);
+    },
+  );
+
+  testWidgets(
+    'profile dialog text selection preserves the confirmation field',
+    (tester) async {
+      // Flutter's browser test harness has no release catalog. Exercise the
+      // actual selectable widgets with their keys, independently of asset I/O.
+      await openSellerProfile(tester, 'member', loadCatalog: false);
+      await editProfile(tester);
+      await confirmAddress(tester, 'member');
+      backend.prepared = Completer()
+        ..complete({'ready': true, 'guard': 'legacy'});
+      await tester.tap(find.text('campaignAdmin.erase'));
+      await tester.pumpAndSettle();
+      for (final label in [
+        find.text('member@example.invalid'),
+        find.text('profile.deleteServerUpdate'),
+        find.text('profile.deleteWarning'),
+      ]) {
+        await Scrollable.ensureVisible(tester.element(label), alignment: 0.45);
+        await tester.pumpAndSettle();
+        final paragraph = tester.renderObject<RenderParagraph>(
+          find.descendant(of: label, matching: find.byType(RichText)),
+        );
+        final start = tester.getTopLeft(label) + const Offset(1, 6);
+        final mouse = await tester.startGesture(
+          start,
+          kind: PointerDeviceKind.mouse,
+        );
+        await mouse.moveTo(start + const Offset(30, 0));
+        await mouse.moveTo(start + const Offset(112, 0));
+        await mouse.up();
+        await tester.pumpAndSettle();
+        final content = paragraph.text.toPlainText();
+        expect(
+          paragraph.selections.single.textInside(content),
+          startsWith(content.substring(0, 3)),
+        );
+      }
+      expect(
+        tester
+            .widget<EditableText>(
+              find.descendant(
+                of: find.byType(AlertDialog),
+                matching: find.byType(EditableText),
+              ),
+            )
+            .controller
+            .text
+            .trim()
+            .toLowerCase(),
+        'member@example.invalid',
+      );
+      await tester.tap(find.text('buttons.cancel'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(auth.currentUser?.uid, 'member');
+      expect(profiles.updates, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'profile deletion ignores duplicate taps and a late authorization after account switch',
+    (tester) async {
+      await openSellerProfile(tester, 'member');
+      await editProfile(tester);
+      var deletes = 0;
+      (auth.currentUser as _User).onDelete = () async {
+        deletes++;
+      };
+      await confirmAddress(tester, 'member');
+      final ready = backend.prepared = Completer<Map<String, dynamic>>();
+      final submit = tester
+          .widget<FilledButton>(
+            find.widgetWithText(FilledButton, 'Konto dauerhaft löschen'),
+          )
+          .onPressed!;
+      submit();
+      submit();
+      await tester.pumpAndSettle();
+      expect(backend.deletionCalls, [
+        {'uid': 'member', 'erasePersonalData': true},
+      ]);
+      expect(find.text('Löschung läuft.'), findsOneWidget);
+      auth.signIn('other');
+      ready.complete({
+        'ready': true,
+        'guard': 'pending',
+        'erasePersonalData': true,
+      });
+      await tester.pumpAndSettle();
+      expect(deletes, 0);
+      expect(auth.currentUser?.uid, 'other');
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(backend.deletionCalls, hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'profile deletion releases the guard when the final account check stalls',
+    (tester) async {
+      await openSellerProfile(tester, 'member');
+      await editProfile(tester);
+      await confirmAddress(tester, 'member');
+      final ready = backend.prepared = Completer<Map<String, dynamic>>();
+      var deletes = 0;
+      (auth.currentUser as _User).onDelete = () async {
+        deletes++;
+      };
+      await tester.tap(find.text('Konto dauerhaft löschen'));
+      await tester.pump();
+      expect(backend.deletionCalls, hasLength(1));
+      final check = profiles.delayedDeletionCheck = Completer<void>();
+      ready.complete({
+        'ready': true,
+        'guard': 'delayed',
+        'erasePersonalData': true,
+      });
+      await tester.pump();
+      await tester.pump(const Duration(minutes: 8));
+      await tester.pumpAndSettle();
+      expect(backend.deletionCalls.last, {
+        'uid': 'member',
+        'cancel': true,
+        'guard': 'delayed',
+      });
+      check.complete();
+      await tester.pumpAndSettle();
+      expect(deletes, 0);
+      expect(auth.currentUser?.uid, 'member');
+      expect(passwordField, findsOneWidget);
+      await verifyPassword(tester);
+      expect(backend.deletionCalls, hasLength(2));
+    },
+  );
+
+  testWidgets(
+    'profile deletion needs a separate final tap and waits for Auth before reporting closure',
+    (tester) async {
+      await openSellerProfile(tester, 'member');
+      await tester.binding.setSurfaceSize(const Size(1240, 780));
+      await tester.pumpAndSettle();
+      await editProfile(tester);
+      final authDone = Completer<void>();
+      var deletes = 0;
+      (auth.currentUser as _User).onDelete = () async {
+        deletes++;
+        await authDone.future;
+        auth.currentUser = null;
+        auth.changes.add(null);
+      };
+      await confirmAddress(tester, 'member');
+      expect(backend.deletionCalls, isEmpty);
+      await tester.tap(find.text('Konto dauerhaft löschen'));
+      await tester.pumpAndSettle();
+      expect(deletes, 1);
+      expect(find.textContaining('Dein Konto ist geschlossen'), findsNothing);
+      authDone.complete();
+      await tester.pumpAndSettle();
+      expect(auth.currentUser, isNull);
+      expect(backend.deletionCalls, hasLength(1));
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.textContaining('Dein Konto ist geschlossen'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'a disconnected seller can open the sales ledger from the payment section and return to the profile',
@@ -1110,52 +1679,629 @@ void main() {
     },
   );
 
-  testWidgets(
-    'premium editor closes its own plan and cancellation when the login changes',
-    (tester) async {
-      backend.editorPlan = true;
-      final loc = LocalizationService();
-      addTearDown(loc.dispose);
-      await tester.runAsync(() => loc.useLanguageCode('de'));
-      bool? opened;
+  group('Premium', () {
+    final loc = LocalizationService();
+    // The headless web test binding does not serve the bundled catalog.
+    // Assert keys there and the actual German labels in the VM suite.
+    if (!kIsWeb) {
+      setUpAll(() async {
+        await loc.useLanguageCode('de');
+        expect(loc.hasLoaded('de'), isTrue);
+      });
+    }
+    tearDownAll(loc.dispose);
+    Future<void> showStorage(
+      WidgetTester tester, {
+      bool loaded = true,
+      String? cancelReturn,
+      String? abandoned,
+      bool reconciled = false,
+    }) async {
       await tester.pumpWidget(
         ChangeNotifierProvider.value(
           value: loc,
-          child: MaterialApp(
-            home: Scaffold(
-              body: Builder(
-                builder: (context) => TextButton(
-                  onPressed: () async {
-                    opened = await showEditorPremiumPlans(context, 'seller');
-                  },
-                  child: const Text('Editor'),
+          child: const MaterialApp(home: SubscriptionScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(backend.storageCalls, [
+        if (cancelReturn != null)
+          {
+            'action': 'cancel',
+            'orderId': cancelReturn,
+            'expectedUserId': 'seller',
+          },
+        if (cancelReturn == null || reconciled)
+          {'action': 'status', 'expectedUserId': 'seller'},
+        if (abandoned != null)
+          {
+            'action': 'cancel',
+            'orderId': abandoned,
+            'expectedUserId': 'seller',
+          },
+      ]);
+      expect(find.text(loc.t('storage.subscription')), findsOneWidget);
+      for (final period in ['basic', 'month', 'year']) {
+        expect(
+          find.byKey(ValueKey('select-$period')),
+          loaded ? findsOneWidget : findsNothing,
+        );
+      }
+      expect(find.byType(ContractLinks), findsNothing);
+      expect(find.text(loc.t('shop.cancelSubscription')), findsNothing);
+    }
+
+    if (kIsWeb) {
+      testWidgets(
+        'Stripe cancel returns to Basic once without another confirmation',
+        (tester) async {
+          const id = 'A123456789B123456789';
+          useBrowserLocation('?premium_cancel=$id#/subscription');
+          backend.storage = {'status': 'open', 'orderId': id, 'plan': 'month'};
+          await showStorage(tester, cancelReturn: id);
+          expect(Uri.base.query, isEmpty);
+          expect(Uri.base.fragment, '/subscription');
+          expect(find.byType(AlertDialog), findsNothing);
+          expect(find.text(loc.t('creatorAd.resume')), findsNothing);
+          expect(
+            find.descendant(
+              of: find.byKey(const ValueKey('select-basic')),
+              matching: find.byIcon(Icons.check_circle),
+            ),
+            findsOneWidget,
+          );
+          expect(launcher.opened, isEmpty);
+          await tester.pumpWidget(const SizedBox.shrink());
+          backend.storageCalls.clear();
+          await showStorage(tester);
+        },
+      );
+      testWidgets('a stale Stripe return preserves the newer checkout', (
+        tester,
+      ) async {
+        const old = 'A123456789B123456789';
+        useBrowserLocation('?premium_cancel=$old#/subscription');
+        backend.storage = {
+          'status': 'open',
+          'orderId': 'newer',
+          'plan': 'year',
+          'oneTimeYear': false,
+        };
+        backend.storageFailure = FirebaseFunctionsException(
+          code: 'failed-precondition',
+          message: 'Order changed',
+        );
+        await showStorage(tester, cancelReturn: old, reconciled: true);
+        expect(Uri.base.query, isEmpty);
+        expect(find.byKey(const ValueKey('subscribe-year')), findsNothing);
+        expect(find.text(loc.t('creatorAd.resume')), findsNothing);
+        expect(backend.storage['orderId'], 'newer');
+        expect(find.text(loc.t('storage.cancelCheckoutFailed')), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('select-month')));
+        await tester.pumpAndSettle();
+        expect(backend.storageCalls, hasLength(2));
+        expect(launcher.opened, isEmpty);
+        final pay = find.byKey(const ValueKey('subscribe-month'));
+        await tester.ensureVisible(pay);
+        await tester.tap(pay);
+        await tester.pumpAndSettle();
+        expect(backend.storageCalls[2]['orderId'], 'newer');
+        expect(backend.storageCalls.last['plan'], 'month');
+        expect(launcher.opened, ['https://checkout.example/storage']);
+      });
+    }
+
+    testWidgets(
+      'Premium reports the failed step and never submits a second checkout on a lost response',
+      (tester) async {
+        await showStorage(tester);
+        expect(find.byIcon(Icons.check_rounded), findsNWidgets(2));
+        await tester.tap(find.byKey(const ValueKey('select-year')));
+        await tester.pumpAndSettle();
+        final pay = find.byKey(const ValueKey('subscribe-year'));
+        backend.storageFailure = FirebaseFunctionsException(
+          code: 'unavailable',
+          message: 'provider diagnostic',
+          details: {'reason': 'stripeUnavailable'},
+        );
+        await tester.ensureVisible(pay);
+        await tester.tap(pay);
+        await tester.pumpAndSettle();
+        expect(backend.storageCalls.map((row) => row['action']), [
+          'status',
+          'start',
+          'status',
+        ]);
+        expect(find.text(loc.t('storage.stripeUnavailable')), findsOneWidget);
+        expect(find.text('provider diagnostic'), findsNothing);
+        expect(find.text(loc.t('shop.subscriptionError')), findsNothing);
+        expect(launcher.opened, isEmpty);
+        final month = find.byKey(const ValueKey('select-month'));
+        await tester.ensureVisible(month);
+        await tester.tap(month);
+        await tester.pumpAndSettle();
+        expect(find.text(loc.t('storage.stripeUnavailable')), findsNothing);
+        expect(backend.storageCalls, hasLength(3));
+        final monthlyPay = find.byKey(const ValueKey('subscribe-month'));
+        backend.storageFailure = FirebaseFunctionsException(
+          code: 'failed-precondition',
+          message: 'private',
+        );
+        await tester.ensureVisible(monthlyPay);
+        await tester.tap(monthlyPay);
+        await tester.pumpAndSettle();
+        expect(find.text(loc.t('storage.startFailed')), findsOneWidget);
+        expect(find.text(loc.t('storage.statusFailed')), findsNothing);
+        expect(launcher.opened, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'Premium status error has a working retry independent of tariff selection',
+      (tester) async {
+        backend.storageFailure = FirebaseFunctionsException(
+          code: 'internal',
+          message: 'diagnostic',
+        );
+        await showStorage(tester, loaded: false);
+        expect(find.text(loc.t('storage.statusFailed')), findsOneWidget);
+        await tester.tap(find.byTooltip(loc.t('offer.retry')));
+        await tester.pumpAndSettle();
+        expect(find.text(loc.t('storage.statusFailed')), findsNothing);
+        expect(find.byKey(const ValueKey('select-year')), findsOneWidget);
+        expect(backend.storageCalls.map((row) => row['action']), [
+          'status',
+          'status',
+        ]);
+      },
+    );
+
+    for (final period in ['month', 'year']) {
+      testWidgets('abandoned $period clears once and tiles only select', (
+        tester,
+      ) async {
+        backend.storage = {
+          'status': 'open',
+          'orderId': 'existing',
+          'plan': period,
+          'oneTimeYear': period == 'year',
+        };
+        await showStorage(tester, abandoned: 'existing');
+        expect(backend.storage['status'], 'none');
+        expect(find.text(loc.t('storage.year')), findsNothing);
+        expect(find.text(loc.t('creatorAd.pay')), findsNothing);
+        for (final choice in ['month', 'year', 'basic', 'year', 'month']) {
+          await tester.tap(find.byKey(ValueKey('select-$choice')));
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsNothing);
+          expect(find.text(loc.t('creatorAd.resume')), findsNothing);
+          expect(
+            find.text(loc.t('creatorAd.pay')),
+            choice == 'basic' ? findsNothing : findsOneWidget,
+          );
+          expect(
+            find.descendant(
+              of: find.byKey(ValueKey('select-$choice')),
+              matching: find.byIcon(Icons.check_circle),
+            ),
+            findsOneWidget,
+          );
+        }
+        expect(backend.storageCalls, hasLength(2));
+        expect(launcher.opened, isEmpty);
+      });
+    }
+
+    testWidgets(
+      'leaving and reopening the picker on the same navigator resets the draft',
+      (tester) async {
+        final navigator = GlobalKey<NavigatorState>();
+        await tester.pumpWidget(
+          ChangeNotifierProvider.value(
+            value: loc,
+            child: MaterialApp(
+              navigatorKey: navigator,
+              home: const SizedBox.shrink(),
+            ),
+          ),
+        );
+        for (final period in ['month', 'year']) {
+          navigator.currentState!.push(
+            MaterialPageRoute<void>(builder: (_) => const SubscriptionScreen()),
+          );
+          await tester.pumpAndSettle();
+          expect(find.text(loc.t('creatorAd.pay')), findsNothing);
+          await tester.tap(find.byKey(ValueKey('select-$period')));
+          await tester.pumpAndSettle();
+          expect(find.byKey(ValueKey('subscribe-$period')), findsOneWidget);
+          await tester.tap(find.byIcon(Icons.arrow_back));
+          await tester.pumpAndSettle();
+          expect(find.byType(StoragePlanCard), findsNothing);
+        }
+        expect(backend.storageCalls.map((row) => row['action']), [
+          'status',
+          'status',
+        ]);
+        expect(launcher.opened, isEmpty);
+      },
+    );
+
+    Future<void> startAnnual(WidgetTester tester) async {
+      await showStorage(tester);
+      expect(find.text(loc.t('storage.basic')), findsNWidgets(2));
+      expect(find.text(loc.t('creatorAd.pay')), findsNothing);
+      expect(find.text('250 MB'), findsOneWidget);
+      expect(find.text(loc.t('storage.totalStorage')), findsNWidgets(2));
+      await tester.tap(find.text(loc.t('storage.yearly')));
+      await tester.pumpAndSettle();
+      expect(find.text(loc.t('storage.yearTerms')), findsOneWidget);
+      final pay = find.byKey(const ValueKey('subscribe-year'));
+      await tester.ensureVisible(pay);
+      await tester.tap(pay);
+    }
+
+    testWidgets(
+      'annual checkout only opens on pay and an unpaid return resets to Basic',
+      (tester) async {
+        await startAnnual(tester);
+        await tester.pumpAndSettle();
+        expect(backend.storageCalls, hasLength(2));
+        expect(backend.storageCalls.last, containsPair('action', 'start'));
+        expect(backend.storageCalls.last, containsPair('plan', 'annual'));
+        expect(
+          backend.storageCalls.last,
+          containsPair('expectedUserId', 'seller'),
+        );
+        expect(launcher.opened, ['https://checkout.example/storage']);
+        await resume(tester);
+        await resume(tester);
+        expect(backend.storageCalls, hasLength(3));
+        expect(backend.storageCalls.last, {
+          'action': 'cancel',
+          'orderId': 'new',
+          'expectedUserId': 'seller',
+        });
+        expect(find.text(loc.t('creatorAd.pay')), findsNothing);
+        expect(find.text(loc.t('creatorAd.resume')), findsNothing);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(backend.storage['status'], 'none');
+      },
+    );
+
+    testWidgets(
+      'a concurrent payment wins on return without cancelling Premium',
+      (tester) async {
+        await startAnnual(tester);
+        await tester.pumpAndSettle();
+        backend.storage = {
+          ...backend.storage,
+          'status': 'active',
+          'periodEnd': 2000000000000,
+        };
+        await resume(tester);
+        expect(backend.storage['status'], 'active');
+        expect(find.text(loc.t('storage.cancel')), findsOneWidget);
+        expect(find.text(loc.t('creatorAd.pay')), findsNothing);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(backend.storageCalls.map((row) => row['action']), [
+          'status',
+          'start',
+          'cancel',
+        ]);
+      },
+    );
+
+    testWidgets(
+      'a failed handoff discards its unpaid checkout and allows retry',
+      (tester) async {
+        launcher.opensCheckout = false;
+        await startAnnual(tester);
+        await tester.pumpAndSettle();
+        expect(backend.storageCalls.map((row) => row['action']), [
+          'status',
+          'start',
+          'cancel',
+        ]);
+        expect(backend.storage['status'], 'none');
+        expect(find.text(loc.t('storage.startFailed')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('select-month')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('subscribe-month')), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'late start after leaving is cancelled without opening Stripe',
+      (tester) async {
+        final delay = backend.delayedStart = Completer<void>();
+        await startAnnual(tester);
+        await tester.pump();
+        expect(backend.storageCalls.last['action'], 'start');
+        await tester.pumpWidget(const SizedBox.shrink());
+        delay.complete();
+        await tester.pumpAndSettle();
+        expect(backend.storageCalls.last['action'], 'cancel');
+        expect(backend.storage['status'], 'none');
+        expect(launcher.opened, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'mobile Premium picker is local until the single payment action',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(320, 640);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        await showStorage(tester);
+        final month = find.byKey(const ValueKey('select-month'));
+        final year = find.byKey(const ValueKey('select-year'));
+        final basic = find.byKey(const ValueKey('select-basic'));
+        expect(tester.getTopLeft(month).dy, tester.getTopLeft(year).dy);
+        expect(tester.getSize(month), tester.getSize(year));
+        expect(
+          find.descendant(of: month, matching: find.text('5 GB')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: year, matching: find.text('10 GB')),
+          findsOneWidget,
+        );
+        expect(
+          find.text(loc.t('storage.storageLimit', params: {'size': '250 MB'})),
+          findsOneWidget,
+        );
+        await tester.tap(find.text(loc.t('storage.yearly')));
+        await tester.pumpAndSettle();
+        expect(find.text('10 GB'), findsOneWidget);
+        await tester.tap(basic);
+        await tester.pumpAndSettle();
+        expect(find.text(loc.t('creatorAd.pay')), findsNothing);
+        await tester.tap(year);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('subscribe-year')), findsOneWidget);
+        await tester.tap(find.text(loc.t('storage.monthly')));
+        await tester.pumpAndSettle();
+        expect(find.text(loc.t('storage.yearTerms')), findsNothing);
+        expect(find.text('5 GB'), findsOneWidget);
+        expect(backend.storageCalls, hasLength(1));
+        expect(launcher.opened, isEmpty);
+        final pay = find.byKey(const ValueKey('subscribe-month'));
+        expect(
+          tester.getTopLeft(pay).dy,
+          greaterThan(tester.getBottomLeft(year).dy),
+        );
+        expect(find.text(loc.t('storage.monthTerms')), findsOneWidget);
+        await tester.ensureVisible(pay);
+        await tester.tap(pay);
+        await tester.pumpAndSettle();
+        expect(backend.storageCalls, hasLength(2));
+        expect(backend.storageCalls.last['plan'], 'month');
+        expect(launcher.opened, ['https://checkout.example/storage']);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'Premium selection survives status refresh but never an account change',
+      (tester) async {
+        await showStorage(tester);
+        final yearly = find.byKey(const ValueKey('select-year'));
+        final pay = find.byKey(const ValueKey('subscribe-year'));
+        await tester.tap(yearly);
+        await tester.pumpAndSettle();
+        expect(pay, findsOneWidget);
+        final refresh = find.byIcon(Icons.refresh);
+        await tester.ensureVisible(refresh);
+        await tester.tap(refresh);
+        await tester.pumpAndSettle();
+        expect(pay, findsOneWidget);
+        auth.signIn('other');
+        await tester.pumpAndSettle();
+        expect(yearly, findsOneWidget);
+        expect(find.text(loc.t('creatorAd.pay')), findsNothing);
+        expect(backend.storageCalls.map((call) => call['expectedUserId']), [
+          'seller',
+          'seller',
+          'other',
+        ]);
+        expect(
+          backend.storageCalls.every((call) => call['action'] == 'status'),
+          isTrue,
+        );
+        expect(launcher.opened, isEmpty);
+      },
+    );
+
+    testWidgets('a paid one-time Premium year only shows its end date', (
+      tester,
+    ) async {
+      backend.storage = {
+        'status': 'ending',
+        'orderId': 'existing',
+        'plan': 'year',
+        'oneTimeYear': true,
+        'periodEnd': 2000000000,
+      };
+      await showStorage(tester);
+      expect(find.text(loc.t('storage.year')), findsOneWidget);
+      expect(find.text(loc.t('shop.yearly')), findsNothing);
+      expect(find.text(loc.t('storage.cancel')), findsNothing);
+      expect(find.text(loc.t('storage.yearTerms')), findsNothing);
+      final date = MaterialLocalizations.of(
+        tester.element(find.byType(StoragePlanCard)),
+      ).formatMediumDate(DateTime.fromMillisecondsSinceEpoch(2000000000000));
+      expect(
+        find.text(loc.t('shop.endsOn', params: {'date': date})),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('select-month')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('subscribe-month')), findsNothing);
+      expect(backend.storageCalls, hasLength(1));
+      expect(launcher.opened, isEmpty);
+    });
+
+    testWidgets(
+      'a pending renewal makes no promise of a refund before payment',
+      (tester) async {
+        backend.storage = {
+          'status': 'paymentPending',
+          'orderId': 'pending',
+          'plan': 'year',
+          'renewedYear': true,
+        };
+        await showStorage(tester);
+        await tester.ensureVisible(find.text(loc.t('storage.cancel')));
+        await tester.tap(find.text(loc.t('storage.cancel')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text(loc.t('storage.cancelRenewedYear')), findsNothing);
+        expect(find.text(loc.t('contract.soonest')), findsOneWidget);
+        final labels = MaterialLocalizations.of(
+          tester.element(find.byType(AlertDialog)),
+        );
+        await tester.tap(find.text(labels.okButtonLabel));
+        await tester.pumpAndSettle();
+        expect(backend.storageCalls.last['renewedYear'], true);
+        expect(launcher.opened, isEmpty);
+      },
+    );
+
+    for (final (plan, renewed) in [
+      ('month', false),
+      ('year', false),
+      ('year', true),
+    ]) {
+      testWidgets(
+        'Premium $plan cancellation requires confirmation and sends renewedYear=$renewed',
+        (tester) async {
+          backend.storage = {
+            'status': 'active',
+            'orderId': 'active',
+            'plan': plan,
+            'renewedYear': renewed,
+            'periodEnd': 2000000000,
+          };
+          await showStorage(tester);
+          final cancel = find.text(loc.t('storage.cancel'));
+          expect(cancel, findsOneWidget);
+          final date =
+              MaterialLocalizations.of(
+                tester.element(find.byType(StoragePlanCard)),
+              ).formatMediumDate(
+                DateTime.fromMillisecondsSinceEpoch(2000000000000),
+              );
+          expect(
+            find.text(loc.t('storage.renewsOn', params: {'date': date})),
+            findsOneWidget,
+          );
+          expect(find.text(loc.t('creatorAd.pay')), findsNothing);
+          expect(
+            find.text(
+              loc.t(plan == 'year' ? 'storage.yearly' : 'storage.monthly'),
+            ),
+            findsOneWidget,
+          );
+          expect(find.text(loc.t('storage.year')), findsNothing);
+          final dialog = find.byType(AlertDialog);
+          Future<void> openDialog() async {
+            await tester.ensureVisible(cancel);
+            await tester.tap(cancel);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 350));
+            expect(dialog, findsOneWidget);
+            final title = tester.widget<AlertDialog>(dialog).title as Text;
+            expect(
+              title.data,
+              loc.t(renewed ? 'storage.cancel' : 'shop.cancelSubscription'),
+            );
+            expect(
+              find.text(loc.t('storage.cancelRenewedYear')),
+              renewed ? findsOneWidget : findsNothing,
+            );
+            expect(backend.storageCalls, hasLength(1));
+          }
+
+          await openDialog();
+          final labels = MaterialLocalizations.of(tester.element(dialog));
+          await tester.tap(find.text(labels.cancelButtonLabel));
+          await tester.pumpAndSettle();
+          expect(backend.storageCalls, hasLength(1));
+          await openDialog();
+          await tester.tap(find.text(labels.okButtonLabel));
+          await tester.pumpAndSettle();
+          expect(backend.storageCalls, hasLength(2));
+          expect(backend.storageCalls.last, {
+            'expectedUserId': 'seller',
+            'action': 'cancelSubscription',
+            'orderId': 'active',
+            'renewedYear': renewed,
+          });
+          expect(dialog, findsNothing);
+          expect(cancel, findsNothing);
+          expect(launcher.opened, isEmpty);
+        },
+      );
+    }
+
+    testWidgets(
+      'premium editor closes its own plan and cancellation when the login changes',
+      (tester) async {
+        backend.storage = {
+          'status': 'active',
+          'plan': 'month',
+          'orderId': 'active',
+          'giftUntil': DateTime.now()
+              .add(const Duration(days: 7))
+              .millisecondsSinceEpoch,
+        };
+        bool? opened;
+        await tester.pumpWidget(
+          ChangeNotifierProvider.value(
+            value: loc,
+            child: MaterialApp(
+              home: Scaffold(
+                body: Builder(
+                  builder: (context) => TextButton(
+                    onPressed: () async {
+                      opened = await showEditorPremiumPlans(context, 'seller');
+                    },
+                    child: const Text('Editor'),
+                  ),
                 ),
               ),
             ),
           ),
-        ),
-      );
-      await tester.tap(find.text('Editor'));
-      await tester.pumpAndSettle();
-      final term = find.textContaining('Geschenktes Premium bis');
-      expect(term, findsOneWidget);
-      auth.changes.add(auth.currentUser);
-      await tester.pumpAndSettle();
-      expect(term, findsOneWidget);
-      await tester.tap(find.text(loc.t('shop.cancelSubscription')));
-      // The covered plan keeps its progress indicator until the answer.
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
-      expect(find.byType(AlertDialog), findsNWidgets(2));
-      auth.signIn('other');
-      await tester.pumpAndSettle();
-      await tester.pump();
-      expect(term, findsNothing);
-      expect(find.byType(AlertDialog), findsNothing);
-      expect(find.text('Editor'), findsOneWidget);
-      expect(opened, isFalse);
-    },
-  );
+        );
+        await tester.tap(find.text('Editor'));
+        await tester.pumpAndSettle();
+        final term = find.textContaining(
+          kIsWeb ? 'storage.giftUntil' : 'Geschenktes Premium bis',
+        );
+        expect(term, findsOneWidget);
+        auth.changes.add(auth.currentUser);
+        await tester.pumpAndSettle();
+        expect(term, findsOneWidget);
+        await tester.tap(find.text(loc.t('storage.cancel')));
+        // The covered plan keeps its progress indicator until the answer.
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.byType(AlertDialog), findsNWidgets(2));
+        expect(find.text(loc.t('shop.cancelSubscription')), findsOneWidget);
+        auth.signIn('other');
+        await tester.pumpAndSettle();
+        await tester.pump();
+        expect(term, findsNothing);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.text('Editor'), findsOneWidget);
+        expect(opened, isFalse);
+        expect(backend.storageCalls, [
+          {'action': 'status', 'expectedUserId': 'seller'},
+        ]);
+      },
+    );
+  });
 
   testWidgets(
     'the active chat view discards its local text when the account changes',
@@ -1270,6 +2416,9 @@ void main() {
       );
       auth.changes.add(auth.currentUser);
       await tester.pumpAndSettle();
+      expect(find.byType(StoragePlanCard), findsNothing);
+      expect(find.text(loc.t('circles.credits')), findsNothing);
+      expect(backend.storageCalls, isEmpty);
       final watches = profiles.documentWatches;
       expect(watches, greaterThan(0));
       for (var visit = 0; visit < 2; visit++) {

@@ -1,3 +1,4 @@
+import {usableGalleryMedia} from './galleryStorageTier';
 import * as admin from 'firebase-admin';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {sourceVersion} from './campaignSeats';
@@ -47,7 +48,7 @@ export const getAvatarBundleEditor = onCall({region:'us-central1'},async({auth,d
   return avatar.firestore.runTransaction(async tx=>{
     const owner=await tx.get(avatar);
     assertOwner(owner,uid);
-    const fields=['id','url','downloadRotation','originalFileName','voiceClone','rightsUid','rightsMode','rightsReceipt','rightsAt','saleSuspended'];
+    const fields=['storageTier','storageTierOwner','id','url','downloadRotation','originalFileName','voiceClone','rightsUid','rightsMode','rightsReceipt','rightsAt','saleSuspended'];
     const result={maxFiles:maxBundleFiles,next:null as string|null,bundles:[] as Row[],files:[] as Row[]};
     if(data.view==='details'){
       if(!validMediaId(data.id)) throw invalid();
@@ -62,7 +63,7 @@ export const getAvatarBundleEditor = onCall({region:'us-central1'},async({auth,d
       }
       if(rows.size){
         const docs=await tx.getAll(...[...rows.values()].map(item=>item.ref),{fieldMask:fields});
-        for(const candidate of docs){
+        for(const candidate of await usableGalleryMedia(docs,tx)){
           const file=catalogFile(owner,rows.get(candidate.ref.path)!.type,candidate);
           if(file) result.files.push(file);
         }
@@ -81,7 +82,7 @@ export const getAvatarBundleEditor = onCall({region:'us-central1'},async({auth,d
     const page=await tx.get(query.limit(pageSize+1));
     const shown=page.docs.slice(0,pageSize);
     if(page.size>pageSize) result.next=shown[shown.length-1].id;
-    for(const doc of shown){
+    for(const doc of files ? await usableGalleryMedia(shown,tx) : shown){
       if(files){
         const file=catalogFile(owner,type,doc);
         if(file) result.files.push(file);
@@ -139,6 +140,8 @@ export const setAvatarBundle = onCall({region:'us-central1'},async({auth,data})=
     const refs=new Map([...prior,...requested].map(item=>{const r=memberRef(item);return [r.path,r] as const;}));
     const docs=refs.size?await tx.getAll(...refs.values()):[];
     const byPath=new Map(docs.map(doc=>[doc.ref.path,doc]));
+    const selected=requested.map(entry=>byPath.get(memberRef(entry).path)!);
+    if((await usableGalleryMedia(selected,tx)).length!==selected.length)throw unavailable();
     const nextOnly=new Set<string>();
     const items=requested.map((item,index)=>{
       const target=memberRef(item),doc=byPath.get(target.path)!;

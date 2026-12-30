@@ -7,7 +7,7 @@
   <title>hauau</title>
   <link rel="stylesheet" href="promotion.css">
   <link rel="stylesheet" href="campaign-editions.css?layout=scene-8">
-  <link rel="stylesheet" href="campaign-admin.css?scene=12">
+  <link rel="stylesheet" href="campaign-admin.css?scene=13">
 <link rel="stylesheet" href="campaign-scene.css?v=aurora-45">
 </head>
 <body class="campaign-admin">
@@ -316,6 +316,13 @@
           <div id="deletedList"></div>
           <div class="actions" id="deletedPages"></div>
         </div>
+        <form class="block" id="disputeLookup" hidden autocomplete="off">
+          <h2 data-label="adminComments.contacts"></h2>
+          <label><span data-label="adminComments.reference"></span><input name="account" required maxlength="128" autocapitalize="off" spellcheck="false"></label>
+          <label><span data-label="adminComments.caseId"></span><input name="caseId" required maxlength="64" pattern="[\p{L}\p{N}._\/\-]+" autocapitalize="off" spellcheck="false"></label>
+          <button type="submit" data-label="adminComments.contacts"></button>
+          <div id="disputeResult" role="status"></div>
+        </form>
       </section>
     </div>
     <nav id="adminFooter" hidden>
@@ -360,7 +367,7 @@
       "./campaign-music-tariffs.js":"./campaign-music-tariffs.js?v=2"}}
 </script>
 <script type="module">
-  import('./campaign-admin.js?v=28').catch(async()=>{
+  import('./campaign-admin.js?v=31').catch(async()=>{
     const retry=document.getElementById('retryMedia').cloneNode(true);
     retry.removeAttribute('id');
     retry.hidden=false;

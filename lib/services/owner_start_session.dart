@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart'
     show kIsWeb, listEquals, visibleForTesting;
 
 import '../models/avatar_data.dart';
+import 'embed_session.dart';
 import '../web/web_helpers.dart' as web;
 
 /// A card projected from an authorized avatar snapshot.
@@ -139,8 +140,9 @@ OwnerLogin? ownerLoginFor(User? user, [FirebaseAuth? auth]) => user == null
         login: user.metadata.lastSignInTime?.millisecondsSinceEpoch,
       );
 
-OwnerLogin? currentOwnerLogin() =>
-    ownerLoginFor(FirebaseAuth.instance.currentUser);
+OwnerLogin? currentOwnerLogin() => EmbedSession.active
+    ? null
+    : ownerLoginFor(FirebaseAuth.instance.currentUser);
 
 class OwnerStartSession {
   @visibleForTesting

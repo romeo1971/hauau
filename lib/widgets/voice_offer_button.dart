@@ -42,7 +42,7 @@ class VoiceOfferButton extends StatelessWidget {
                   forAnswer ? 'qa.answerVoicePrice' : 'training.audioPremium',
                 ),
                 "${loc.t('shop.monthly')} · ${euros.format(1.99)}",
-                "${loc.t('storage.year')} · ${euros.format(23.88)}",
+                "${loc.t('shop.yearly')} · ${euros.format(23.88)}",
                 if (!forAnswer) "${loc.t('qa.record')} · 2 $credits",
               ].join('\n'),
             ),

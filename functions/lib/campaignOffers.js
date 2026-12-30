@@ -295,7 +295,7 @@ async function inviteMore(uid, data) {
     });
 }
 async function currentItems(tx, c, publicRelease = true, items = c.get('items'), checkSeller = false, displayPublished = false, publicLicenses) {
-    const offers = await Promise.all(items.map(i => (0, mediaPricing_1.readMediaOffer)(tx, i, displayPublished ? 'historical' : 'offer')));
+    const offers = await Promise.all(items.map(i => (0, mediaPricing_1.readMediaOffer)(tx, i, displayPublished ? 'published' : 'offer')));
     const available = offers.filter(o => (0, mediaPricing_1.currentMediaCurrency)(o.currency));
     if (offers.some((o, i) => (0, mediaPricing_1.currentMediaCurrency)(o.currency) && ((0, campaignSeats_1.sourceVersion)(o) !== items[i].version || o.avatar.get('deleting'))))
         throw (0, exports.problem)('Selected media changed.');
@@ -369,7 +369,7 @@ function summary(c) {
     const covered = (uid) => { var _a; return !((_a = x.fundingHolds) === null || _a === void 0 ? void 0 : _a.includes((0, mediaPricing_1.mediaKey)(['owner', c.id, uid]))); };
     const confirmed = x.positioned ? (0, campaignSeats_1.seatsOf)(c).filter(s => s.state === 'paid' && covered(s.uid)).reduce((n, s) => { var _a; return n + (((_a = s.positions) === null || _a === void 0 ? void 0 : _a.length) || 0); }, 0) :
         x.confirmed.filter(covered).length;
-    return { id: c.id, page: x.page, items: x.items.map(({ version, ownerId, ...item }) => item), status: x.status,
+    return { id: c.id, page: x.page, items: x.items.map(({ version, ownerId, picture, ...item }) => item), status: x.status,
         paid: x.paid, ownerBudget: x.ownerBudget, ownerFee: x.ownerFee, net: x.net, deadline: x.deadline, start: x.start, end: x.end,
         creative: x.creative, metaBudget: x.metaBudget, tiktokBudget: x.tiktokBudget, ...(x.facebookBudget != null && { facebookBudget: x.facebookBudget, instagramBudget: x.instagramBudget }), confirmed, ...(((_a = x.fundingHolds) === null || _a === void 0 ? void 0 : _a.length) && { fundingReview: true }), ...(x.positioned && { positioned: true }),
         ...((0, campaignSeats_1.isRound)(c) && { seatLimit: x.seatLimit, genre: x.genre, invitedCount: x.owners.length }) };

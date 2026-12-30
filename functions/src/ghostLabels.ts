@@ -13,6 +13,7 @@ import {libraryPage,libraryRef} from './libraryDelivery';
 import {prepareGhostEntry,syncGhostWallet,zeroGhostAmounts} from './ghostWallet';
 import {invoiceBasis} from './invoiceBasis';
 import {ghostAccessRevoked} from './mediaBuyerAccess';
+import {galleryMediaUsable} from './galleryStorageTier';
 
 const db=()=>admin.firestore();
 const config=()=>db().doc('campaignSettings/ghostAvatar');
@@ -33,8 +34,8 @@ async function live(tx:FirebaseFirestore.Transaction,avatarId:string){
     !avatar.get('ghostGallery')||!isLiveAvatar(avatar))throw unavailable();
 }
 
-async function source(tx:FirebaseFirestore.Transaction,ref:any,uid:string,expected?:FirebaseFirestore.DocumentData,exclusive=true,cash=expected?.cashCents??0,forPublication=false){
-  const offer=await readMediaOffer(tx,ref);
+async function source(tx:FirebaseFirestore.Transaction,ref:any,uid:string,expected?:FirebaseFirestore.DocumentData,exclusive=true,cash=expected?.cashCents??0,forPublication=false,use?:'reserved'){
+  const offer=await readMediaOffer(tx,ref,use);
   if(offer.sellerId!==uid || offer.avatar.get('deleting') || !offer.releaseRights || offer.bundleOnly)throw unavailable();
   const path=sourcePath(offer,offer.mediaUrl);
   if(!path)throw unavailable();
@@ -156,9 +157,10 @@ async function manage(uid:string,d:any) {
 }
 
 // Frozen editions keep the publication label if their original has since been replaced.
-async function editionAdvisory(tx:FirebaseFirestore.Transaction,r:FirebaseFirestore.DocumentData){
+async function editionAdvisory(tx:FirebaseFirestore.Transaction,r:FirebaseFirestore.DocumentData,publicListing=false){
   const {avatarId,mediaType,documentId}=r.input;
   const original=await tx.get(db().collection('avatars').doc(avatarId).collection(mediaFolders[mediaType as MediaType]).doc(documentId));
+  if(publicListing && original.exists && !await galleryMediaUsable(original,tx))return null;
   if(original.exists && sourceVersion({key:mediaKey([avatarId,mediaType,documentId]),sellerId:r.sellerId,
     mediaUrl:identityUrl(original.data()!),sourceCreatedAt:original.createTime!})===r.version)return original.get('explicitContent')===true;
   return r.explicitContent===true;
@@ -193,7 +195,10 @@ async function catalog(d:any,uid?:string){
           }
           cashCents=0;
         }
-      }else{explicitContent=await editionAdvisory(tx,r);}
+      }else{
+        explicitContent=await editionAdvisory(tx,r,!holder?.exists);
+        if(explicitContent===null)continue;
+      }
       rows.push({id:item.id,name:neutralName(item.id),releaseAt:x.releaseAt,points:x.points,type:x.type,revealed,explicitContent,
         ...(cashCents&&{cashCents,creditEligible,previewAllowed:creditEligible}),
         ...(holder?.exists&&{page:libraryPage(libraryRef(uid!,holder.get('receiptId')).id)}),
@@ -203,13 +208,13 @@ async function catalog(d:any,uid?:string){
   });
 }
 
-export async function cashWhiteLabel(tx:FirebaseFirestore.Transaction,labelId:string,uid:string,amount:number,at=Date.now(),reservedTariff=false){
+export async function cashWhiteLabel(tx:FirebaseFirestore.Transaction,labelId:string,uid:string,amount:number,at=Date.now(),reservedTariff=false,use?:'reserved'){
   const row=labels().doc(id(labelId));
   const data=(await tx.get(row)).data();
   if(!data||data.state!=='active'||data.rights?.terms!=='ghost-platform-resale-v1'||data.cashCents!==amount||
     data.sellerId===uid||!Number.isSafeInteger(amount)||amount<50||data.startAt>at||data.releaseAt<=at)throw unavailable();
   await live(tx,data.avatarId);
-  const checked=await source(tx,data.input,data.sellerId,data,Date.now()<data.releaseAt,amount,reservedTariff);
+  const checked=await source(tx,data.input,data.sellerId,data,Date.now()<data.releaseAt,amount,reservedTariff,use);
   return {row,data,license:checked.license,directCountries:checked.directCountries,declarationId:checked.declarationId,explicitContent:checked.explicitContent};
 }
 
@@ -271,6 +276,10 @@ export async function revealGhostLabels(){
           return;
         }
         const [moment,erasure]=await tx.getAll(buyer.collection('moments').doc(receiptId),db().collection('accountErasures').doc(uid));
+        if(erasure.get('erasePersonalData')===true) {
+          tx.update(holder.ref,{revealed:true,withheldAfterErasure:true});
+          return;
+        }
         const explicitContent=await editionAdvisory(tx,r);
         const official=libraryRef(uid,'official_'+receiptId),file=r.assets.official as GhostAsset;
         const name=r.artist+' – '+r.title,page=libraryPage(official.id);

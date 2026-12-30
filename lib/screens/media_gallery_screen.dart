@@ -12,6 +12,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:crypto/crypto.dart' show md5;
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:crop_your_image/crop_your_image.dart' as cyi;
@@ -38,6 +39,8 @@ import '../widgets/account_session_view.dart';
 import 'dart:ui' as ui;
 import '../services/media_service.dart';
 import '../services/gallery_media_upload.dart';
+import '../services/gallery_storage.dart';
+import '../widgets/gallery_file_storage.dart';
 import '../widgets/gallery_storage_usage.dart';
 import '../services/media_rights.dart';
 import '../services/gallery_upload_recovery.dart';
@@ -192,6 +195,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   void _invalidateCrop() {
     _cropPending = false;
+    _cropMedia = null;
+    _viewerMedia = const [];
     for (final route in [_cropRoute, _viewerRoute]) {
       if (route == null) continue;
       scheduleMicrotask(() {
@@ -201,7 +206,83 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     _cropRoute = _viewerRoute = null;
   }
 
-  int _storageRefresh = 0;
+  GalleryStorage? _storage;
+  DialogRoute<String>? _fileStorageRoute;
+  String? _downloadingPath;
+  AvatarMedia? _cropMedia;
+  List<AvatarMedia> _viewerMedia = const [];
+
+  void _unbindStorage() {
+    _storage?.unwatch(_storageChanged);
+    _storage = null;
+    _downloadingPath = null;
+    _cropMedia = null;
+    _viewerMedia = const [];
+    final route = _fileStorageRoute;
+    _fileStorageRoute = null;
+    if (route != null) {
+      scheduleMicrotask(() {
+        if (route.isActive) route.navigator?.removeRoute(route);
+      });
+    }
+  }
+
+  bool _usable(AvatarMedia media) {
+    final storage = _storage;
+    if (storage == null ||
+        media.avatarId != storage.avatarId ||
+        _galleryUid != storage.uid) {
+      return false;
+    }
+    final view = storage.status;
+    final file = view?.file(media);
+    if (file == null) return galleryStoragePath(media).isEmpty;
+    return !view!.locked(file) && file.path == galleryStoragePath(media);
+  }
+
+  Widget _guardEditor(AvatarMedia media, Widget dialog) {
+    final generation = _loadGeneration;
+    return ValueListenableBuilder<int>(
+      valueListenable: _priceRevision,
+      child: dialog,
+      builder: (context, _, child) {
+        if (_currentLoad(generation) && _usable(media)) return child!;
+        final route = ModalRoute.of(context);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (route != null && route.isActive) {
+            route.navigator?.removeRoute(route);
+          }
+        });
+        return const SizedBox.shrink();
+      },
+    );
+  }
+
+  void _storageChanged() {
+    final storage = _storage;
+    if (storage == null ||
+        !_currentLoad(_loadGeneration) ||
+        storage.avatarId != _effectiveAvatarId) {
+      return;
+    }
+    if (_viewerMedia.any((m) => !_usable(m)) ||
+        (_cropMedia != null && !_usable(_cropMedia!))) {
+      _invalidateCrop();
+    }
+    if (_currentAudioUrl != null || _trimOperations.isNotEmpty) {
+      for (final media in _items) {
+        if (_currentAudioUrl != media.url &&
+            !_trimOperations.containsKey(media.identity)) {
+          continue;
+        }
+        if (_usable(media)) continue;
+        if (_currentAudioUrl == media.url) _stopAllPlayers();
+        _trimOperations[media.identity]?.cancel();
+      }
+    }
+    setState(() => _priceRevision.value++);
+  }
+
   String? _galleryUid;
   StreamSubscription<User?>? _authSubscription;
   StreamSubscription<void>? _visitClosed;
@@ -923,6 +1004,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   Future<void> _trimVideo(AvatarMedia media) async {
     final generation = _loadGeneration;
     if (media.type != AvatarMediaType.video ||
+        !_usable(media) ||
         _isProfileMedia(media) ||
         media.avatarId != _effectiveAvatarId ||
         !_currentLoad(generation) ||
@@ -936,9 +1018,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         context: context,
         videoUrl: media.url,
         avatarId: media.avatarId,
-        beforeTrim: () async => _currentLoad(generation),
+        beforeTrim: () async => _currentLoad(generation) && _usable(media),
         onStarted: (operation) {
-          if (!_currentLoad(generation)) {
+          if (!_currentLoad(generation) || !_usable(media)) {
             operation.cancel();
             return;
           }
@@ -946,7 +1028,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         },
         documentId: media.documentId,
         persistResult: (replacement, durationMs, revision) async {
-          if (!_currentLoad(generation)) throw StateError('Gallery changed');
+          if (!_currentLoad(generation) || !_usable(media)) {
+            throw StateError('Gallery changed');
+          }
           await _mediaSvc.replaceTrimmedVideo(
             media,
             replacement,
@@ -958,6 +1042,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         },
       );
       if (url == null || !_currentLoad(generation)) return;
+      _storage?.fileChanged(media, url);
       final index = _items.indexWhere(media.isSameItem);
       if (index < 0 || _items[index].url != media.url) return;
       final row = _items[index].toMap();
@@ -986,6 +1071,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     for (final operation in _trimOperations.values) {
       operation.cancel();
     }
+    _unbindStorage();
     _invalidateCrop();
     _authSubscription?.cancel();
     _gallerySettingsChanges?.cancel();
@@ -1024,6 +1110,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   Future<void> _load() async {
     if (!mounted) return;
+    _unbindStorage();
     _invalidateCrop();
     final generation = ++_loadGeneration;
     final previousAvatar = _effectiveAvatarId;
@@ -1141,10 +1228,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 
   void _watchGalleryVisit(AvatarSectionSession? visit, int generation) {
+    _unbindStorage();
     _galleryChanges?.cancel();
     _gallerySettingsChanges?.cancel();
     _visitClosed?.cancel();
     if (visit == null) return;
+    _storage = visit.galleryStorage;
+    unawaited(_storage!.watch(_storageChanged));
     _gallerySettingsChanges = visit.gallerySettingsChanges.listen((fields) {
       if (!_currentLoad(generation)) return;
       final profile = _applyGallerySettings(fields, generation);
@@ -1160,6 +1250,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       if (!_currentLoad(generation) || !_finishedTabs.contains(type)) return;
       final rows = _mediaSvc.loadedByType(visit, type);
       if (rows != null) {
+        final previous = {
+          for (final item in _items.where((m) => m.type == type))
+            item.documentId: item.url,
+        };
+        for (final item in rows) {
+          if (previous[item.documentId] != item.url) {
+            _storage?.fileChanged(item, item.url);
+          }
+        }
         _showTab(
           type,
           rows,
@@ -1169,6 +1268,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     });
     _visitClosed = visit.closed.listen((_) {
       if (!_currentLoad(generation)) return;
+      _unbindStorage();
       setState(() {
         ++_loadGeneration;
         _invalidateCrop();
@@ -1289,7 +1389,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     final generation = _loadGeneration;
     final avatarId = _effectiveAvatarId;
     _refreshGeneration = generation;
-    setState(() => _storageRefresh++);
+    unawaited(_storage?.refresh());
     try {
       final visit = AvatarSectionSession.lookup(avatarId);
       _galleryProfile = _readGallerySettings(
@@ -1573,7 +1673,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             itemIsLandscape = cachedAspectRatio >= 1.0;
           } else {
             // Asynchron Aspect Ratio ermitteln (lädt im Hintergrund)
-            _loadImageAspectRatio(it);
+            if (_usable(it)) _loadImageAspectRatio(it);
             // Default: Portrait für unbekannte Bilder (wird später korrigiert)
             itemIsPortrait = true;
             itemIsLandscape = false;
@@ -1803,26 +1903,33 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         return AudioCoverIconStack(
           coverSlots: List.generate(5, (index) => (mask & (1 << index)) != 0),
           onTap: () async {
-            if (!_currentLoad(generation) || !context.mounted) return;
+            if (!_currentLoad(generation) ||
+                !context.mounted ||
+                !_usable(media)) {
+              return;
+            }
             await showDialog<void>(
               context: context,
-              builder: (_) => AudioCoverImagesOverlay(
-                audioMedia: media,
-                onImagesChanged: (updated) {
-                  if (!_currentLoad(generation)) return;
-                  final index = _items.indexWhere(
-                    (item) => item.isSameItem(media) && item.url == media.url,
-                  );
-                  if (index < 0) return;
-                  setState(() {
-                    final images = List<AudioCoverImage>.of(updated);
-                    _items[index] = _items[index].withCovers(images);
-                    final mask = _coverSlots(images);
-                    _coverLoads[key] = Future.value(mask);
-                    unawaited(visit?.storePreview(source, mask));
-                    visit?.invalidateValue(('covers', key));
-                  });
-                },
+              builder: (_) => _guardEditor(
+                media,
+                AudioCoverImagesOverlay(
+                  audioMedia: media,
+                  onImagesChanged: (updated) {
+                    if (!_currentLoad(generation) || !_usable(media)) return;
+                    final index = _items.indexWhere(
+                      (item) => item.isSameItem(media) && item.url == media.url,
+                    );
+                    if (index < 0) return;
+                    setState(() {
+                      final images = List<AudioCoverImage>.of(updated);
+                      _items[index] = _items[index].withCovers(images);
+                      final mask = _coverSlots(images);
+                      _coverLoads[key] = Future.value(mask);
+                      unawaited(visit?.storePreview(source, mask));
+                      visit?.invalidateValue(('covers', key));
+                    });
+                  },
+                ),
               ),
             );
           },
@@ -2389,6 +2496,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 
   void _rememberUpload(AvatarMedia media) {
+    _storage?.fileChanged(media, media.url);
     // A live snapshot may already contain this item, including its first poster.
     if (_items.any(media.isSameItem)) return;
     final index = _items.indexWhere(
@@ -2460,13 +2568,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   /// Audio abspielen / pausieren
   Future<void> _toggleAudioPlayback(AvatarMedia media) async {
-    if (_audioBusy) return;
+    if (_audioBusy || !_usable(media)) return;
+    final generation = _loadGeneration;
     _audioBusy = true;
     try {
       // Wenn dasselbe Audio bereits spielt → Pause
       if (_playingAudioUrl == media.url && _audioPlayer != null) {
         await _audioPlayer!.pause();
-        setState(() => _playingAudioUrl = null);
+        if (_currentLoad(generation)) setState(() => _playingAudioUrl = null);
         return;
       }
 
@@ -2477,7 +2586,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           (_audioCurrentTime[media.url]?.inMilliseconds ?? 0) > 0) {
         try {
           await _audioPlayer!.resume();
-          setState(() => _playingAudioUrl = media.url);
+          if (_currentLoad(generation) && _usable(media)) {
+            setState(() => _playingAudioUrl = media.url);
+          }
           return;
         } catch (e) {
           // Fallback: Neuen Player erstellen
@@ -2503,6 +2614,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       await _audioPlayer!.setReleaseMode(ReleaseMode.stop);
       if (!mounted ||
           _audioPlayer == null ||
+          !_currentLoad(generation) ||
+          !_usable(media) ||
           ModalRoute.isCurrentOf(context) != true) {
         return;
       }
@@ -2561,8 +2674,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             await _audioPlayer!.stop();
           } catch (_) {}
         }
+        if (!_currentLoad(generation) || !_usable(media)) return;
         await _audioPlayer!.play(UrlSource(media.url));
-        setState(() => _playingAudioUrl = media.url);
+        if (_currentLoad(generation) && _usable(media)) {
+          setState(() => _playingAudioUrl = media.url);
+        }
       } catch (e) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -2581,7 +2697,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   /// Audio von Anfang an starten
   Future<void> _restartAudio(AvatarMedia media) async {
-    if (_audioBusy) return;
+    if (_audioBusy || !_usable(media)) return;
+    final generation = _loadGeneration;
     if (_audioPlayer == null || _currentAudioUrl != media.url) {
       await _toggleAudioPlayback(media);
       return;
@@ -2591,6 +2708,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       try {
         await _audioPlayer!.stop();
       } catch (_) {}
+      if (!_currentLoad(generation) || !_usable(media)) return;
       setState(() {
         _audioProgress[media.url] = 0.0;
         _audioCurrentTime[media.url] = Duration.zero;
@@ -2600,8 +2718,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       await _audioPlayer!
           .seek(Duration.zero)
           .timeout(const Duration(seconds: 5));
+      if (!_currentLoad(generation) || !_usable(media)) return;
       await _audioPlayer!.play(UrlSource(media.url));
-      if (mounted) setState(() => _playingAudioUrl = media.url);
+      if (_currentLoad(generation) && _usable(media)) {
+        setState(() => _playingAudioUrl = media.url);
+      }
     } catch (_) {
       // Ignorieren; UI bleibt stabil
     } finally {
@@ -2626,12 +2747,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           IconButton(
             icon: const Icon(Icons.album_outlined),
             tooltip: loc.t('ghost.submit'),
-            onPressed: _filteredItems.isEmpty
+            onPressed: !_filteredItems.any(_usable)
                 ? null
                 : () => openGhostSubmission(
                     context,
                     _effectiveAvatarId,
-                    _filteredItems.toList(),
+                    _filteredItems.where(_usable).toList(),
                   ),
           ),
           IconButton(
@@ -2776,7 +2897,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                           ? GalleryStorageUsage(
                               key: ObjectKey(usageVisit),
                               visit: usageVisit!,
-                              refresh: _storageRefresh,
                             )
                           : const SizedBox.shrink(),
                     ),
@@ -3455,7 +3575,20 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         },
       );
       if (media == null || !_currentLoad(generation)) continue;
+      // The upload-only picker over the landing editor does not load gallery
+      // tabs. Acquire the owner scope only for the immediate document crop.
+      if (_storage == null && widget._uploadAvatar != null) {
+        _storage = AvatarSectionSession.forCurrentOwner(
+          media.avatarId,
+        )?.galleryStorage;
+        await _storage?.watch(_storageChanged);
+        if (!_currentLoad(generation)) return;
+      }
       _rememberUpload(media);
+      if (!_usable(media)) {
+        await _storage?.refresh();
+        if (!_currentLoad(generation)) return;
+      }
       _isUploadingNotifier.value = false;
       await _reopenCrop(media);
       if (_currentLoad(generation)) _isUploadingNotifier.value = true;
@@ -3683,7 +3816,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               action: SnackBarAction(
                 label: loc.t('storage.plan'),
                 onPressed: () =>
-                    Navigator.of(context).pushNamed('/payment-overview'),
+                    Navigator.of(context).pushNamed('/subscription'),
               ),
             ),
           );
@@ -3792,7 +3925,106 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
   }
 
-  /// Responsive Media Card wie in avatar_details_screen
+  Future<void> _showFileStorage(AvatarMedia media) async {
+    final storage = _storage;
+    final file = storage?.status?.file(media);
+    if (storage == null ||
+        file == null ||
+        _fileStorageRoute != null ||
+        _downloadingPath != null ||
+        _isDeleteMode) {
+      return;
+    }
+    final generation = _loadGeneration;
+    bool current() =>
+        _currentLoad(generation) &&
+        identical(_storage, storage) &&
+        storage.status?.file(media)?.path == file.path &&
+        galleryStoragePath(media) == file.path &&
+        _items.any(
+          (row) => media.isSamePriceSource(row) && row.url == media.url,
+        );
+    if (!current()) return;
+    final route = DialogRoute<String>(
+      context: context,
+      builder: (context) => GalleryFileStorageDialog(
+        storage: storage,
+        file: file,
+        name: media.fileName,
+        canDelete: !_isProfileMedia(media),
+      ),
+    );
+    _fileStorageRoute = route;
+    final String? action;
+    try {
+      action = await Navigator.of(context, rootNavigator: true).push(route);
+    } finally {
+      if (identical(_fileStorageRoute, route)) _fileStorageRoute = null;
+    }
+    if (!mounted || action == null || !current() || _isDeleteMode) return;
+    if (action == 'delete') {
+      if (_isProfileMedia(media)) return;
+      _toggleDeleteSelection(media);
+      await _confirmDeleteSelected();
+      return;
+    }
+    final loc = context.read<LocalizationService>();
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      if (action == 'download') {
+        setState(() => _downloadingPath = file.path);
+        final ref = FirebaseStorage.instance.ref(file.path);
+        // A newly published row can reach the gallery before object accounting.
+        final size = file.bytes > 0
+            ? file.bytes
+            : (await ref.getMetadata()).size;
+        if (!current()) return;
+        if (size == null || size < 1) {
+          throw const FormatException('Empty gallery file');
+        }
+        final bytes = await ref.getData(size);
+        if (!current()) return;
+        if (bytes == null || bytes.isEmpty || bytes.length != size) {
+          throw const FormatException('Incomplete gallery file');
+        }
+        final name = _sanitizeName(media.fileName);
+        final extension = p.extension(file.path);
+        final path = await FilePicker.platform.saveFile(
+          fileName: extension.isEmpty ? name : p.setExtension(name, extension),
+          bytes: bytes,
+        );
+        if (path != null &&
+            !kIsWeb &&
+            current() &&
+            (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
+          await File(path).writeAsBytes(bytes);
+        }
+      } else {
+        final latest = storage.status?.file(media);
+        if (latest == null || latest.tier != file.tier) {
+          if (latest?.tier == action) return;
+          throw StateError('Storage changed');
+        }
+        await storage.assign(media, latest, action);
+      }
+    } catch (error) {
+      if (!_currentLoad(generation) || !identical(storage, _storage)) return;
+      final message = action == 'download'
+          ? loc.t('moments.downloadFailed')
+          : error is FirebaseFunctionsException &&
+                error.code == 'resource-exhausted'
+          ? loc.t('storage.full')
+          : loc.t('storage.assignmentError');
+      messenger.showSnackBar(buildErrorSnackBar(message));
+    } finally {
+      if (action == 'download' &&
+          _currentLoad(generation) &&
+          identical(storage, _storage)) {
+        setState(() => _downloadingPath = null);
+      }
+    }
+  }
+
   Widget _buildResponsiveMediaCard(
     AvatarMedia it,
     double cardWidth,
@@ -3803,6 +4035,62 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     ).map((link) => link.playlist).toSet().toList();
     final isInPlaylist = usedInPlaylists.isNotEmpty;
     final selected = _selectedMediaIds.contains(it.identity);
+    final storage = _storage;
+    final view = storage?.status;
+    final item = view?.file(it);
+    final path = galleryStoragePath(it);
+    final file = item?.path == path ? item : null;
+    final locked = file != null && view!.locked(file);
+    final managed = path.isNotEmpty || item != null;
+    final usable = _usable(it);
+    final retry = file == null && (storage?.failed == true || view != null);
+    final canOpen =
+        file != null &&
+        !_isDeleteMode &&
+        _downloadingPath == null &&
+        storage?.moving == null;
+    final VoidCallback? open = canOpen ? () => _showFileStorage(it) : null;
+
+    Widget withStorage(double width, double height, Widget Function() content) {
+      if (!managed && usable) return content();
+      return SizedBox(
+        key: ValueKey(it.identity),
+        width: width,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (usable)
+              content()
+            else
+              GalleryStoragePreview(
+                height: height,
+                name: it.fileName,
+                preview:
+                    it.type == AvatarMediaType.image ||
+                        it.type == AvatarMediaType.video
+                    ? _buildStaticPreview(it, compact: true)
+                    : null,
+                locked: locked,
+                selected: selected,
+                onOpen: _isDeleteMode ? () => _toggleDeleteSelection(it) : open,
+                onSelect: _isProfileMedia(it)
+                    ? null
+                    : () => _toggleDeleteSelection(it),
+              ),
+            GalleryStorageButton(
+              file: file,
+              locked: locked,
+              busy:
+                  file != null &&
+                  (file.path == storage?.moving ||
+                      file.path == _downloadingPath),
+              retry: retry,
+              onPressed: retry ? storage?.refresh : open,
+            ),
+          ],
+        ),
+      );
+    }
 
     // Berechne echte Dimensionen basierend auf Crop-Aspekt-Verhältnis
     // cardWidth ist die responsive Basis-Breite (120-180px)
@@ -3814,13 +4102,17 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           328.0; // 7 Buttons (40px) + 6 Abstände (8px)
 
       // KEIN GestureDetector mehr - alle Interaktionen sind in _buildAudioCard!
-      return _buildAudioCard(
-        it,
+      return withStorage(
         audioCardWidth,
-        null, // Auto-Height!
-        isInPlaylist,
-        usedInPlaylists,
-        selected,
+        150,
+        () => _buildAudioCard(
+          it,
+          audioCardWidth,
+          null, // Auto-Height!
+          isInPlaylist,
+          usedInPlaylists,
+          selected,
+        ),
       );
     }
 
@@ -3850,14 +4142,22 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       preview,
     );
     if (it.type == AvatarMediaType.document) {
-      return card(_buildStaticPreview(it));
+      return withStorage(
+        actualWidth,
+        actualHeight,
+        () => card(_buildStaticPreview(it)),
+      );
     }
     // Show the controls and the first decoded frame together, also on a disk-cache hit.
-    return SizedBox(
-      key: ValueKey((it.identity, it.url, it.thumbUrl)),
-      width: actualWidth,
-      height: actualHeight,
-      child: _buildStaticPreview(it, cardBuilder: card),
+    return withStorage(
+      actualWidth,
+      actualHeight,
+      () => SizedBox(
+        key: ValueKey((it.identity, it.url, it.thumbUrl)),
+        width: actualWidth,
+        height: actualHeight,
+        child: _buildStaticPreview(it, cardBuilder: card),
+      ),
     );
   }
 
@@ -4343,7 +4643,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               );
             },
       errorBuilder: (context, error, stack) {
-        final fallback = video
+        final fallback = video && _usable(media)
             ? _buildVideoPosterFallback(media)
             : const Center(
                 child: Icon(Icons.image_not_supported, color: Colors.white54),
@@ -4382,7 +4682,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   // Video Thumbnail Auswahl Dialog
   Future<void> _selectVideoThumbnail(AvatarMedia media) async {
-    if (media.type != AvatarMediaType.video || _isProfileMedia(media)) return;
+    if (media.type != AvatarMediaType.video ||
+        _isProfileMedia(media) ||
+        !_usable(media)) {
+      return;
+    }
     final generation = _loadGeneration;
     await showVideoThumbnailSelector(
       context: context,
@@ -4390,8 +4694,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       avatarId: _effectiveAvatarId,
       mediaId: media.documentId,
       fromGallery: true,
+      guard: (dialog) => _guardEditor(media, dialog),
+      canSave: () => _currentLoad(generation) && _usable(media),
       onComplete: (thumbUrl) {
-        if (!_currentLoad(generation)) return;
+        if (!_currentLoad(generation) || !_usable(media)) return;
         final index = _items.indexWhere(media.isSameItem);
         if (index < 0) return;
         final current = _items[index];
@@ -4420,140 +4726,149 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     bool pending = false;
     await showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(loc.t('gallery.usedInPlaylists')),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: ListView.builder(
-            shrinkWrap: true,
-            itemCount: playlists.length,
-            itemBuilder: (context, i) {
-              final pl = playlists[i];
-              return ListTile(
-                title: Text(pl.name),
-                trailing: IconButton(
-                  icon: const Icon(
-                    Icons.remove_circle_outline,
-                    color: Colors.redAccent,
-                  ),
-                  onPressed: () async {
-                    if (pending || !_currentLoad(generation)) return;
-                    pending = true;
-                    final nav = Navigator.of(ctx);
-                    final messenger = ScaffoldMessenger.of(context);
-                    final confirmed = await showDialog<bool>(
-                      context: context,
-                      builder: (ctx2) => AlertDialog(
-                        title: Text(
-                          ctx2.watch<LocalizationService>().t(
-                            'playlists.title',
+      builder: (ctx) => _guardEditor(
+        media,
+        AlertDialog(
+          title: Text(loc.t('gallery.usedInPlaylists')),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: playlists.length,
+              itemBuilder: (context, i) {
+                final pl = playlists[i];
+                return ListTile(
+                  title: Text(pl.name),
+                  trailing: IconButton(
+                    icon: const Icon(
+                      Icons.remove_circle_outline,
+                      color: Colors.redAccent,
+                    ),
+                    onPressed: () async {
+                      if (pending || !_currentLoad(generation)) return;
+                      pending = true;
+                      final nav = Navigator.of(ctx);
+                      final messenger = ScaffoldMessenger.of(context);
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx2) => AlertDialog(
+                          title: Text(
+                            ctx2.watch<LocalizationService>().t(
+                              'playlists.title',
+                            ),
                           ),
-                        ),
-                        content: Text(
-                          ctx2.watch<LocalizationService>().t(
-                            'playlists.removeMedia',
-                            params: {'name': pl.name},
+                          content: Text(
+                            ctx2.watch<LocalizationService>().t(
+                              'playlists.removeMedia',
+                              params: {'name': pl.name},
+                            ),
                           ),
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(ctx2, false),
-                            child: Text(
-                              ctx2.watch<LocalizationService>().t(
-                                'buttons.cancel',
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx2, false),
+                              child: Text(
+                                ctx2.watch<LocalizationService>().t(
+                                  'buttons.cancel',
+                                ),
                               ),
                             ),
-                          ),
-                          ElevatedButton(
-                            onPressed: () => Navigator.pop(ctx2, true),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.redAccent,
-                            ),
-                            child: Text(
-                              ctx2.watch<LocalizationService>().t(
-                                'avatars.details.removeTooltip',
+                            ElevatedButton(
+                              onPressed: () => Navigator.pop(ctx2, true),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: Colors.redAccent,
+                              ),
+                              child: Text(
+                                ctx2.watch<LocalizationService>().t(
+                                  'avatars.details.removeTooltip',
+                                ),
                               ),
                             ),
-                          ),
-                        ],
-                      ),
-                    );
-                    try {
-                      if (confirmed != true || !_currentLoad(generation))
-                        return;
-                      final links = _usesOf(
-                        media,
-                      ).where((link) => link.playlist.id == pl.id).toList();
-                      for (final link in links) {
-                        if (!_currentLoad(generation)) return;
-                        // Other tabs may still be unloaded. Disambiguate legacy
-                        // links against the actual media collections before removal.
-                        if (link.row['mediaDocumentId'] == null ||
-                            (link.row['type'] ?? link.row['mediaType']) ==
-                                null) {
-                          final candidates = await _mediaSvc.linkCandidates(
-                            media.avatarId,
-                            [link.row],
-                          );
-                          final target = PlaylistMediaLinks.resolve(
-                            candidates,
-                            link.row,
-                            link.row['id'] as String,
-                          );
-                          if (target?.isSameItem(media) != true) {
-                            throw StateError(
-                              'Playlist-Zuordnung ist nicht eindeutig.',
-                            );
-                          }
+                          ],
+                        ),
+                      );
+                      try {
+                        if (confirmed != true ||
+                            !_currentLoad(generation) ||
+                            !_usable(media)) {
+                          return;
                         }
-                        if (!_currentLoad(generation)) return;
-                        await _playlistSvc.changeAsset(
-                          media.avatarId,
-                          pl.id,
-                          link.row,
-                          remove: true,
-                          legacy: link.legacy,
-                        );
-                        if (!mounted || !_currentLoad(generation)) return;
-                        setState(
-                          () => _mediaToPlaylists[media.identity]?.remove(link),
-                        );
-                      }
-                      if (!mounted ||
-                          !_currentLoad(generation) ||
-                          !ctx.mounted) {
-                        return;
-                      }
-                      nav.pop();
-                      messenger.showSnackBar(
-                        buildSuccessSnackBar(
-                          loc.t('gallery.removedFromPlaylist'),
-                        ),
-                      );
-                    } catch (_) {
-                      if (!mounted || !_currentLoad(generation)) return;
-                      messenger.showSnackBar(
-                        buildErrorSnackBar(
-                          this.context.read<LocalizationService>().t(
-                            'avatars.details.deleteFailed',
+                        final links = _usesOf(
+                          media,
+                        ).where((link) => link.playlist.id == pl.id).toList();
+                        for (final link in links) {
+                          if (!_currentLoad(generation) || !_usable(media)) {
+                            return;
+                          }
+                          // Other tabs may still be unloaded. Disambiguate legacy
+                          // links against the actual media collections before removal.
+                          if (link.row['mediaDocumentId'] == null ||
+                              (link.row['type'] ?? link.row['mediaType']) ==
+                                  null) {
+                            final candidates = await _mediaSvc.linkCandidates(
+                              media.avatarId,
+                              [link.row],
+                            );
+                            final target = PlaylistMediaLinks.resolve(
+                              candidates,
+                              link.row,
+                              link.row['id'] as String,
+                            );
+                            if (target?.isSameItem(media) != true) {
+                              throw StateError(
+                                'Playlist-Zuordnung ist nicht eindeutig.',
+                              );
+                            }
+                          }
+                          if (!_currentLoad(generation)) return;
+                          await _playlistSvc.changeAsset(
+                            media.avatarId,
+                            pl.id,
+                            link.row,
+                            remove: true,
+                            legacy: link.legacy,
+                          );
+                          if (!mounted || !_currentLoad(generation)) return;
+                          setState(
+                            () =>
+                                _mediaToPlaylists[media.identity]?.remove(link),
+                          );
+                        }
+                        if (!mounted ||
+                            !_currentLoad(generation) ||
+                            !ctx.mounted) {
+                          return;
+                        }
+                        nav.pop();
+                        messenger.showSnackBar(
+                          buildSuccessSnackBar(
+                            loc.t('gallery.removedFromPlaylist'),
                           ),
-                        ),
-                      );
-                    } finally {
-                      pending = false;
-                    }
-                  },
-                ),
-              );
-            },
+                        );
+                      } catch (_) {
+                        if (!mounted || !_currentLoad(generation)) return;
+                        messenger.showSnackBar(
+                          buildErrorSnackBar(
+                            this.context.read<LocalizationService>().t(
+                              'avatars.details.deleteFailed',
+                            ),
+                          ),
+                        );
+                      } finally {
+                        pending = false;
+                      }
+                    },
+                  ),
+                );
+              },
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(loc.t('campaignShop.close')),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(loc.t('campaignShop.close')),
-          ),
-        ],
       ),
     );
   }
@@ -4727,6 +5042,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
     if (!_currentLoad(generation)) return;
     final deletedKeys = deleted.map((m) => m.identity).toSet();
+    if (deleted.any((row) => _storage?.status?.file(row) != null)) {
+      unawaited(_storage?.refresh());
+    }
     final playingDeleted = deleted.any(
       (m) =>
           m.type == AvatarMediaType.audio &&
@@ -5009,7 +5327,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 
   Future<void> _reopenCrop(AvatarMedia media) async {
-    if (_isProfileMedia(media) ||
+    if (!_usable(media) ||
+        _isProfileMedia(media) ||
         _cropPending ||
         media.avatarId != _effectiveAvatarId) {
       return;
@@ -5021,8 +5340,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         owner != null &&
         owner == _galleryUid &&
         avatarId == _effectiveAvatarId &&
+        _usable(media) &&
         _currentLoad(generation);
     if (!current()) return;
+    _cropMedia = media;
     _cropPending = true;
     final loc = context.read<LocalizationService>();
     try {
@@ -5412,8 +5733,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         unawaited(job.cancel());
         rethrow;
       }
-      if (!current()) return;
+      if (!_currentLoad(generation)) return;
       if (original != null) {
+        _storage?.fileChanged(media, original.fullPath);
         _galleryProfile = _readGallerySettings(
           avatarId,
           generation,
@@ -5421,7 +5743,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         );
       }
       await _loadTab(media.type, fresh: true);
-      if (!mounted || !current() || media.type == AvatarMediaType.document) {
+      if (!mounted ||
+          !_currentLoad(generation) ||
+          media.type == AvatarMediaType.document) {
         return;
       }
       ScaffoldMessenger.of(
@@ -5434,11 +5758,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         ).showSnackBar(buildErrorSnackBar(loc.t('avatars.details.saveFailed')));
       }
     } finally {
-      if (generation == _loadGeneration) _cropPending = false;
+      if (generation == _loadGeneration && identical(_cropMedia, media)) {
+        _cropMedia = null;
+        _cropPending = false;
+      }
     }
   }
 
   Future<void> _openViewer(AvatarMedia media) async {
+    if (!_usable(media)) return;
     // Audio: kein spezieller Viewer → Tags-Dialog
     if (media.type == AvatarMediaType.audio) {
       await _showTagsDialog(media);
@@ -5451,7 +5779,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
     // Filtere nur Medien der gleichen Kategorie
     final filteredMedia = _items.where((m) {
-      return m.type == mediaType && _isPortraitMedia(m) == isPortrait;
+      return m.type == mediaType &&
+          _isPortraitMedia(m) == isPortrait &&
+          _usable(m);
     }).toList();
 
     // Finde Index in gefilterter Liste
@@ -5493,11 +5823,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         buildPreview: _buildStaticPreview,
       ),
     );
+    _viewerMedia = filteredMedia;
     _viewerRoute = route;
     try {
       await Navigator.of(context, rootNavigator: true).push(route);
     } finally {
-      if (identical(_viewerRoute, route)) _viewerRoute = null;
+      if (identical(_viewerRoute, route)) {
+        _viewerMedia = const [];
+        _viewerRoute = null;
+      }
     }
   }
 
@@ -5540,6 +5874,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     final generation = _loadGeneration;
     if (!_currentLoad(generation) ||
         media.avatarId != _effectiveAvatarId ||
+        !_usable(media) ||
         _isProfileMedia(media) ||
         !_items.any(media.isSamePriceSource)) {
       return false;
@@ -5582,6 +5917,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         );
         if (rights == null || !_currentLoad(generation)) return false;
       }
+      if (!_usable(media)) return false;
       await _mediaSvc.savePrice(media, changes, rights: rights);
       final persisted = rights == null
           ? null
@@ -5631,6 +5967,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 
   Future<void> _openMediaPricingDialog(AvatarMedia media) async {
+    if (!_usable(media)) return;
     final generation = _loadGeneration;
     final draft = MediaPriceDraft();
     await showDialog<void>(
@@ -5642,6 +5979,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           final current = _items.where(media.isSamePriceSource).firstOrNull;
           if (!_currentLoad(generation) ||
               current == null ||
+              !_usable(current) ||
               _isProfileMedia(current)) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (ctx.mounted && ModalRoute.of(ctx)?.isCurrent == true) {
@@ -5885,6 +6223,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   /// Zeigt Dialog zum Anzeigen und Bearbeiten der Tags
   Future<void> _showTagsDialog(AvatarMedia media) async {
+    if (!_usable(media)) return;
     // Ursprüngliche Tags (falls vorhanden) oder intelligente Vorschläge
     final originalTags = media.tags ?? [];
     final smartTags = _generateSmartTags(media);
@@ -5910,10 +6249,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       barrierDismissible: false,
       builder: (ctx) {
         final loc = ctx.watch<LocalizationService>();
-        return StatefulBuilder(
+        final dialog = StatefulBuilder(
           builder: (context, setDialogState) {
             // Timer starten für kontinuierliche Updates (mit setDialogState)
-            if (media.type == AvatarMediaType.audio)
+            if (media.type == AvatarMediaType.audio) {
               updateTimer ??= Timer.periodic(
                 const Duration(milliseconds: 100),
                 (_) {
@@ -5922,6 +6261,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   }
                 },
               );
+            }
             final hasChanged = controller.text != initialText && !saving;
 
             return Align(
@@ -5993,6 +6333,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
                                           final generation = _loadGeneration;
                                           try {
+                                            if (!_usable(media)) {
+                                              throw StateError(
+                                                'Gallery changed',
+                                              );
+                                            }
                                             await _mediaSvc
                                                 .updateGalleryMetadata(
                                                   media,
@@ -6196,6 +6541,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             );
           },
         );
+        return _guardEditor(media, dialog);
       },
     );
 
@@ -6619,6 +6965,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       final updatedTags = <(String, String), List<String>>{};
       bool currentImage(AvatarMedia image) =>
           _currentLoad(generation) &&
+          _usable(image) &&
           _galleryUid != null &&
           identical(AvatarSectionSession.lookup(avatarId), visit) &&
           _items.any(
@@ -6632,6 +6979,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           .where(
             (item) =>
                 item.type == AvatarMediaType.image &&
+                _usable(item) &&
                 !_isProfileMedia(item) &&
                 (item.tags == null || item.tags!.isEmpty),
           )
@@ -7117,6 +7465,8 @@ class _VideoDialogState extends State<GalleryVideoDialog> {
 // Video Thumbnail Selector Dialog Widget
 Future<void> showVideoThumbnailSelector({
   required BuildContext context,
+  Widget Function(Widget)? guard,
+  bool Function()? canSave,
   required String videoUrl,
   String? previewUrl,
   web.ProfileClipPreview? previewCache,
@@ -7131,6 +7481,7 @@ Future<void> showVideoThumbnailSelector({
 }) async {
   assert((mediaId != null) != (resolveVideo != null));
   Future<void> save(Duration position) async {
+    if (canSave?.call() == false) return;
     final login = currentOwnerLogin();
     final video = await resolveVideo?.call();
     final id = video?.id ?? mediaId!;
@@ -7159,6 +7510,7 @@ Future<void> showVideoThumbnailSelector({
             'timeInSeconds': position.inMilliseconds / 1000,
           }),
         );
+    if (canSave?.call() == false) return;
     var response = await send();
     // The automatic thumbnail may have filled the previously empty field
     // during extraction. Retry only this conflict, never another selection.
@@ -7195,18 +7547,19 @@ Future<void> showVideoThumbnailSelector({
     onComplete(data['thumbUrl'] as String);
   }
 
+  final dialog = _VideoThumbnailSelectorDialog(
+    videoUrl: videoUrl,
+    previewUrl: previewUrl,
+    previewCache: previewCache,
+    onSave: save,
+    onSelected: onSelected,
+    initialPositionMs: initialPositionMs,
+    onPositionChanged: onPositionChanged,
+  );
   final position = await showDialog<Duration>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => _VideoThumbnailSelectorDialog(
-      videoUrl: videoUrl,
-      previewUrl: previewUrl,
-      previewCache: previewCache,
-      onSave: save,
-      onSelected: onSelected,
-      initialPositionMs: initialPositionMs,
-      onPositionChanged: onPositionChanged,
-    ),
+    builder: (_) => guard?.call(dialog) ?? dialog,
   );
   if (position != null) await save(position);
 }

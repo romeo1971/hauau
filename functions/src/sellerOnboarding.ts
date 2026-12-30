@@ -10,14 +10,14 @@ import {isDirectChargeAccount, sellerAccountStatus} from './directChargeAccount'
 const consentVersion = 'stripe-email-v1';
 const previousConsentVersion = 'stripe-country-email-v1';
 
-export function appOrigin(requested:unknown, host?:string, flow?:'mediaCheckout'|'sellerOnboarding') {
+export function appOrigin(requested:unknown, host?:string, flow?:'mediaCheckout'|'sellerOnboarding'|'storageSubscription') {
   const project = activeProjectId();
   const configured = new URL(process.env.APP_URL || 'https://'+project+'.web.app').origin;
   if (typeof requested !== 'string') return configured;
   let origin:URL;
   try {origin = new URL(requested);} catch {return configured;}
   if (origin.origin !== host) return configured;
-  if ((flow==='mediaCheckout'||flow==='sellerOnboarding') && project==='hauau-prod' &&
+  if ((flow==='mediaCheckout'||flow==='sellerOnboarding'||flow==='storageSubscription') && project==='hauau-prod' &&
       ['https://hauau.de','https://www.hauau.de'].includes(origin.origin)) return origin.origin;
   if ([configured,'https://'+project+'.web.app','https://'+project+'.firebaseapp.com'].includes(origin.origin)) return origin.origin;
   if (project==='hauau-dev' && ['localhost','127.0.0.1','[::1]'].includes(origin.hostname) && ['http:','https:'].includes(origin.protocol)) return origin.origin;

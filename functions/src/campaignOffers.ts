@@ -201,7 +201,7 @@ export async function inviteMore(uid:string,data:any){
 
 export async function currentItems(tx:FirebaseFirestore.Transaction,c:FirebaseFirestore.DocumentSnapshot, publicRelease=true,items:any[]=c.get('items'),checkSeller=false,displayPublished=false,
   publicLicenses?:Map<string,Awaited<ReturnType<typeof publicMusicOffer>>>) {
-  const offers=await Promise.all(items.map(i=>readMediaOffer(tx,i,displayPublished?'historical':'offer')));
+  const offers=await Promise.all(items.map(i=>readMediaOffer(tx,i,displayPublished?'published':'offer')));
   const available=offers.filter(o=>currentMediaCurrency(o.currency));
   if(offers.some((o,i)=>currentMediaCurrency(o.currency)&&(sourceVersion(o)!==items[i].version || o.avatar.get('deleting')))) throw problem('Selected media changed.');
   if(publicRelease && available.some(o=>!isLiveAvatar(o.avatar)))
@@ -263,7 +263,7 @@ export function summary(c:FirebaseFirestore.DocumentSnapshot) {
   const covered=(uid:string)=>!x.fundingHolds?.includes(mediaKey(['owner',c.id,uid]));
   const confirmed=x.positioned?seatsOf(c).filter(s=>s.state==='paid'&&covered(s.uid)).reduce((n,s)=>n+(s.positions?.length||0),0):
     x.confirmed.filter(covered).length;
-  return {id:c.id,page:x.page,items:x.items.map(({version,ownerId,...item}:any)=>item),status:x.status,
+  return {id:c.id,page:x.page,items:x.items.map(({version,ownerId,picture,...item}:any)=>item),status:x.status,
     paid:x.paid,ownerBudget:x.ownerBudget,ownerFee:x.ownerFee,net:x.net,deadline:x.deadline,start:x.start,end:x.end,
     creative:x.creative,metaBudget:x.metaBudget,tiktokBudget:x.tiktokBudget,...(x.facebookBudget!=null&&{facebookBudget:x.facebookBudget,instagramBudget:x.instagramBudget}),confirmed,...(x.fundingHolds?.length&&{fundingReview:true}),...(x.positioned&&{positioned:true}),
     ...(isRound(c)&&{seatLimit:x.seatLimit,genre:x.genre,invitedCount:x.owners.length})};

@@ -9,10 +9,19 @@ const digest = (value) => (0, node_crypto_1.createHash)('sha256').update(JSON.st
 const legacyId = (index, namespace, id) => 'knowledge-' + digest([index, namespace, id]);
 // Called under the avatar deletion lock before the source and import ledgers
 // disappear. FAQ vectors have their own namespace, outside user_avatar.
-async function removeKnowledge(root, uid, pc, inventory, recorded) {
+async function removeKnowledge(root, uid, pc, inventory, recorded, personalErasure = false) {
     var _a, _b;
     const prepared = 'prepared/v1/' + root.id, personal = uid + '_' + root.id;
     const targets = new Set();
+    // An earlier avatar deletion may have already dropped the import ledger.
+    // The account job verified ownership (or the permanent deletion receipt).
+    // Address the exact two namespaces in the configured knowledge index,
+    // without enumerating other avatars or relying on stale namespace counts.
+    const active = process.env.PINECONE_INDEX || 'avatars-index';
+    if (personalErasure && inventory.has(active)) {
+        targets.add(active);
+        recorded.add(active);
+    }
     const markers = await root.collection('imports').select('namespace', 'indexes').get();
     for (const marker of markers.docs) {
         if (marker.id.startsWith('vector-')) {

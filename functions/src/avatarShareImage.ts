@@ -7,6 +7,7 @@ import {avatarImageObject} from './mediaMaintenance';
 import {mediaKey} from './mediaPricing';
 import {projectPublicAvatar} from './publicAvatarDirectory';
 import {activeAccountOwners} from './stripeAccountOwner';
+import {profileForViewer} from './profileStorageTier';
 
 type Doc = FirebaseFirestore.DocumentSnapshot;
 type Tx = FirebaseFirestore.Transaction;
@@ -15,9 +16,9 @@ const maxBytes = 300_000;
 
 // Only the explicitly published profile picture, including the directory's
 // first-photo fallback. Never fetch a client-supplied URL over HTTP.
-function hero(avatar: Doc) {
+function hero(avatar: Doc, data=avatar.data()) {
   if (!isLiveAvatar(avatar) || avatar.ref.parent.path !== 'avatars') return null;
-  const url = projectPublicAvatar(avatar.id, avatar.data())?.avatarImageUrl;
+  const url = projectPublicAvatar(avatar.id, data)?.avatarImageUrl;
   if (!url) return null;
   const owner = avatar.get('userId') as string;
   const bucket = admin.storage().bucket();
@@ -37,7 +38,7 @@ function missing(error: unknown) {
 }
 
 async function source(avatar: Doc) {
-  const photo = hero(avatar);
+  const photo = hero(avatar,await profileForViewer(avatar));
   if (!photo) return null;
   try {
     const [meta] = await photo.bucket.file(photo.path).getMetadata();
@@ -58,7 +59,7 @@ async function source(avatar: Doc) {
 type Source = NonNullable<Awaited<ReturnType<typeof source>>>;
 async function allowed(tx: Tx, avatar: Doc, photo: Source) {
   const latest = await tx.get(avatar.ref);
-  return hero(latest)?.key === photo.key &&
+  return hero(latest,await profileForViewer(latest,tx))?.key === photo.key &&
     (await activeAccountOwners(avatar.ref.firestore,[photo.owner],tx)).has(photo.owner);
 }
 

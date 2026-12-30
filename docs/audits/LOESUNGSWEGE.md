@@ -8,6 +8,14 @@ Nach erfolgreicher Abnahme rekonstruiert der Lösungspartner den Weg gemeinsam m
 
 ## Abgenommene Aufgaben
 
+### HOME bei blockierter Kopf- und Seitenleiste im Video · 30. Dezember 2026
+
+Bei laufendem Video den tatsächlichen Klickempfänger prüfen. Wenn der Tonschalter die ganze Karte belegt, seine Flutter-Semantik abgrenzen und die Größe mit der sichtbaren Schaltfläche vergleichen. Anschließend die betroffenen Ziele und Rückwege mit aktivierter Barrierefreiheit prüfen. [Messwerte und lokale Abnahme](2026-12-11_avatar_waechter.md#home-klickflächen-am-30122026)
+
+### Tarifauswahl ohne Zahlungsdialog · 30. Dezember 2026
+
+Die drei Kacheln ändern nur die lokale Auswahl. Mit einem früheren offenen Checkout einsteigen, die Auswahl mehrfach wechseln und über das Menü zurückkehren. Die Karte muss wieder den aktuellen Tarif zeigen. Den Abbruch einer bestimmten Stripe-Sitzung und die Kündigung eines laufenden Abos getrennt prüfen. [Lokale Abnahme und Grenzen der Stripe-Simulation](2026-12-27_hauau_stripe.md#lokale-tarifauswahl-am-30122026)
+
 ### HOME bei abklingenden Scrollimpulsen · 23. Dezember 2026
 
 Im angemeldeten Codex-Tab abklingende und getrennte Impulse über die Übergabe an Flutter hinweg sowie beide Richtungen prüfen. Die damalige Prüfung betraf den Nachlauf. Bei zufälliger Reihenfolge zählen die sichtbare Startkarte, die Erreichbarkeit aller freigegebenen Karten und der Rückweg in umgekehrter Reihenfolge. Eine bestimmte zweite Karte ist nicht vorgegeben. [Geprüfte Folgen und Grenzen](2026-12-18_hauau_nachpruefung.md#home-im-codex-tab-mit-abklingenden-scrollimpulsen)

@@ -51,16 +51,22 @@ const campaignOffers_1 = require("./campaignOffers");
 const mediaPricing_1 = require("./mediaPricing");
 const mediaOfferPreview_1 = require("./mediaOfferPreview");
 const mediaMoment_1 = require("./mediaMoment");
+const profileStorageTier_1 = require("./profileStorageTier");
 const exec = (0, node_util_1.promisify)(node_child_process_1.execFile);
 const width = 720, height = 1280;
 const escapeText = (value) => value.replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
 const shorten = (value, length) => Array.from(value).length <= length ? value : Array.from(value).slice(0, length - 1).join('') + '…';
 async function ownedCover(offer, item) {
-    var _a;
+    var _a, _b;
     const bucket = admin.storage().bucket();
     for (const url of [offer.thumbUrl, item.picture]) {
         if (!url || url === offer.mediaUrl)
             continue;
+        if (url === item.picture) {
+            const current = await (0, profileStorageTier_1.profileForViewer)(offer.avatar);
+            if (url !== (current.avatarImageUrl || ((_a = current.imageUrls) === null || _a === void 0 ? void 0 : _a[0])))
+                continue;
+        }
         const path = (0, mediaMoment_1.sourcePath)(offer, url);
         if (!path || path === (0, mediaMoment_1.sourcePath)(offer, offer.mediaUrl))
             continue;
@@ -74,7 +80,7 @@ async function ownedCover(offer, item) {
                 continue;
             throw error;
         }
-        if (meta.generation && ((_a = meta.contentType) === null || _a === void 0 ? void 0 : _a.startsWith('image/')) && Number(meta.size) <= 12 * 1024 * 1024)
+        if (meta.generation && ((_b = meta.contentType) === null || _b === void 0 ? void 0 : _b.startsWith('image/')) && Number(meta.size) <= 12 * 1024 * 1024)
             return bucket.file(path, { generation: meta.generation });
     }
     return undefined;

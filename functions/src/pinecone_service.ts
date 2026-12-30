@@ -441,7 +441,7 @@ export class PineconeService {
   // Personal imports use the UID itself as their namespace. Scope by both
   // namespace and verified metadata, never by a prefix or the default index.
   async deleteAccountImports(uid:string, recorded:string[]=[]):Promise<void> {
-    if(!uid)throw Error('Missing document owner');
+    if(!uid || uid==='global')throw Error('Invalid personal document owner');
     const inventory=await this.indexNames();
     const required=new Set(recorded);
     for(const name of new Set([...required,...inventory])){

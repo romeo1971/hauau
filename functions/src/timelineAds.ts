@@ -13,10 +13,12 @@ import {sourcePath} from './mediaMoment';
 import {permitsMusicSample} from './mediaMusicLicense';
 import {debitWallet,postSellerFunds} from './marketWallet';
 import {walletChanges} from './centWallet';
+import {refundWalletAction} from './accountPrivacy';
 import {zeroGhostAmounts} from './ghostWallet';
 import {publicSeller} from './sellerDisclosure';
 import {separatePreviewUrl,timelineCoverImages} from './mediaTimeline';
 import {projectPublicAvatar} from './publicAvatarDirectory';
+import {profileForViewer} from './profileStorageTier';
 import {runMediaTransaction} from './mediaPricing';
 import {accountDeletionPending,activeAccountOwners} from './stripeAccountOwner';
 import {purchaseContract,confirmedOrderAddress,queueTimelineBookingConfirmation} from './purchaseConfirmation';
@@ -73,7 +75,7 @@ async function track(tx:Tx,page:Doc,slot:number,owner:string,withArtwork=false){
   const thumb = separatePreviewUrl(row.thumbnail || offer.thumbUrl, offer.mediaUrl);
   const artwork = withArtwork ? await tx.get(offer.avatar.ref.collection('audios').doc(offer.documentId)) : null;
   const occurrence = {documentId:offer.documentId, campaignId:page.id, avatarName:row.owner, sellerKey:mediaKey(['storefront',owner]),
-    ...(artwork && {avatarHeroImageUrl:projectPublicAvatar(offer.avatarId,offer.avatar.data())?.avatarImageUrl ?? null}),
+    ...(artwork && {avatarHeroImageUrl:projectPublicAvatar(offer.avatarId,await profileForViewer(offer.avatar,tx))?.avatarImageUrl ?? null}),
     sellerReady:offer.cents===0 || !!seller, sellerDisclosure:seller??null, musicTdmReserved:offer.musicRights.kind==='gemaFull',
     media:{id:offer.mediaId, avatarId:offer.avatarId, type:'audio', originalFileName:offer.mediaName,explicitContent:offer.explicitContent===true,
       ...(artwork && {coverImages:timelineCoverImages(artwork.get('coverImages'),offer.mediaUrl,true)}),
@@ -245,17 +247,31 @@ async function manage(uid:string,data:any,orderEmail?:string){
   });
 }
 // Return exactly the unused part, including its original withdrawal rights.
-async function close(tx:Tx,ad:Doc,state:string){
+async function close(tx:Tx,ad:Doc,state:string,scheduled=false){
   if (ad.get('packageSize') === impressions) {
     tx.update(ad.ref,{state,serving:del(),stoppedAt:Date.now()});
     return;
   }
   const amount=(ad.get('reserved')??0)-(ad.get('spent')??0)-(ad.get('returned')??0);
   if(amount>0){
-    const user=db().collection('users').doc(ad.get('owner')),profile=(await tx.get(user)).data();
-    if(!profile)throw problem('Guthabenkonto fehlt.');
-    const earned=Math.min(amount,ad.get('reservedEarned')??0),funds=postSellerFunds(profile,earned);
-    tx.update(user,{...funds.changes,...walletChanges(profile,{credits:amount-earned+funds.walletDelta,creditsSpent:-amount})});
+    const user=db().collection('users').doc(ad.get('owner')),wallet=await tx.get(user);
+    const profile=wallet.data();
+    if(!profile){
+      if(scheduled)return;
+      throw problem('Guthabenkonto fehlt.');
+    }
+    const earned=Math.min(amount,ad.get('reservedEarned')??0);
+    const action=await refundWalletAction(tx,wallet,ad,earned);
+    if(action==='hold'){
+      if(scheduled)return;
+      throw deny();
+    }
+    const funds=postSellerFunds(profile,earned);
+    const changes={...funds.changes,...walletChanges(profile,{credits:amount-earned+funds.walletDelta,creditsSpent:-amount})};
+    // Commit the refund receipt and final wallet removal together. Returning
+    // earned funds can create a withdrawable balance even on a zero wallet.
+    if(action==='remove')tx.delete(user);
+    else tx.update(user,changes);
     tx.create(user.collection('transactions').doc('timeline_ad_return_'+ad.id),{userId:user.id,campaignId:ad.id,
       type:'wallet_adjustment',action:'timeline_ad_return',credits:amount-earned+funds.walletDelta,returnedCents:amount,creditUnit:'cent',status:'completed',createdAt:stamp()});
   }
@@ -593,16 +609,21 @@ export const timelineAdAction=onCall({region:'us-central1'},async req=>{
   }
 });
 export const closeTimelineAds=onSchedule({region:'us-central1',schedule:'every 15 minutes',timeZone:'UTC'},async()=>{
+  // Leave ownership conflicts due for a later run. A page of held refunds
+  // must not prevent the next owner from receiving their settlement.
+  const query=ads().where('closeAt','<=',Date.now()).orderBy('closeAt').limit(40);
+  let page=query;
   for(;;){
-    const due=await ads().where('closeAt','<=',Date.now()).limit(40).get();
+    const due=await page.get();
     if(due.empty)return;
-    await Promise.all(due.docs.map(row=>db().runTransaction(async tx=>{
+    await Promise.all(due.docs.map(row=>runMediaTransaction(db(),async tx=>{
       const ad=await tx.get(row.ref);
       if(typeof ad.get('closeAt')!=='number'||ad.get('closeAt')>Date.now())return;
       if(ad.get('packageSize')===impressions){tx.update(ad.ref,{closeAt:del()});return;}
-      await close(tx,ad,ad.get('state')==='exhausted'?'exhausted':'ended');
+      await close(tx,ad,ad.get('state')==='exhausted'?'exhausted':'ended',true);
     })));
     if(due.size<40)return;
+    page=query.startAfter(due.docs[due.size-1]);
   }
 });
 

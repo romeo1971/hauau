@@ -168,18 +168,47 @@ test('credit coverage rechecks bundle funds after staging and cleans every decli
   assert.equal((await seller.collection('sales').get()).size,1);
 });
 
+test('Premium can end while the server stages a credit original, a signed cart or a bundle',async t=>{
+  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+  const data=await setup(),offer=await smallOffer(data,1,100),stripe=localMediaStripe();
+  const term=db.doc('ownerStorage/'+data.seller.id);
+  await data.avatar.collection('images').doc(offer.documentId).update({storageTier:'premium',storageTierOwner:data.seller.id});
+  const media=require('../lib/mediaMoment'),stage=media.stageCheckoutOriginal;
+  t.mock.method(media,'stageCheckoutOriginal',async(...args)=>{
+    const saved=await stage(...args);
+    await term.update({paidUntil:Date.now()-1});
+    return saved;
+  });
+  for(const path of ['single','cart','bundle']){
+    const buyer=await fundedBuyer(),next=await fundedBuyer();
+    const request=path==='bundle'?{...data.quote,method:'credits',expectedTotal:190}:
+      {action:'startAvatarCart',method:'credits',items:[offer],requestId:randomUUID(),expectedTotal:100};
+    const buy=uid=>path==='single'?buyMediaWithCredits(uid,offer,stripe.client):startCampaignCart(uid,request,stripe.client);
+    await term.set({plan:'month',paidUntil:Date.now()+86400000});
+    assert.equal((await buy(buyer.id)).ok,true);
+    assert.equal((await buy(buyer.id)).ok,true);
+    assert.equal((await buyer.get()).get('credits'),500-request.expectedTotal);
+    assert.equal((await buyer.collection('moments').get()).size,path==='bundle'?data.items.length:1);
+    await assert.rejects(buy(next.id),err=>path==='bundle'?err.code==='failed-precondition':err.details?.reason==='gallery_media_unavailable');
+    assert.equal((await next.get()).get('credits'),500);
+  }
+});
+
 test('a late cart charge wins before a credit purchase even after losing its session binding',async t=>{
   t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
-  const {avatar,items,quote}=await setup(),stripe=localMediaStripe();
+  const {avatar,items,quote,seller}=await setup(),stripe=localMediaStripe();
   const item=items[1],origin='http://127.0.0.1:19471';
-  await avatar.collection('images').doc(item.documentId).update({price:3,currency:'eur'});
+  const term=db.doc('ownerStorage/'+seller.id);
+  await avatar.collection('images').doc(item.documentId).update({price:3,currency:'eur',storageTier:'premium',storageTierOwner:seller.id});
   const offer={...item,playlistId:'public',itemId:item.documentId,amount:300,currency:'eur',expectedCredits:300,
     sellerRevision:quote.sellerRevision,deliveryConsent:quote.deliveryConsent};
   for(const unbound of [false,true]){
     const buyer=db.collection('users').doc();
     await buyer.set({walletVersion:2,credits:500});
     const start={action:'startAvatarCart',method:'stripe',requestId:randomUUID(),items:[offer],expectedTotal:300,origin};
+    await term.set({plan:'month',paidUntil:Date.now()+86400000});
     const checkout=await startCampaignCart(buyer.id,start,stripe.client,'local',origin);
+    await term.update({paidUntil:Date.now()-1});
     const ref=db.doc('campaignMediaOrders/'+checkout.order);
     await ref.update({expires:Math.floor(Date.now()/1000),...(unbound&&{session:admin.firestore.FieldValue.delete()})});
     const credit=()=>buyMediaWithCredits(buyer.id,{...offer,price:3},stripe.client);
@@ -513,10 +542,17 @@ test('a guest buys a bundle with a separate track and claims all files with the 
   const extra={...individual,mediaId:extraId,documentId:extraId,itemId:extraId,amount:200,
     sellerRevision:quote.sellerRevision,deliveryConsent:quote.deliveryConsent};
   await declareFixtureMusicRights({...extra,expectedUrl:'gs://'+bucket.name+'/'+original.name,sellerId:seller.id},{kind:'direct',territories:['WORLD']});
+  const term=db.doc('ownerStorage/'+seller.id);
+  await avatar.collection('audios').doc(extraId).update({storageTier:'premium',storageTierOwner:seller.id});
+  await assert.rejects(start([extra],200),err=>err.details?.reason==='gallery_media_unavailable');
+  assert.equal(stripe.sessions.size,0);
+  await term.set({plan:'month',paidUntil:Date.now()+86400000});
   let invoice;
   const realCreate=stripe.adapter.checkout.sessions.create;
   t.mock.method(stripe.adapter.checkout.sessions,'create',async(params,options)=>{invoice=params.line_items;return realCreate(params,options);});
   const id=randomUUID(),order=await start([quote,extra],549,id);
+  await term.update({paidUntil:Date.now()-1});
+  await assert.rejects(start([extra],200),err=>err.details?.reason==='gallery_media_unavailable');
   assert.deepEqual(await start([quote,extra],549,id),order);
   assert.deepEqual(invoice.map(i=>[i.price_data.product_data.name,i.price_data.unit_amount]).sort(),[['Album',349],['Extra song',200]]);
   t.mock.method(admin.auth(),'getUserByEmail',async()=>{throw Object.assign(Error('guest'),{code:'auth/user-not-found'});});
@@ -527,6 +563,15 @@ test('a guest buys a bundle with a separate track and claims all files with the 
   await buyer.set({credits:0});
   const owned=await claimCart(buyer.id,order.order,'demo@example.invalid');
   assert.equal(owned.items.length,6);assert.equal((await buyer.collection('moments').get()).size,6);
+  const lines=(await db.doc('campaignMediaOrders/'+order.order).get()).get('lines');
+  const file={order:order.order,index:lines.findIndex(line=>line.documentId===extraId)};
+  // A buyer can wait two days. The short download window starts on request.
+  const twoDaysLater=Date.now()+2*86400000;
+  const clock=t.mock.method(Date,'now',()=>twoDaysLater);
+  const {attempt}=await campaignFile(buyer.id,{...file,action:'begin'});
+  const chunk=await campaignFile(buyer.id,{...file,action:'chunk',attempt,offset:0});
+  clock.mock.restore();
+  assert.equal(Buffer.from(chunk.bytes,'base64').toString(),'extra track');
   await bundle.update({price:0,revision:2});
   const freeBuyer=db.collection('users').doc();await freeBuyer.set({});
   const free=await startCampaignCart(freeBuyer.id,{...quote,avatarId:avatar.id,revision:2,requestId:randomUUID(),method:'credits',amount:0,expectedTotal:0,expectedCredits:0},()=>{throw Error('Unexpected Stripe call');});

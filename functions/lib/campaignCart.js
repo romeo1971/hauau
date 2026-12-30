@@ -508,7 +508,7 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
                     const member = line.bundle, input = inputs[member.inputIndex];
                     let current = verifiedBundles.get(member.inputIndex);
                     if (!current) {
-                        current = await (0, avatarBundleOffers_1.readAvatarBundle)(tx, await tx.get(db().collection('avatars').doc(line.avatarId).collection('bundles').doc(member.id)));
+                        current = await (0, avatarBundleOffers_1.readAvatarBundle)(tx, await tx.get(db().collection('avatars').doc(line.avatarId).collection('bundles').doc(member.id)), undefined, 'reserved');
                         if (await (0, mediaBuyerAccess_1.ownsBundle)(tx, await tx.get((0, avatarBundleOffers_1.bundleReceipt)(uid, line.avatarId, member.id, member.revision))))
                             throw fail('Dieses Bundle gehört dir bereits.');
                         if (current.revision !== member.revision)
@@ -528,11 +528,13 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
                     await (0, mediaMusicLicense_1.quoteMusicLicense)(tx, [file], { buyerId: uid, grossCents: line.unit, currency: 'eur', method, bundle: true });
                     continue;
                 }
-                const offer = await (0, mediaPricing_1.readMediaOffer)(tx, line), input = inputs[(_a = line.inputIndex) !== null && _a !== void 0 ? _a : i];
+                // The signed order above reserved this version before staging.
+                // Recheck price, publication and rights even if Premium has since ended.
+                const offer = await (0, mediaPricing_1.readMediaOffer)(tx, line, 'reserved'), input = inputs[(_a = line.inputIndex) !== null && _a !== void 0 ? _a : i];
                 (0, mediaPricing_1.requireSingleOffer)(offer);
                 await (0, mediaMusicLicense_1.quoteMusicLicense)(tx, [offer], { buyerId: uid, grossCents: line.unit, currency: 'eur', method, bundle: false });
                 const accessible = state.campaign || line.campaignSource ? await (0, campaignOffers_1.campaignAccess)(tx, state.campaign || line.campaignSource, offer, undefined, line.position) :
-                    (await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, input, offer)).length > 0;
+                    (await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, input, offer, undefined, 'reserved')).length > 0;
                 if ((0, campaignSeats_1.sourceVersion)(offer) !== (0, campaignSeats_1.sourceVersion)(line) || !accessible)
                     throw fail('Angebot geändert.');
                 (0, mediaPricing_1.checkMediaQuote)(offer, line.cents, line.currency);
@@ -973,8 +975,11 @@ async function settleCampaignCart(session, stripe, prepareInvoices = true, accou
             tx.update(ref, { state: 'review', session: session.id, intent, reason: 'music_review', refundStatus: 'pending' });
             return true;
         }
-        const receipts = buyerId ? await Promise.all(c.lines.map(line => receiptFor(tx, buyerId, line))) : [];
-        const buyer = buyerId ? await tx.get(userRef(buyerId)) : null;
+        // A verified guest email may have resolved to an account since erased.
+        // Keep the paid order claimable without recreating that user's library.
+        const recipient = buyerId && !(await tx.get(db().collection('accountErasures').doc(buyerId))).exists ? buyerId : null;
+        const receipts = recipient ? await Promise.all(c.lines.map(line => receiptFor(tx, recipient, line))) : [];
+        const buyer = recipient ? await tx.get(userRef(recipient)) : null;
         if (buyerId && c.lines.some(line => line.sellerId === buyerId && line.unit > 0)) {
             tx.update(ref, { state: 'review', session: session.id, intent, reason: 'seller_purchase' });
             return false;
@@ -1009,8 +1014,8 @@ async function settleCampaignCart(session, stripe, prepareInvoices = true, accou
         const parts = [];
         const transfers = new Map();
         for (const [i, l] of c.lines.entries()) {
-            if (buyerId)
-                grant(tx, ref, { ...c, session: session.id, intent, paidAt: charge.created * 1000 }, buyerId, i, receipts[i], buyer === null || buyer === void 0 ? void 0 : buyer.data());
+            if (recipient)
+                grant(tx, ref, { ...c, session: session.id, intent, paidAt: charge.created * 1000 }, recipient, i, receipts[i], buyer === null || buyer === void 0 ? void 0 : buyer.data());
             if (!l.unit)
                 continue;
             const id = key + '_' + i, seller = sellers.find(s => s.id === l.sellerId);
@@ -1027,7 +1032,7 @@ async function settleCampaignCart(session, stripe, prepareInvoices = true, accou
                 throw Error('Missing direct fee line');
             if (c.connectSettlementVersion === 1 && !l.issuer)
                 throw Error('Missing frozen Connect destination');
-            (0, marketWallet_1.bookMediaSale)(tx, seller, { id, buyerId: buyerId || 'guest_' + key, avatarId: l.avatarId, mediaId: (_g = (_f = l.bundle) === null || _f === void 0 ? void 0 : _f.id) !== null && _g !== void 0 ? _g : l.mediaId, mediaName: (_j = (_h = l.bundle) === null || _h === void 0 ? void 0 : _h.title) !== null && _j !== void 0 ? _j : l.mediaName,
+            (0, marketWallet_1.bookMediaSale)(tx, seller, { id, buyerId: recipient || 'guest_' + key, avatarId: l.avatarId, mediaId: (_g = (_f = l.bundle) === null || _f === void 0 ? void 0 : _f.id) !== null && _g !== void 0 ? _g : l.mediaId, mediaName: (_j = (_h = l.bundle) === null || _h === void 0 ? void 0 : _h.title) !== null && _j !== void 0 ? _j : l.mediaName,
                 position: l.position, gross: (_k = direct === null || direct === void 0 ? void 0 : direct.grossCents) !== null && _k !== void 0 ? _k : gross[i], minimumFeeCents: (_l = c.minimumFeeCents) !== null && _l !== void 0 ? _l : 0, commissionBps: c.commissionBps, stripeFee: (_m = direct === null || direct === void 0 ? void 0 : direct.stripeFeeCents) !== null && _m !== void 0 ? _m : fees[i], method: 'stripe', ...(direct && { directFee: direct }),
                 destination: c.connectSettlementVersion === 1 ? l.issuer : undefined, chargeAmountMinor: l.unit, liveMode: session.livemode,
                 sellerCartFee, payout, musicLicense: account || c.platformPrice ? musicQuotes[String(i)] : musicLicense, chargeCurrency: charge.currency, exchangeRate: (_o = bal.exchange_rate) !== null && _o !== void 0 ? _o : null,
@@ -1058,7 +1063,7 @@ async function settleCampaignCart(session, stripe, prepareInvoices = true, accou
             ...(account && { stripeAccount: account, payoutMethod: 'stripe_direct' }), ...(c.connectSettlementVersion && { connectSettlementVersion: c.connectSettlementVersion }), ...(c.processingCents && { processingCents: c.processingCents, actualStripeFeeCents: bal.fee }) });
         (0, purchaseConfirmation_1.queueCartConfirmation)(tx, ref, c, charge.created * 1000, (_p = session.customer_details) === null || _p === void 0 ? void 0 : _p.email);
         tx.update(ref, { state: 'paid', session: session.id, intent, paidAt: charge.created * 1000,
-            ...(musicIndex >= 0 && ((_r = (_q = session.customer_details) === null || _q === void 0 ? void 0 : _q.address) === null || _r === void 0 ? void 0 : _r.country) && { licenseCountry: session.customer_details.address.country }), ...(buyerId && { claimedBy: buyerId }), ...(((_s = session.customer_details) === null || _s === void 0 ? void 0 : _s.email) && { emailKey: mailHash(session.customer_details.email) }) });
+            ...(musicIndex >= 0 && ((_r = (_q = session.customer_details) === null || _q === void 0 ? void 0 : _q.address) === null || _r === void 0 ? void 0 : _r.country) && { licenseCountry: session.customer_details.address.country }), ...(recipient && { claimedBy: recipient }), ...(((_s = session.customer_details) === null || _s === void 0 ? void 0 : _s.email) && { emailKey: mailHash(session.customer_details.email) }) });
         return false;
     });
     if (requiresRefund)

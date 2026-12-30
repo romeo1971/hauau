@@ -3,14 +3,16 @@ import {isLiveAvatar, privateChatDeadlines} from './avatarPublication';
 import {guestGalleryCandidate, guestGalleryName, memberRef, allowsPasswordlessAvatarAccess, privateNames} from './avatarAccess';
 import { liveVoiceChat } from './chatCapabilities';
 import {activeAccountOwners} from './stripeAccountOwner';
+import {deliverySettings,embedMedia} from './mediaDelivery';
 import {heroPosters} from './heroPoster';
+import {profileForViewer,syncProfileStorage} from './profileStorageTier';
 import * as admin from 'firebase-admin';
 import {FieldPath, FieldValue} from 'firebase-admin/firestore';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 
 const region = 'us-central1';
-const displayFields = ['publicationEpoch','ghostGallery','publishedCircleCount','userId','deleting','isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
+const displayFields = ['storagePremiumUrls','storageProfileRevision','publicationEpoch','ghostGallery','publishedCircleCount','userId','deleting','isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
   'nickname', 'nicknamePublic', 'role', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline', 'training.heroVideoUrl'];
 
 /** This is the complete public schema, including for avatars created before the projection existed. */
@@ -108,14 +110,21 @@ async function withVideoPosters<T extends {id:string; feedVideoUrl?:string}>(
 
 async function visibleProfiles(docs:FirebaseFirestore.DocumentSnapshot[], includeHeroDurations = false, includeFeedVideo = false) {
   const deadlines = await privateChatDeadlines(docs);
-  return docs.flatMap(doc => {
-    if (!isLiveAvatar(doc)) return [];
-    const profile = projectPublicAvatar(doc.id, doc.data(), includeHeroDurations);
-    const privateChatForMs = Math.max(0, (deadlines.get(doc.get('userId')) ?? 0) - Date.now());
-    return profile ? [{...profile, privateChatForMs, ...(includeFeedVideo && mediaVersion(doc)),
-      ...(includeFeedVideo && profile.hasFeedVideo && {feedVideoUrl: doc.get('training.heroVideoUrl')}),
-    }] : [];
-  });
+  return Promise.all(docs.filter(isLiveAvatar).map(async doc => {
+    const deadline=deadlines.get(doc.get('userId'))??0;
+    const data=await profileForViewer(doc,undefined,deadline);
+    const profile = projectPublicAvatar(doc.id, data, includeHeroDurations)!;
+    const privateChatForMs = Math.max(0, deadline - Date.now());
+    return {...profile, privateChatForMs, ...(includeFeedVideo && mediaVersion(doc)),
+      ...(includeFeedVideo && profile.hasFeedVideo && {feedVideoUrl: data.training.heroVideoUrl}),
+    };
+  }));
+}
+
+async function discoveryProfile(doc:FirebaseFirestore.DocumentSnapshot,tx?:FirebaseFirestore.Transaction){
+  const data=await profileForViewer(doc,tx);
+  const row={...projectPublicAvatar(doc.id,data,true)!, ...mediaVersion(doc)};
+  return row.hasFeedVideo ? {...row,feedVideoUrl:data.training.heroVideoUrl} : row;
 }
 
 function searchableName(profile: Profile) {
@@ -247,6 +256,10 @@ export async function favoriteLabels(db: FirebaseFirestore.Firestore, uid: strin
 
 export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
   const {id, slug, after, playback, feedVideo, search, discoverFrom} = data ?? {};
+  const embed = data?.embed === true;
+  if (embed && (!validKey(id) || Object.keys(data).length !== 2)) {
+    throw new HttpsError('invalid-argument', 'One avatar is required for embedding.');
+  }
   const uid = auth?.token?.firebase?.sign_in_provider === 'anonymous' ? undefined : auth?.uid;
   if (data?.checkpointIds !== undefined) {
     const ids = data.checkpointIds;
@@ -261,10 +274,7 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
       const stamp = changes.get('revision');
       const live = docs.filter(isLiveAvatar);
       const owners = await activeAccountOwners(db,live.map(doc=>doc.get('userId')),tx);
-      const items = live.filter(doc=>owners.has(doc.get('userId'))).map(doc=>{
-        const row = {...projectPublicAvatar(doc.id,doc.data(),true)!, ...mediaVersion(doc)};
-        return row.hasFeedVideo ? {...row,feedVideoUrl:doc.get('training.heroVideoUrl')} : row;
-      });
+      const items = await Promise.all(live.filter(doc=>owners.has(doc.get('userId'))).map(doc=>discoveryProfile(doc,tx)));
       return {revision:stamp ? stamp.seconds+':'+stamp.nanoseconds : null,items:await withVideoPosters(items,tx)};
     },{readOnly:true});
   }
@@ -298,13 +308,8 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
         docs.push(...(await directory.endAt(discoverFrom).limit(size - docs.length).get()).docs);
       }
       const owners = await activeAccountOwners(db,docs.map(doc=>doc.get('userId')));
-      const items = docs.map(doc => {
-        if (!isLiveAvatar(doc) || !owners.has(doc.get('userId'))) return null;
-        const profile = {...projectPublicAvatar(doc.id, doc.data(), true)!, ...mediaVersion(doc)};
-        return profile.hasFeedVideo
-          ? {...profile, feedVideoUrl: doc.get('training.heroVideoUrl')}
-          : profile;
-      }).filter(row => row !== null);
+      const items = await Promise.all(docs.filter(doc=>isLiveAvatar(doc) && owners.has(doc.get('userId')))
+        .map(doc=>discoveryProfile(doc)));
       return {items:await withVideoPosters(items), next: docs.length === size ? docs[size - 1].id : null,
         ...(data.checkpointVersion===1 && {checkpointVersion:1})};
     });
@@ -330,11 +335,21 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
       activeAccountOwners(avatars.firestore,[source.userId,favoriteReader]),
       privateFavorite && uid && source.userId !== uid
         ? avatars.firestore.getAll(memberRef(doc,uid),doc.ref.collection('privateAccess').doc('password')) : null,
-      !feedVideo && !playback && !data.favorite ? openGalleryIds([doc],uid) : null,
-      feedVideo ? [] : visibleProfiles([doc],true, !playback && !data.favorite && data.checkpointVersion === 1),
+      !embed && !feedVideo && !playback && !data.favorite ? openGalleryIds([doc],uid) : null,
+      feedVideo ? [] : visibleProfiles([doc],true, embed || (!playback && !data.favorite && data.checkpointVersion === 1)),
     ]);
     if (!owners.has(source.userId) || (favoriteReader && !owners.has(favoriteReader))) {
       return {items:[],next:null,...checkpoint};
+    }
+    // An embed needs a live public avatar and the owner's current subscription.
+    // Never fall back to a gallery, even for members or the owner.
+    if (embed) {
+      if (!profile || profile.privateChatForMs <= 0) return {items:[],next:null};
+      const deadline = Date.now()+profile.privateChatForMs;
+      const [items,config] = await Promise.all([withVideoPosters([profile]),deliverySettings()]);
+      if (config) embedMedia(config,items[0],source.userId,deadline);
+      items[0].privateChatForMs = Math.max(0,deadline-Date.now());
+      return {items:items[0].privateChatForMs>0 ? items : [],next:null};
     }
     if (privateFavorite && uid && source.userId === uid) {
       return {items:[{id, isPublic:false, userId:uid,
@@ -352,7 +367,7 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
       }
     }
     if (feedVideo) {
-      const url = source.training?.heroVideoUrl;
+      const url = isLiveAvatar(doc) ? (await profileForViewer(doc)).training?.heroVideoUrl : null;
       return {items: isLiveAvatar(doc) && typeof url === 'string' && url.trim()
         ? await withVideoPosters([{id, feedVideoUrl: url}]) : [], next: null};
     }
@@ -417,8 +432,9 @@ export const notifyPublicAvatarChange = onDocumentWritten({
   document: 'avatars/{avatarId}', region, retry: true,
 }, async event => {
   const id = event.params.avatarId;
+  if(event.data)await syncProfileStorage(event.data.before,event.data.after);
   const oldNames=privateNames(event.data?.before.data()), newNames=privateNames(event.data?.after.data());
-  const sourceKeys=[...nameFields,'shortBio','greetingText','imageTimeline.explorerVisible','training.heroVideoUrl'];
+  const sourceKeys=[...nameFields,'shortBio','greetingText','imageTimeline.explorerVisible','training.heroVideoUrl','storagePremiumUrls'];
   const sourceChanged=sourceKeys.some(k=>JSON.stringify(event.data?.before.get(k))!==JSON.stringify(event.data?.after.get(k)));
   if(JSON.stringify(oldNames)!==JSON.stringify(newNames) || (sourceChanged && (event.data?.before.get('isPublic')!==true || event.data?.after.get('isPublic')!==true))){
     const db=admin.firestore();
@@ -435,7 +451,9 @@ export const notifyPublicAvatarChange = onDocumentWritten({
     JSON.stringify(projectChatPlayback(event.data!.after.data()!));
   const guestCandidateChanged = !!event.data && guestGalleryCandidate(event.data.before) !== guestGalleryCandidate(event.data.after);
   const nameChanged = !!event.data && directoryName(event.data.before) !== directoryName(event.data.after);
-  if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged || guestCandidateChanged || nameChanged) {
+  const tierChanged = before && after && JSON.stringify(event.data?.before.get('storagePremiumUrls')??[])!==
+    JSON.stringify(event.data?.after.get('storagePremiumUrls')??[]);
+  if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged || guestCandidateChanged || nameChanged || tierChanged) {
     const db = admin.firestore();
     const changes = db.doc('publicAvatarDirectory/changes');
     const group = before && after && event.data?.before.get('userId')===event.data?.after.get('userId')

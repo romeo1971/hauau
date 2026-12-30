@@ -27,11 +27,19 @@
     } catch { /* Browser preferences still work when storage is unavailable. */ }
     return Array.from(navigator.languages || [navigator.language], supported).find(Boolean) || 'en';
   }
+  // The profile header can paint before Flutter and the full catalog load.
+  window.hauauProfileStartLabels = () => {
+    let code;
+    try { code = supported(sessionStorage.getItem('hauau.avatarListLocale')); } catch {}
+    const copy = labels[code || initialLocale()];
+    return copy?.profile ? copy : labels.en;
+  };
   function localize(page, code) {
     if (!code || code === page.lang) return;
     const copy = labels[code] || labels.en;
     for (const el of page.querySelectorAll('[data-copy]')) {
       el.textContent = copy[el.dataset.copy] || labels.en[el.dataset.copy] || el.textContent;
+      if (el.dataset.copy === 'privacy') el.search = '?lang=' + encodeURIComponent(code);
     }
     page.lang = code;
     page.dir = ['ar','fa','he'].includes(code) ? 'rtl' : 'ltr';

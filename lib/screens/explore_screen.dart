@@ -17,6 +17,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../models/avatar_data.dart';
 import '../widgets/app_drawer.dart';
 import '../widgets/avatar_community.dart';
+import '../widgets/embed_community.dart';
 import '../widgets/avatar_bookmark.dart';
 import '../widgets/avatar_directory_search.dart';
 import '../widgets/avatar_fanclub.dart';
@@ -166,6 +167,7 @@ class ExploreScreen extends StatefulWidget {
   final bool deferHomeSwipeHandoff;
   final HeroVideoCache? videos;
   final GuestAvatarDiscovery? discovery;
+  final PublicAvatarPages? embeddedPages;
   final Widget? ownerTestView;
   final OwnerCardVisit? ownerCard;
   final bool ownerPreview;
@@ -187,6 +189,7 @@ class ExploreScreen extends StatefulWidget {
     this.deferHomeSwipeHandoff = false,
     this.videos,
     this.discovery,
+    this.embeddedPages,
     this.ownerTestView,
     this.ownerCard,
     this.ownerPreview = false,
@@ -674,8 +677,11 @@ class ExploreScreenState extends State<ExploreScreen> {
   }
 
   GuestAvatarDiscovery? _directVisit;
-  bool get _signedIn => FirebaseAuth.instance.currentUser?.isAnonymous == false;
+  bool get _signedIn =>
+      widget.embeddedPages == null &&
+      FirebaseAuth.instance.currentUser?.isAnonymous == false;
   GuestAvatarDiscovery? get _guestVisit {
+    if (widget.embeddedPages != null) return null;
     final id = widget.initialAvatarId;
     if (kIsWeb && widget.inHomeNavigation && _signedIn) {
       return _directVisit ??= GuestAvatarDiscovery(
@@ -697,16 +703,18 @@ class ExploreScreenState extends State<ExploreScreen> {
     return widget.discovery ?? (_directVisit ??= GuestAvatarDiscovery());
   }
 
-  PublicAvatarPages _entryProfiles() => widget.startPrivate
-      ? PublicAvatarService.privateEntry(widget.initialAvatarId!)
-      : _guestVisit?.pages ??
-            (widget.inHomeNavigation && _signedIn
-                ? PublicAvatarService.discovery(memberHome: true)
-                : PublicAvatarService.pages(
-                    id: widget.publicEntry
-                        ? widget.initialAvatarId ?? ''
-                        : null,
-                  ));
+  PublicAvatarPages _entryProfiles() =>
+      widget.embeddedPages ??
+      (widget.startPrivate
+          ? PublicAvatarService.privateEntry(widget.initialAvatarId!)
+          : _guestVisit?.pages ??
+                (widget.inHomeNavigation && _signedIn
+                    ? PublicAvatarService.discovery(memberHome: true)
+                    : PublicAvatarService.pages(
+                        id: widget.publicEntry
+                            ? widget.initialAvatarId ?? ''
+                            : null,
+                      )));
   late PublicAvatarPages _publicProfiles = _entryProfiles();
   String? _pendingHomeId;
   bool _enterShuffledHome = false;
@@ -1430,7 +1438,8 @@ class ExploreScreenState extends State<ExploreScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_accounts != null ||
+    if (widget.embeddedPages != null ||
+        _accounts != null ||
         (!widget.inHomeNavigation && !TickerMode.valuesOf(context).enabled)) {
       return;
     }
@@ -1828,6 +1837,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   bool? _knownHeroPhotos(String id) {
     final pending = _heroWrites[id];
     if (pending != null) return pending.photos;
+    if (widget.embeddedPages != null) return false;
     if (!_heroModeReady) return _restoredHeroPhotos(id);
     if (FirebaseAuth.instance.currentUser == null) {
       return _guestModes?.getBool(HeroMediaPreference.guestKey(id)) ?? false;
@@ -1835,9 +1845,11 @@ class ExploreScreenState extends State<ExploreScreen> {
     return _heroPhotoIds?.contains(id);
   }
 
-  bool get _heroModeReady => FirebaseAuth.instance.currentUser == null
-      ? _guestModes != null
-      : _heroPhotoIds != null;
+  bool get _heroModeReady =>
+      widget.embeddedPages != null ||
+      (FirebaseAuth.instance.currentUser == null
+          ? _guestModes != null
+          : _heroPhotoIds != null);
 
   bool? _restoredHeroPhotos(String id) {
     final transfer = widget.favoriteAccessHandoff;
@@ -1905,7 +1917,8 @@ class ExploreScreenState extends State<ExploreScreen> {
     final privateOwner = widget.ownerPreview && avatar.isPublic != true;
     if (privateOwner) web.ownerMediaPreference(avatar.id, choice.photos);
     if (!choice.photos) _explorerTimer?.cancel();
-    if (pending != null) return;
+    // Inside an embed the media choice belongs to the frame only.
+    if (widget.embeddedPages != null || pending != null) return;
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final version = _accountVersion;
     final login = publicScope == null ? null : currentOwnerLogin();
@@ -2072,7 +2085,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   }
 
   Future<void> _selectPublicTab(int index) async {
-    if (_openingTab) return;
+    if (widget.embeddedPages != null || _openingTab) return;
     if (index == 0 && !widget.publicEntry) {
       restartHomeAtCurrentCard();
       return;
@@ -2123,7 +2136,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   }
 
   void _showSearch() {
-    if (_searchOpen) return;
+    if (_searchOpen || widget.embeddedPages != null) return;
     final route = ModalRoute.of(context);
     if (route == null) return;
     final entry = LocalHistoryEntry(
@@ -2335,6 +2348,7 @@ class ExploreScreenState extends State<ExploreScreen> {
           _clearProfiles(keepImagePosition: true);
           final id = widget.initialAvatarId;
           if (widget.publicEntry &&
+              widget.embeddedPages == null &&
               id != null &&
               !widget.ownerPreview &&
               (widget.favoriteSwipeFrame?.available == true ||
@@ -2359,6 +2373,14 @@ class ExploreScreenState extends State<ExploreScreen> {
             );
           }
           return SizedBox.expand(child: _openingPortrait(loading: true));
+        }
+        if (widget.embeddedPages != null &&
+            (snapshot.data?.length != 1 ||
+                snapshot.data!.single.id != widget.initialAvatarId ||
+                snapshot.data!.single.isPublic != true ||
+                !snapshot.data!.single.offersPrivateChat)) {
+          _clearProfiles();
+          return const SizedBox.shrink();
         }
         final directoryPage =
             snapshot.data ??
@@ -2776,6 +2798,7 @@ class ExploreScreenState extends State<ExploreScreen> {
           finishStart();
           if (widget.startPrivate) web.dismissPrivateStart();
           if (widget.ownerTestView case final ownerTest?) return ownerTest;
+          if (widget.embeddedPages != null) return const SizedBox.shrink();
           if (widget.publicEntry && widget.initialAvatarId != null) {
             return _privateEntry(widget.initialAvatarId!);
           }
@@ -3296,11 +3319,12 @@ class ExploreScreenState extends State<ExploreScreen> {
       );
     }
     final nav =
-        widget.inHomeNavigation ||
+        widget.embeddedPages != null ||
+            widget.inHomeNavigation ||
             FirebaseAuth.instance.currentUser?.isAnonymous != false
         ? null
         : HomeTabBar(selected: 0, onSelect: _selectPublicTab);
-    final bottom = widget.inHomeNavigation
+    final bottom = widget.inHomeNavigation || widget.embeddedPages != null
         ? null
         : CircleNavigation(avatar: _localCircleAvatar, navigation: nav);
     if (widget.publicEntry)
@@ -3469,6 +3493,27 @@ class ExploreScreenState extends State<ExploreScreen> {
       }
     }
 
+    void onPanel(String? panel) {
+      if (mounted && (grant != null || _currentAvatarId == current.id)) {
+        setState(() {
+          _activePanel = panel == null
+              ? null
+              : (avatarId: current.id, pausesVideo: panel != 'caption');
+        });
+      }
+    }
+
+    if (widget.embeddedPages != null) {
+      return EmbedCommunity(
+        key: ValueKey((current.id, current.publicationEpoch)),
+        avatarId: current.id,
+        heading: current.displayName,
+        bio: current.shortBio ?? '',
+        timeline: _timelineButton(current, onPressed: openTimeline),
+        onPanel: onPanel,
+      );
+    }
+
     final discussionScope = current.isPublic == true
         ? 'public:${current.publicationEpoch}'
         : grant?.accessScope ??
@@ -3518,15 +3563,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                 web.reattachComposerVideo(current.id, _heroUrl(current));
               }
             },
-      onPanel: (panel) {
-        if (mounted && (grant != null || _currentAvatarId == current.id)) {
-          setState(() {
-            _activePanel = panel == null
-                ? null
-                : (avatarId: current.id, pausesVideo: panel != 'caption');
-          });
-        }
-      },
+      onPanel: onPanel,
     );
   }
 

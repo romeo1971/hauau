@@ -7,8 +7,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import '../models/user_profile.dart';
 import 'transactions_screen.dart';
-import 'circles_screen.dart';
-import '../widgets/storage_plan_card.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
 import '../services/owner_start_session.dart';
@@ -225,8 +223,6 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (FirebaseAuth.instance.currentUser?.uid case final String uid)
-              GhostBalance(key: ValueKey(uid), uid: uid),
             // Credits-Übersicht
             if (FirebaseAuth.instance.currentUser?.uid case final String uid)
               ConfirmedAccountProfile(
@@ -253,11 +249,6 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
               _buildCreditsCard(null),
             const SizedBox(height: 24),
 
-            if (FirebaseAuth.instance.currentUser?.uid
-                case final String uid) ...[
-              StoragePlanCard(key: ValueKey(('storagePlan', uid)), uid: uid),
-              const SizedBox(height: 16),
-            ],
             // Haupt-Aktionen
             _buildActionCard(
               icon: Icons.diamond,

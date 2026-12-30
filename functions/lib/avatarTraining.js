@@ -37,6 +37,7 @@ exports.generateAvatarTraining = exports.cleanupPrivateVoiceSample = exports.rem
 exports.assertTrainingIdle = assertTrainingIdle;
 exports.clearTrainingContent = clearTrainingContent;
 exports.removeOwnedClone = removeOwnedClone;
+exports.retireTrainingSlots = retireTrainingSlots;
 exports.verifyLiveVoice = verifyLiveVoice;
 exports.stalledDynamicsDispatch = stalledDynamicsDispatch;
 exports.reconcileTraining = reconcileTraining;
@@ -161,6 +162,28 @@ async function locateUnconfirmed(marker, names) {
     if (unresolved)
         throw Error('Voice lookup pending');
 }
+// A used-only slot is private avatar state. Keep the provider's retirement
+// queue until its last operation has actually succeeded.
+function hasPendingVoice(row) {
+    var _a, _b;
+    return row.get('voiceId') || ((_a = row.get('retiredVoices')) === null || _a === void 0 ? void 0 : _a.length) || ((_b = row.get('unconfirmedClones')) === null || _b === void 0 ? void 0 : _b.length);
+}
+async function retireTrainingSlots(uid, avatarId) {
+    const refs = ['voiceClonePreview', 'voiceClone', 'dynamics'].map(service => slot(uid, avatarId, service));
+    await refs[0].firestore.runTransaction(async (tx) => {
+        const slots = await tx.getAll(...refs);
+        for (const row of slots) {
+            if (!row.exists)
+                continue;
+            if (row.get('active') || row.get('voiceId'))
+                throw Error('Avatar retirement incomplete');
+            if (!hasPendingVoice(row))
+                tx.delete(row.ref);
+            else if (!row.get('removeWhenEmpty'))
+                tx.update(row.ref, { removeWhenEmpty: true });
+        }
+    });
+}
 // A failed provider request must not strand an avatar in the deleting state.
 // The same cleanup covers replacement and a clone returned after deletion.
 exports.retireAvatarVoices = (0, firestore_1.onDocumentWritten)({
@@ -205,6 +228,12 @@ exports.retireAvatarVoices = (0, firestore_1.onDocumentWritten)({
     }
     if (failed)
         throw Error('Voice deletion pending');
+    if (marker.get('removeWhenEmpty'))
+        await marker.ref.firestore.runTransaction(async (tx) => {
+            const current = await tx.get(marker.ref);
+            if (current.get('removeWhenEmpty') && !current.get('active') && !hasPendingVoice(current))
+                tx.delete(marker.ref);
+        });
 });
 async function requireVoicePremium(tx, uid) {
     if (!await (0, ownerStorage_1.ownerHasPremium)(tx, uid))

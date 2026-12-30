@@ -17,7 +17,7 @@
   let project = null;
   let unsubscribe;
   let identity;
-  let reloadOwner = null;
+  let reloadOwner = typeof warmProfileReload === 'function' ? warmProfileReload() : null;
   let liveListRequired = typeof ownerListHandoff !== 'undefined' && ownerListHandoff?.workerOnly ? ownerListHandoff : null;
   let validatingOwnerList = false;
   let previewGlyphs, previewTitles;
@@ -130,7 +130,23 @@
 
   // Capture the exact FlutterFire sign-in that supplied the displayed profile.
   // The callback rechecks it synchronously as the old document is unloaded.
-  let boundProfile;
+  let boundProfile, profileReload, requestedProfileEdit;
+  function openRequestedEdit() {
+    if (!requestedProfileEdit) return;
+    if (location.hash !== '#/my-profile' || !sameScope(requestedProfileEdit,
+        json(storage('localStorage', profileLoginKey(requestedProfileEdit.project))))) {
+      requestedProfileEdit = null;
+      return;
+    }
+    const edit = document.querySelector('flt-platform-view > div:not([inert]) [data-edit-personal]:enabled');
+    if (!edit || !sameScope(requestedProfileEdit, boundProfile?.scope) || !boundProfile.current()) return;
+    requestedProfileEdit = null;
+    edit.click();
+  }
+  window.hauauRenderProfilePart = (slot, part, state, onAction) => {
+    renderProfilePart(slot, part, state, onAction);
+    if (requestedProfileEdit && part === 'personal' && onAction) requestAnimationFrame(openRequestedEdit);
+  };
   let boundFavorites, returningFavorites, favoriteReload, favoriteOpen, stopReloadRows, stopPageRows;
   const favoriteEntry = typeof warmFavoriteReload === 'function' ? warmFavoriteReload() : null;
   let pendingFavoriteOwnerPaint = !!(favoriteEntry?.requestFavoritePage || favoriteEntry?.worker && favoriteEntry.favorites?.rows.some(row => row.owned));
@@ -271,6 +287,26 @@
     return JSON.stringify(rows.map(({id,firstName,nickname,userId,avatarImageUrl,imageUrls}) =>
       ({id,firstName,nickname,userId,avatarImageUrl:avatarImageUrl || imageUrls?.find(Boolean),isPublic:false})));
   };
+  // Flutter can finish its frame before the browser lays out its platform
+  // views. Keep this particular header and preview until those views paint.
+  window.hauauHoldProfileStart = part => {
+    if (!isProfileRoute()) return null;
+    const section = document.getElementById('section-start');
+    const header = section?.querySelector('[data-start-profile-back]');
+    if (!header) return null;
+    const visible = part === 'photo' ? section.querySelector('[data-profile-photo] img:not([hidden])') :
+      section.querySelector('[data-profile-part="' + part + '"]');
+    // Flutter may not attach a platform view outside the scroll viewport.
+    const footer = document.querySelector('.hauau-start-nav:not([hidden])');
+    const bottom = footer?.getBoundingClientRect().top || window.innerHeight;
+    if (!visible || visible.getBoundingClientRect().top >= bottom) return null;
+    const pending = header.pendingParts ??= new Set();
+    const ready = () => {
+      if (pending.delete(ready) && !pending.size) header.finishProfile?.();
+    };
+    pending.add(ready);
+    return ready;
+  };
   let pressedSection, deferredSection;
   function removeSection(section) {
     if (!section) return;
@@ -286,6 +322,32 @@
       finishFavoriteSection = null;
       stopRowPaint();
       removeSection(section);
+      return;
+    }
+    const profile = section?.querySelector('[data-start-profile-back]');
+    if (profile) {
+      const queuedTab = document.documentElement.dataset.hauauNextTab;
+      if (!isProfileRoute() || queuedTab) {
+        removeSection(section);
+        return;
+      }
+      if (profile.finishProfile) return;
+      profile.finishProfile = (back = false) => {
+        if (!section.isConnected || !section.contains(profile)) return;
+        if (!back && isProfileRoute()) requestedProfileEdit = section.profileEdit;
+        removeSection(section);
+        if (back) {
+          if (navOwner) selectTab(navOwner, 0);
+          else location.hash = profile.hash;
+        } else if (requestedProfileEdit) requestAnimationFrame(openRequestedEdit);
+      };
+      if (!profile.pendingParts?.size) profile.finishProfile();
+      else if (document.querySelector('flutter-view')) {
+        // After Flutter's frame, let layout and its ResizeObserver finish.
+        // An offscreen or detached slot may never report a size. It must not
+        // leave a full-screen preview over an already interactive view.
+        requestAnimationFrame(() => requestAnimationFrame(() => profile.finishProfile()));
+      }
       return;
     }
     if (section?.favoriteHomeViewer && holdingFavoritesForHome(section,activeScope())) return;
@@ -333,6 +395,7 @@
   window.hauauBindProfileReload = (project, uid, login, current) => {
     const scope = {project, uid, login};
     try {
+      if (!current || !sameScope(requestedProfileEdit, scope)) requestedProfileEdit = null;
       if (current) {
         boundProfile = {scope, current};
         localStorage.setItem(profileLoginKey(project), JSON.stringify({...scope, member:true}));
@@ -398,11 +461,21 @@
         return;
       }
       if (isProfileRoute()) {
-        const scope = boundProfile?.scope;
-        if (scope && boundProfile.current() && saved?.build && saved.options.projectId === scope.project &&
+        // A visible same-login preview can precede Flutter's document listener.
+        // Its live Firebase session can confirm the viewer until Flutter binds it.
+        const scope = boundProfile?.scope ?? json(window.hauauAvatarViewer());
+        if (scope && (!boundProfile || boundProfile.current()) && saved?.build && saved.options.projectId === scope.project &&
             sameScope(scope, json(storage('localStorage', profileLoginKey(scope.project)))) &&
             cachedPart('personal', scope)) {
           sessionStorage.setItem(reloadKey, JSON.stringify({...scope, route:route(), build:saved.build, at:Date.now()}));
+        } else if (!scope && profileReload?.route === route() && profileReload.build === saved?.build &&
+            (!authResolved || sameScope(profileReload, json(window.hauauAvatarViewer()))) &&
+            sameScope(profileReload, json(storage('localStorage', profileLoginKey(profileReload.project)))) &&
+            cachedPart('personal', profileReload) &&
+            Date.now() >= profileReload.at && Date.now() - profileReload.at < reloadWindowMs) {
+          // Flutter can release the startup DOM before the first snapshot.
+          // Keep the original deadline, even across several interrupted starts.
+          sessionStorage.setItem(reloadKey, JSON.stringify(profileReload));
         }
         return;
       }
@@ -639,9 +712,9 @@
   }
   async function restoreAuth() {
     const requestOwnerPage = typeof ownerListHandoff !== 'undefined' && ownerListHandoff?.requestOwnerPage === true;
-    const handoff = typeof ownerListHandoff !== 'undefined' && ownerListHandoff ? ownerListHandoff :
+    const handoff = reloadOwner || (typeof ownerListHandoff !== 'undefined' && ownerListHandoff ? ownerListHandoff :
       typeof favoriteEntry !== 'undefined' && (favoriteEntry?.favorites || favoriteEntry?.requestFavoritePage)
-        ? favoriteEntry : json(storage('sessionStorage', reloadKey));
+        ? favoriteEntry : json(storage('sessionStorage', reloadKey)));
     try { sessionStorage.removeItem(reloadKey); } catch (_) {}
     const saved = releaseConfig || json(storage('sessionStorage', bindingKey) || storage('localStorage', bindingKey));
     if (!saved || !passwordAccepted() || !/^\d+\.\d+\.\d+$/.test(saved.sdk)) {
@@ -663,8 +736,9 @@
       previewGlyphs = tools.glyphs;
       previewTitles = tools.titles;
     }
+    const viewer = handoff?.route && json(storage('localStorage', profileLoginKey(handoff.project)));
     const sectionReload = handoff && (isProfileRoute() || route() === '#/favorites') && handoff.route === route() &&
-      sameScope(handoff, json(storage('localStorage', profileLoginKey(handoff.project))));
+      (!isProfileRoute() || viewer?.member === true) && sameScope(handoff, viewer);
     const ownerListReload = route() === '#/avatar-list' && handoff && !handoff.route;
     const changedOwnerBuild = ownerListReload && handoff.build !== bound.build &&
       typeof ownerListHandoff !== 'undefined' && ownerListHandoff?.worker === handoff.worker;
@@ -680,6 +754,7 @@
           performance.getEntriesByType('navigation')[0]?.type === 'reload') &&
         Number.isSafeInteger(handoff.at) && handoff.at <= Date.now() && Date.now() - handoff.at < reloadWindowMs) {
       if (!authResolved) reloadOwner = handoff;
+      if (sectionReload && isProfileRoute()) profileReload = handoff;
       const position = (changedOwnerBuild || requestOwnerPage) && cachedPart('position', handoff);
       const savedPage = (position?.page > 0 || position?.search) &&
         ownerListPage(handoff, position.search || '', position.page || 0);
@@ -1074,7 +1149,12 @@
     const target = links[index].hash;
     const changed = route() !== target;
     const open = () => {
-      if (changed) window.dispatchEvent(new Event('hauau-start-tab'));
+      if (changed) {
+        requestedProfileEdit = null;
+        const section = document.getElementById('section-start');
+        if (section?.querySelector('[data-start-profile-back]')) removeSection(section);
+        window.dispatchEvent(new Event('hauau-start-tab'));
+      }
       owner(index);
     };
     const preview = index === 1 && changed && prepareOwnerTab(links[index]);
@@ -1157,10 +1237,10 @@
 
   let currentLabels = null;
   const labelKeys = [...(listTemplate.innerHTML + homeTemplate.innerHTML + document.getElementById('home-empty').innerHTML + nav.innerHTML).matchAll(/data-label="([^"]+)"/g)].map(m => m[1]);
-  labelKeys.push('navigation.menu', 'avatars.setup.next', 'avatars.setup.resume', 'access.openAvatar', 'feed.public', 'feed.private');
+  labelKeys.push('navigation.menu', 'avatars.setup.next', 'avatars.setup.resume', 'access.openAvatar', 'feed.public', 'feed.private', 'storage.embed');
   labelKeys.push('avatars.details.prevPageTooltip','avatars.details.nextPageTooltip','favorites.empty');
   labelKeys.push('creatorLanding.heading', 'campaign.offers', 'profile', 'avatars.setup.back',
-    'profile.personalData', 'profile.edit', 'menu.paymentMethods', 'avatars.details.birthDateLabel',
+    'profile.personalData', 'profile.edit', 'menu.paymentMethods', 'payment.stripe', 'avatars.details.birthDateLabel',
     'profile.sellerDisconnected', 'profile.sellerConnected', 'seller.continue', 'seller.reconnectNotice', 'seller.confirmFees', 'seller.connect');
   function applyLabels(labels, code) {
     currentLabels = {labels, code};
@@ -1172,7 +1252,7 @@
       }
     }
     for (const item of host.querySelectorAll('[data-label]')) {
-      if (labels[item.dataset.label]) item.textContent = labels[item.dataset.label];
+      if (labels[item.dataset.label]) putText(item, labels[item.dataset.label]);
     }
     for (const control of host.querySelectorAll('[data-favorite-page-label]')) {
       const label = labels[control.dataset.favoritePageLabel];
@@ -1262,15 +1342,6 @@
     };
   }
 
-  function cachedPart(part, scope) {
-    if (!scope) return null;
-    const raw = storage('sessionStorage', 'owner.start.v1.' + scope.project + '.' + part);
-    if (!raw || raw.length > 96 * 1024) return null;
-    const entry = json(raw);
-    if (!entry || entry.uid !== scope.uid || entry.login !== scope.login ||
-        !Number.isSafeInteger(entry.at) || entry.at > Date.now()) return null;
-    return entry.data;
-  }
   function favoriteDisplayScope(login) {
     if (!login || !navigator.onLine || !passwordAccepted()) return null;
     const scope = json(login);
@@ -1294,85 +1365,9 @@
     return authResolved ? accountScope(user === observedAuth?.currentUser ? user : null, project) : reloadOwner;
   }
   function ownerPart(part) { return cachedPart(part, activeScope()); }
-  // Both the startup page and Flutter's web slots use these DOM controls and
-  // the same font renderer. Updating data keeps the selected text and focus.
-  function renderProfilePart(slot, part, state, onAction) {
-    let view = slot.firstElementChild;
-    if (view?.dataset.profilePart !== part) {
-      view = document.createElement(part === 'title' ? 'strong' : 'section');
-      view.dataset.profilePart = part;
-      if (part === 'personal') {
-        view.innerHTML = '<div><h2></h2><button type="button" data-edit-personal><svg aria-hidden="true" viewBox="0 0 24 24"><path/></svg></button></div><p data-name></p><p data-full-name></p><small></small>';
-      } else if (part === 'payment') {
-        view.innerHTML = '<h2></h2><section data-seller-summary><small></small><div><b>Stripe</b><button type="button" data-connect><span></span></button></div></section>';
-      }
-      slot.replaceChildren(view);
-    }
-    view.dir = state.direction || document.dir || 'ltr';
-    if (part === 'title') { putText(view, state.title); return; }
-    putText(view.querySelector('h2'), state.title);
-    if (part === 'personal') {
-      putText(view.querySelector('[data-name]'), state.name);
-      putText(view.querySelector('[data-full-name]'), state.fullName !== state.name ? state.fullName : '');
-      const dob = Number.isSafeInteger(state.dob) ? new Date(state.dob) : null;
-      putText(view.querySelector('small'), dob && Number.isFinite(dob.getTime())
-        ? state.birthLabel + ' · ' + dob.toLocaleDateString(state.locale) : '');
-      const edit = view.querySelector('button');
-      edit.setAttribute('aria-label', state.editLabel || state.title);
-      edit.title = state.editLabel || state.title;
-      edit.querySelector('path').setAttribute('d', state.name || state.fullName || dob
-        ? 'M3 17.25V21h3.75l11.06-11.06-3.75-3.75L3 17.25zm3.04 1.75H5v-1.04l9.06-9.06 1.04 1.04L6.04 19zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z'
-        : 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6z');
-      edit.disabled = !onAction;
-      edit.onclick = onAction || null;
-    } else {
-      const seller = view.querySelector('[data-seller-summary]');
-      seller.hidden = !state.status;
-      seller.dataset.connected = String(state.connected === true);
-      putText(seller.querySelector('small'), state.status || '');
-      const connect = seller.querySelector('button');
-      connect.hidden = !state.action;
-      putText(connect.firstElementChild, state.action || '');
-      connect.disabled = !onAction;
-      connect.onclick = onAction || null;
-    }
-  }
-  window.hauauRenderProfilePart = renderProfilePart;
-
   function renderProfilePreview(scope) {
-    const main = host.querySelector('main');
-    let panel = main?.querySelector('[data-profile-preview]');
-    const data = isProfileRoute() && (authResolved || reloadOwner?.route === route()) &&
-      cachedPart('personal', scope);
-    if (!data || !main) { panel?.remove(); return; }
-    if (!panel) {
-      panel = document.createElement('section');
-      panel.dataset.profilePreview = '';
-      panel.innerHTML = '<div data-profile-row><div></div><div data-profile-photo><img hidden alt=""></div></div><div data-payment-slot></div>';
-      main.append(panel);
-    }
-    const labels = currentLabels?.labels || {};
-    const direction = host.dir;
-    renderProfilePart(panel.querySelector('[data-profile-row]').firstElementChild, 'personal', {
-      direction, title:labels['profile.personalData'] || 'Personendaten',
-      name:typeof data.displayName === 'string' ? data.displayName.trim() : '',
-      fullName:[data.firstName, data.lastName].filter(n => typeof n === 'string' && n.trim()).map(n => n.trim()).join(' '),
-      dob:data.dob, locale:currentLabels?.code || 'de',
-      birthLabel:labels['avatars.details.birthDateLabel'] || 'Geburtsdatum', editLabel:labels['profile.edit']
-    });
-    renderProfilePart(panel.querySelector('[data-payment-slot]'), 'payment', {
-      direction, title:labels['menu.paymentMethods'] || 'Zahlungsmethoden',
-      status:labels[data.sellerStatus], connected:data.sellerStatus !== 'profile.sellerDisconnected',
-      action:labels[data.sellerAction]
-    });
-    const photo = cachedPart('personalPhoto', scope);
-    const image = panel.querySelector('img');
-    image.hidden = !(photo?.url && photo.url === data.profileImageUrl && typeof photo.jpeg === 'string' && photo.jpeg);
-    if (image.hidden) image.removeAttribute('src');
-    else {
-      const src = 'data:image/jpeg;base64,' + photo.jpeg;
-      if (image.getAttribute('src') !== src) image.src = src;
-    }
+    const owner = isProfileRoute() && (authResolved || reloadOwner?.route === route()) ? scope : null;
+    drawProfilePreview(host, owner, currentLabels);
   }
 
   // The reload row and the interactive Flutter row use the same browser image.
@@ -1858,14 +1853,15 @@
       if (!card) {
         card = document.createElement('article');
         card.dataset.row = row.id;
-        card.innerHTML = '<div data-summary><button disabled type="button" data-list-action="chat" data-portrait>' + symbol('person') + '</button><div><div data-publication></div><h2></h2><span data-row-name></span><button hidden type="button" data-list-action="embed">Embed-Link</button><button hidden type="button" data-list-action="resume"></button><span data-message></span></div></div><div data-row-tools></div>';
+        card.innerHTML = '<div data-summary><button disabled type="button" data-list-action="chat" data-portrait>' + symbol('person') + '</button><div><div data-publication></div><h2></h2><span data-row-name></span><button hidden type="button" data-list-action="embed" data-label="storage.embed"></button><button hidden type="button" data-list-action="resume"></button><span data-message></span></div></div><div data-row-tools></div>';
       }
       previous.delete(row.id);
       drawPublication(card.querySelector('[data-publication]'), row, state, labels);
       putText(card.querySelector('h2'), row.nickname || row.name);
       putText(card.querySelector('[data-row-name]'), row.nickname ? row.name : '');
+      const embed = card.querySelector('[data-list-action=embed]');
+      putText(embed, state.titles?.embed || labels['storage.embed'] || previewTitles?.embed || '\u00a0');
       if (!state.live) {
-        const embed = card.querySelector('[data-list-action=embed]');
         embed.hidden = false;
         embed.disabled = true;
         const chat = card.querySelector('[data-list-action=chat]');
@@ -1942,6 +1938,30 @@
   }
 
   let labelRequest = 0;
+  let profileCatalog;
+  // Share the exact versioned response with Flutter, including an in-flight
+  // request. Other routes, language changes and subsequent builds stay separate.
+  window.hauauProfileCatalog = url => isProfileRoute() && profileCatalog?.url === url ? profileCatalog.text : null;
+  async function startLabels(code) {
+    const path = 'assets/assets/lang/' + code + '.json';
+    const version = isProfileRoute() && /^release-(\d+)$/.exec(releaseConfig?.build)?.[1];
+    if (!version) {
+      const response = await fetch(path);
+      return response.ok ? response.json() : null;
+    }
+    const url = new URL(path + '?v=' + version, document.baseURI).href;
+    if (profileCatalog?.url !== url) {
+      const text = fetch(url).then(response => response.ok ? response.text() : null);
+      profileCatalog = {url, text};
+    }
+    const pending = profileCatalog;
+    try {
+      const labels = JSON.parse(await pending.text);
+      if (labels?.['avatars.title']) return labels;
+    } catch (_) { /* Allow a new request after a failed response. */ }
+    if (profileCatalog === pending) profileCatalog = null;
+    return null;
+  }
   async function loadLabels() {
     const request = ++labelRequest;
     let preferred;
@@ -1961,11 +1981,9 @@
           const binding = await pageBinding();
           if (request !== labelRequest || binding?.build && cached.build === binding.build) return;
         }
-        const response = await fetch('assets/assets/lang/' + code + '.json');
-        if (!response.ok) continue;
-        const labels = await response.json();
+        const labels = await startLabels(code);
         if (request !== labelRequest) return;
-        if (!labels['avatars.title']) continue;
+        if (!labels?.['avatars.title']) continue;
         const selected = Object.fromEntries(labelKeys.map(key => [key, labels[key]]));
         applyLabels(selected, code);
         const binding = await pageBinding();
@@ -2134,6 +2152,8 @@
       renderOwner();
       finishOwnerListPaint();
     }
+    if (profileReload && (event.key === null || event.key === profileLoginKey(profileReload.project) ||
+        event.key.startsWith('firebase:authUser:'))) profileReload = null;
     if (reloadOwner?.route && (event.key === null || event.key === profileLoginKey(reloadOwner.project) ||
         event.key.startsWith('firebase:authUser:'))) {
       reloadOwner = null;
@@ -2141,6 +2161,8 @@
     }
   });
   function handleRouteChange() {
+    if (!isProfileRoute()) requestedProfileEdit = null;
+    if (profileReload && route() !== profileReload.route) profileReload = null;
     if (host?.favoriteHomeViewer) {
       if (route() === '#/home' && holdingFavoritesForHome(host,activeScope())) return;
       endFavoriteHome(host);
@@ -2202,6 +2224,7 @@
     reloadOwner = null;
     if (!navOwner && !(avatarStartupScope() && !nav.hidden)) { nav.hidden = true; nav.remove(); }
     labelRequest++;
+    profileCatalog = null;
     unsubscribe?.();
     unsubscribe = null;
     observedAuth = user = host = null;

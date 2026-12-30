@@ -2,6 +2,7 @@ import * as admin from 'firebase-admin';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {isLiveAvatar} from './avatarPublication';
 import {projectPublicAvatar} from './publicAvatarDirectory';
+import {profileForViewer} from './profileStorageTier';
 
 export function momentAvatarLabel(uid:string, id:string, avatar?:FirebaseFirestore.DocumentData) {
   if (!avatar || avatar.deleting === true) return null;
@@ -24,8 +25,8 @@ export const getMomentAvatarLabels = onCall({region:'us-central1'}, async ({auth
   const db = admin.firestore();
   const docs = await db.getAll(...ids.map(id => db.collection('avatars').doc(id)), {
     fieldMask:['userId','deleting','isPublic','nickname','firstName','lastName','nicknamePublic',
-      'firstNamePublic','lastNamePublic','avatarImageUrl','imageUrls'],
+      'firstNamePublic','lastNamePublic','avatarImageUrl','imageUrls','storagePremiumUrls','storageProfileRevision','training.heroVideoUrl'],
   });
-  return docs.filter(d=>d.get('userId')===auth.uid||isLiveAvatar(d))
-    .map(doc=>momentAvatarLabel(auth.uid,doc.id,doc.data())).filter(Boolean);
+  return (await Promise.all(docs.filter(d=>d.get('userId')===auth.uid||isLiveAvatar(d))
+    .map(async doc=>momentAvatarLabel(auth.uid,doc.id,doc.get('userId')===auth.uid?doc.data():await profileForViewer(doc))))).filter(Boolean);
 });

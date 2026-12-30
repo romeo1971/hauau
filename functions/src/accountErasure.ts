@@ -4,13 +4,15 @@ import {FieldPath, FieldValue} from 'firebase-admin/firestore';
 import {onDocumentWritten} from 'firebase-functions/v2/firestore';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {campaignRole, isPrincipalAddress} from './campaignCatalog';
-import {assertDeletableAccount, checkPendingOrders, checkLegacyAvatars, eraseOwnedAvatar, protectAccountPurchases, removeChatMemory} from './avatarDeletion';
+import {assertDeletableAccount, checkPendingOrders, checkLegacyAvatars, deletionLeaseMs, eraseOwnedAvatar, protectAccountPurchases, removeChatMemory, chatFields, compatibleChat, eraseChatDocuments} from './avatarDeletion';
 import {checkPlatformAdmin,removeFanActivity} from './avatarModeration';
+import {deletionContact,pendingContact,retainDeletedAccountRecords} from './deletedAccountRecords';
 import {originalTarget} from './commentNames';
-import {retireComment, textReport} from './commentErasure';
-import {mediaKey} from './mediaPricing';
+import {retireComment, retireTextReport, textReport} from './commentErasure';
+import {mediaKey,validMediaId} from './mediaPricing';
 import {storageObjectPath} from './mediaDeletion';
 import {revokeOwnerStorageWrites} from './ownerStorage';
+import {eraseAvatarInteractions,erasePrivateAccountData,eraseRetiredAvatarData,minimizeBillingProfile,reconcileErasedAccount} from './accountPrivacy';
 import {accountDeletionPending} from './stripeAccountOwner';
 import {eraseAdAudience} from './timelineAds';
 import {PineconeService} from './pinecone_service';
@@ -18,27 +20,55 @@ import {PineconeService} from './pinecone_service';
 type Ref = FirebaseFirestore.DocumentReference;
 type Query = FirebaseFirestore.Query;
 const jobs = () => admin.firestore().collection('accountErasures');
-async function enqueue(uid: string, operatorUid?:string) {
+async function enqueue(user: Pick<admin.auth.UserRecord,'uid'|'email'|'metadata'|'displayName'>, operatorUid?:string, deletedAt?:number) {
+  const uid=user.uid;
+  if(!validMediaId(uid) || uid==='global')throw new HttpsError('failed-precondition','Invalid erasure target.');
   const ref = jobs().doc(uid);
   await ref.firestore.runTransaction(async tx => {
     if ((await tx.get(ref)).exists) return;
+    const guard=await tx.get(ref.firestore.doc('creditPackageOrders/'+uid));
+    const until=guard.get('deletionUntil');
+    // Auth events can arrive long after the preparation lease expired.
+    // Only the actual deletion time may bind a job to that confirmation.
+    const erasePersonalData=deletedAt!==undefined && guard.get('erasePersonalData')===true &&
+      !!guard.get('deletionGuard') && deletedAt>=until-deletionLeaseMs && deletedAt<=until;
     // A console deletion has already removed Auth and must still be cleaned up.
     // Dashboard requests must satisfy the same conditions as accountChecks/deletion.
     if (operatorUid) {
+      if (until>Date.now()) throw new HttpsError('aborted','Account deletion already in progress');
       // Delivery checks may outlive the operator's role or active account.
       await checkPlatformAdmin(tx,operatorUid);
       await assertDeletableAccount(tx,uid);
     }
+    const contact=await deletionContact(tx,ref.firestore,uid,user);
     await revokeOwnerStorageWrites(tx,uid);
-    tx.create(ref, {phase:'authentication', step:0, uploadsRevoked:true});
+    if (contact) tx.create(pendingContact(ref),contact);
+    if (guard.get('deletionGuard')) {
+      if (Object.keys(guard.data()!).every(k=>['deletionGuard','deletionUntil','erasePersonalData'].includes(k))) {
+        tx.delete(guard.ref);
+      } else tx.update(guard.ref,{deletionGuard:FieldValue.delete(),
+        deletionUntil:FieldValue.delete(),erasePersonalData:FieldValue.delete()});
+    }
+    // A provider deletion is a notification, never authority to delete a
+    // newly registered Auth user. Only a dashboard order may delete Auth.
+    tx.create(ref, {phase:operatorUid?'authentication':'avatars', step:0, uploadsRevoked:true,
+      ...(erasePersonalData && {erasePersonalData:true})});
   });
 }
 
 // The dashboard confirms the immutable UID returned by lookup, even if an email is reassigned.
-export const manageAccountErasure = onCall({region:'us-central1'}, async ({auth,data}) => {
+export const manageAccountErasure = onCall({region:'us-central1',timeoutSeconds:540}, async ({auth,data}) => {
   const operator=auth && !(await jobs().doc(auth.uid).get()).exists ? await admin.auth().getUser(auth.uid) : null;
-  if (!operator || operator.disabled || (operator.customClaims?.isAdmin !== true && await campaignRole(operator.uid) !== 'principal')) {
+  const repair=data?.action==='repair';
+  if (!operator || operator.disabled || ((repair || operator.customClaims?.isAdmin !== true) && await campaignRole(operator.uid) !== 'principal')) {
     throw new HttpsError('permission-denied','Plattformadministrator erforderlich.');
+  }
+  if (repair) {
+    if (!validMediaId(data.uid) || data.uid!==data.confirmedUid || data.uid===operator.uid) {
+      throw new HttpsError('failed-precondition','Invalid erasure target.');
+    }
+    await reconcileErasedAccount(data.uid);
+    return {state:'done'};
   }
   if (data?.action === 'status' && typeof data.uid === 'string' && data.uid && !data.uid.includes('/')) {
     const job = await jobs().doc(data.uid).get();
@@ -52,19 +82,29 @@ export const manageAccountErasure = onCall({region:'us-central1'}, async ({auth,
   const person = await admin.auth().getUserByEmail(data.email.trim());
   if (data.action === 'lookup') return {uid:person.uid,email:person.email};
   if (data.action !== 'erase' || data.confirmedUid !== person.uid) throw new HttpsError('failed-precondition','Konto erneut bestätigen.');
-  if (isPrincipalAddress(person.email)) {
+  if (person.uid==='global' || isPrincipalAddress(person.email)) {
     throw new HttpsError('failed-precondition','Das Hauptkonto kann nicht gelöscht werden.');
   }
   await checkPendingOrders(person.uid);
   await protectAccountPurchases(person.uid);
-  await enqueue(person.uid,operator.uid);
+  await enqueue(person,operator.uid);
   return {state:'pending'};
 });
 
 // Firebase Console single-user deletions also enter the same retryable cleanup.
 export const onHauauAccountDeleted = functions.region('us-central1').runWith({failurePolicy:true})
-  .auth.user().onDelete(async user => {
-    if (user.providerData.length || user.email || user.phoneNumber) await enqueue(user.uid);
+  .auth.user().onDelete(async (user,context) => {
+    if (user.uid==='global') return;
+    if (user.providerData.length || user.email || user.phoneNumber) {
+      // Ignore delayed notifications when that UID belongs to a live account again.
+      try {
+        await admin.auth().getUser(user.uid);
+        return;
+      } catch(error) {
+        if ((error as {code?:string}).code!=='auth/user-not-found')throw error;
+      }
+      await enqueue(user,undefined,context.timestamp ? Date.parse(context.timestamp) : Date.now());
+    }
   });
 
 async function deleteMatches(query:Query, keep:(row:FirebaseFirestore.QueryDocumentSnapshot)=>boolean = ()=>true) {
@@ -89,17 +129,22 @@ async function clearReactions(feed:Ref,uid:string) {
   return true;
 }
 
-async function retainTextPage(feed:Ref,uid:string,progress:FirebaseFirestore.DocumentData) {
+async function clearTextPage(feed:Ref,uid:string,progress:FirebaseFirestore.DocumentData,startedAt:FirebaseFirestore.Timestamp) {
   const avatar=feed.parent.parent!;
+  // Self-erasure already cleared the user's own avatars. In other people's
+  // discussions preserve the thread and moderation state on every deletion path.
+  const candidate=(r:FirebaseFirestore.DocumentSnapshot)=>!r.get('deleted') &&
+    !r.get('authorDeleted') && (!r.get('uid') || r.get('uid')===uid);
   const after=progress.afterReceipt;
-  let page=feed.collection('receipts').orderBy(FieldPath.documentId()).select('uid','authorDeleted').limit(75);
+  let page=feed.collection('receipts').orderBy(FieldPath.documentId()).select('uid','authorDeleted','deleted').limit(75);
   if(after) page=page.startAfter(after);
   const receipts=await page.get();
-  const candidates=receipts.docs.filter(r=>!r.get('authorDeleted') && (!r.get('uid') || r.get('uid')===uid));
+  const candidates=receipts.docs.filter(candidate);
   const more=candidates.length ? await feed.firestore.runTransaction(async tx=>{
     const docs=await tx.getAll(...candidates.flatMap(r=>[
       r.ref,feed.collection('threads').doc(r.id),feed.collection('heldComments').doc(r.id),
-    ]),{fieldMask:['uid','authorDeleted','digest','replyTo','comment','parentCommentId']});
+    ]),{fieldMask:['uid','authorDeleted','deleted','digest','replyTo','comment','parentCommentId',
+      'historyKey','historySince','nameAtPost']});
     const rows=candidates.map(({id},i)=>{
       const proof=docs[3*i], post=docs[3*i+1], archive=docs[3*i+2];
       const row=post.exists?post:archive;
@@ -109,7 +154,7 @@ async function retainTextPage(feed:Ref,uid:string,progress:FirebaseFirestore.Doc
         target=originalTarget(uid,avatar.id,row,proof.get('digest'),[]);
       }
       return {proof,row,ticket,target};
-    }).filter(({proof})=>proof.exists && !proof.get('authorDeleted') && (!proof.get('uid') || proof.get('uid')===uid));
+    }).filter(({proof})=>proof.exists && candidate(proof));
 
     // Legacy nested replies bound the target only in the digest. Share one
     // paged pass over possible target IDs across all unresolved rows here.
@@ -129,18 +174,63 @@ async function retainTextPage(feed:Ref,uid:string,progress:FirebaseFirestore.Doc
     }
 
     const owned=rows.filter(r=>!(remaining && r.target===undefined && pending.includes(r)) &&
-        (r.proof.get('uid')===uid || (r.row.exists && r.target!==undefined && !r.proof.get('replyTo'))));
+        (r.proof.get('uid')===uid ||
+          (r.row.exists && r.target!==undefined && !r.proof.get('replyTo'))));
     if(!owned.length) return remaining;
-    const reports=await tx.getAll(...owned.map(r=>r.ticket),{fieldMask:['status']});
+    // Resolve the public name once for this page, before profile cleanup.
+    // A replacement profile cannot supply the previous author's name.
+    const [profile,...reports]=await tx.getAll(feed.firestore.collection('users').doc(uid),
+      ...owned.map(r=>r.ticket),{fieldMask:['displayName']});
     for(const [i,{proof,row,target}] of owned.entries()) {
       const replyTo=target===undefined?undefined:target || row.get('parentCommentId');
-      retireComment(tx,uid,proof,row,reports[i],replyTo);
+      retireComment(tx,uid,proof,row,reports[i],replyTo,profile,startedAt);
     }
     return remaining;
   }) : undefined;
   if(more)return {...progress,...more};
   return receipts.size===75?{phase:'feeds',avatar:avatar.id,...(progress.afterFeed && {afterFeed:progress.afterFeed}),
     afterReceipt:receipts.docs[74].id,receiptFeed:feed.id}:null;
+}
+
+// The avatar walk cannot see a missing parent or an already retired avatar.
+// Never split a composite chat ID at an underscore. Resolve both identities
+// from stored fields or the account's private history before checking its path.
+async function clearRemainingChats(profile:Ref) {
+  const db=profile.firestore,uid=profile.id,chats=db.collection('avatarUserChats');
+  const ids=new Set<string>();
+  const fields=['userId','user_id'];
+  for(const field of fields) {
+    for(const source of [chats,db.collectionGroup('messages')]) {
+      const matches=source.where(field,'==',uid).select(...chatFields)
+        .stream() as unknown as AsyncIterable<FirebaseFirestore.QueryDocumentSnapshot>;
+      for await(const row of matches) {
+        const chat=source===chats?row.ref:row.ref.parent.parent;
+        const id=row.get('avatarId') ?? row.get('avatar_id');
+        if(validMediaId(id) && chat?.parent.path===chats.path && chat.id===uid+'_'+id &&
+           compatibleChat(row,uid,id)) ids.add(id);
+      }
+    }
+  }
+  const facts=db.collection('avatarFactsQueue').where('user_id','==',uid).select('avatar_id')
+    .stream() as unknown as AsyncIterable<FirebaseFirestore.QueryDocumentSnapshot>;
+  for await (const fact of facts) {
+    const id=fact.get('avatar_id');
+    if(validMediaId(id)) ids.add(id);
+  }
+  for(const history of await profile.collection('avatars').listDocuments()) {
+    if((await history.listCollections()).length)ids.add(history.id);
+  }
+  for(const id of ids) {
+    if(!validMediaId(uid+'_'+id))continue;
+    const chat=chats.doc(uid+'_'+id);
+    const [parent,avatar]=await db.getAll(chat,db.collection('avatars').doc(id));
+    if(!compatibleChat(parent,uid,id))continue;
+    // Facts survive until finishAccount. A still active avatar's chat was
+    // already handled in its avatar step, before deleting its last message.
+    if(!parent.exists && avatar.exists && !avatar.get('deletionReceipt'))continue;
+    await removeChatMemory(uid,id);
+    await eraseChatDocuments(chat,uid,id);
+  }
 }
 
 async function clearAvatarActivities(avatar:Ref,uid:string,cursor:FirebaseFirestore.DocumentData) {
@@ -160,14 +250,21 @@ async function clearAvatarActivities(avatar:Ref,uid:string,cursor:FirebaseFirest
   const reports=avatar.collection('commentReports').orderBy(FieldPath.documentId()).limit(25);
   const page=cursor.afterCircle ? null : await (cursor.afterReport?reports.startAfter(cursor.afterReport):reports).get();
   for(const ticket of page?.docs ?? []) {
-    if(ticket.get('author')===uid && (ticket.get('kind')!=='text' || ticket.get('status')==='deleted')) await db.recursiveDelete(ticket.ref);
+    if(ticket.get('author')===uid && ticket.get('kind')!=='text') await db.recursiveDelete(ticket.ref);
     else {
       const marker=ticket.ref.collection('reporters').doc(uid);
       await db.runTransaction(async tx=>{
-        if(!(await tx.get(marker)).exists)return;
-        const [current,reporters]=await Promise.all([tx.get(ticket.ref),tx.get(marker.parent.limit(2))]);
-        tx.delete(marker);
-        if(current.get('kind')!=='text' && current.get('status')==='open' && reporters.size===1)tx.delete(ticket.ref);
+        const reported=(await tx.get(marker)).exists;
+        if(!reported && ticket.get('author')!==uid)return;
+        const current=await tx.get(ticket.ref);
+        if(current.get('kind')==='text') {
+          // A legacy report may outlive its receipt. Remove the profile
+          // reference here too, without discarding the report or other reporters.
+          if(current.get('author')===uid) retireTextReport(tx,current);
+        } else if(reported && current.get('status')==='open' && (await tx.get(marker.parent.limit(2))).size===1) {
+          tx.delete(ticket.ref);
+        }
+        if(reported) tx.delete(marker);
       });
     }
   }
@@ -194,22 +291,21 @@ async function clearAvatarActivities(avatar:Ref,uid:string,cursor:FirebaseFirest
     return {afterCircle:circle?.parent.path===circles.path ? circle.path+'/members~/end' : last.path};
   }
   const chat=db.collection('avatarUserChats').doc(uid+'_'+avatar.id);
-  const messages=await chat.collection('messages').limit(1).select().get();
+  const messages=await chat.collection('messages').limit(1).select(...chatFields).get();
   const facts=db.collection('avatarFactsQueue').where('user_id','==',uid);
   const history=db.collection('users').doc(uid).collection('avatars').doc(avatar.id);
   const hasFacts=(await facts.where('avatar_id','==',avatar.id).limit(1).select().get()).size>0;
-  if((await chat.get()).exists || !messages.empty || hasFacts || (await history.listCollections()).length) {
-    await removeChatMemory(uid,avatar.id);
+  const parent=await chat.get();
+  if(compatibleChat(parent,uid,avatar.id)) {
+    if(parent.exists || !messages.empty || hasFacts || (await history.listCollections()).length) {
+      await removeChatMemory(uid,avatar.id);
+    }
+    await eraseChatDocuments(chat,uid,avatar.id);
   }
-  await db.recursiveDelete(chat);
   await db.recursiveDelete(history);
   await db.recursiveDelete(avatar.collection('avatarMembers').doc(uid));
   await avatar.collection('accessAttempts').doc(uid).delete();
-  const key=mediaKey(['account',avatar.id,uid]);
-  await db.recursiveDelete(db.collection('ghostShareSources').doc(mediaKey([avatar.id,uid])));
-  await db.collection('ghostShareVisits').doc(key).delete();
-  await db.collection('chatSponsorVisits').doc(mediaKey([uid,avatar.id])).delete();
-  await deleteMatches(db.collection('ghostShareVisits').where('account','==',key));
+  await eraseAvatarInteractions(avatar,uid);
   return null;
 }
 
@@ -329,7 +425,7 @@ async function eraseAdVisitPage(uid:string,after?:string) {
   });
 }
 
-async function finishAccount(uid:string) {
+async function finishAccount(uid:string,erasePersonalData:boolean) {
   const db=admin.firestore();
   const imports=jobs().doc(uid).collection('imports');
   if(!(await imports.where('until','>',Date.now()).limit(1).get()).empty)throw Error('Document import pending');
@@ -338,7 +434,12 @@ async function finishAccount(uid:string) {
   await db.recursiveDelete(imports);
   await db.recursiveDelete(db.collection('timelineAdConsent').doc(uid));
   const profile=db.collection('users').doc(uid);
+  if(erasePersonalData) await clearRemainingChats(profile);
   for(const key of ['avatars','ghostReveals','campaignInvitations','creatorLandingPages']) await db.recursiveDelete(profile.collection(key));
+  if(erasePersonalData) {
+    const pictures='users/'+uid+'/images/profileImage/';
+    await deleteMatches(db.collection('pendingProfileUploads').where('path','>=',pictures).where('path','<',pictures+'\uf8ff'));
+  }
   for(const key of ['campaignBookmarks','campaignDesignDrafts','campaignTranslationPreviews']) await db.recursiveDelete(db.collection(key).doc(uid));
   // Remove candidate copies and other administrators' bookmarks, leaving
   // campaign consents and billing records in their original collections.
@@ -358,26 +459,15 @@ async function finishAccount(uid:string) {
   await db.recursiveDelete(db.collection('user_settings').doc(uid));
   await db.collection('campaignAdmins').doc(uid).delete();
   const bucket=admin.storage().bucket();
-  for(const prefix of ['images/profileImage','uploads']) await bucket.deleteFiles({prefix:'users/'+uid+'/'+prefix+'/'});
+  for(const prefix of ['images/profileImage','uploads',...(erasePersonalData?['moments']:[])]) {
+    await bucket.deleteFiles({prefix:'users/'+uid+'/'+prefix+'/'});
+  }
   await bucket.deleteFiles({prefix:'analytics/'+uid+'/'});
   // The erasure marker prevents new holds. Only after file cleanup has
   // succeeded can we discard unused permits, object names and upload tokens.
   await db.recursiveDelete(db.collection('ownerStorage').doc(uid).collection('reservations'));
-  // Keep the balances and payment-provider bindings that settlement still reads at this path.
-  // Receipts and other business records in subcollections retain their original references.
-  await db.runTransaction(async tx=>{
-    const person=await tx.get(profile);
-    if(!person.exists)return;
-    const fields=['walletVersion','stripeCustomerId','stripeConnectAccountId','stripeDirectChargeAccountId',
-      'stripeConnectStatus','payoutsEnabled','isSeller','pendingEarnings','totalEarnings','credits','creditsPurchased',
-      'creditsSpent','creditsEarned','creditsRemainder','redeemableCredits','creditsFrozen','payoutsFrozen',
-      'pendingWithdrawal','sellerDebtCents','musicReserveSurplusMicros','creditsPurchasedRemainder',
-      'creditsSpentRemainder','creditsEarnedRemainder','sellerDisconnectRequested','sellerDisconnectRequestedAt',
-      'sellerDisconnectRequestedAccountId','sellerDisconnecting'];
-    const business=Object.fromEntries(fields.filter(k=>person.get(k)!=null).map(k=>[k,person.get(k)]));
-    if(fields.some(k=>k!=='walletVersion' && !!business[k]))tx.set(profile,business);
-    else tx.delete(profile);
-  });
+  if(erasePersonalData) await erasePrivateAccountData(profile);
+  else await minimizeBillingProfile(profile,false);
 }
 
 // Retire the public snapshot and the signal watched by already open pages together.
@@ -416,9 +506,11 @@ export const processAccountErasure = onDocumentWritten({document:'accountErasure
   const snapshot=event.data?.after;
   if(!snapshot?.exists || snapshot.get('phase')==='done') return;
   const job=snapshot.ref, db=job.firestore, uid=event.params.uid;
+  if(uid==='global' || uid!==job.id)return;
   const current=await job.get();
   if(current.get('step')!==snapshot.get('step')) return;
   const row=current.data()!;
+  const erasePersonalData=row.erasePersonalData===true;
   // An older request can already be past authentication on its next retry.
   // Keep the step unchanged until that step has also completed successfully.
   if(row.uploadsRevoked!==true) await db.runTransaction(async tx=>{
@@ -431,7 +523,8 @@ export const processAccountErasure = onDocumentWritten({document:'accountErasure
     // Older queued dashboard requests also need the delivery check. A console
     // deletion has already removed Auth and must continue to cleanup.
     try {
-      await admin.auth().getUser(uid);
+      const user=await admin.auth().getUser(uid);
+      if(Date.parse(user.metadata.creationTime)>current.createTime!.toMillis())throw Error('Account identity changed');
       await protectAccountPurchases(uid);
       await checkPendingOrders(uid);
       await db.runTransaction(tx=>assertDeletableAccount(tx,uid));
@@ -445,8 +538,9 @@ export const processAccountErasure = onDocumentWritten({document:'accountErasure
     const [avatar]=(await q.get()).docs;
     if(!avatar) next={phase:'profile'};
     else if(avatar.get('userId')===uid || avatar.get('deletionReceipt')===mediaKey([uid,avatar.id])) {
-      await eraseOwnedAvatar(uid,avatar.id,{retainComments:true});
-      next={phase:'feeds',avatar:avatar.id};
+      await eraseOwnedAvatar(uid,avatar.id,{retainComments:!erasePersonalData});
+      await eraseRetiredAvatarData(avatar.ref,uid,erasePersonalData);
+      next=erasePersonalData ? {phase:'avatars',after:avatar.id} : {phase:'feeds',avatar:avatar.id};
     } else {
       const more=await clearAvatarActivities(avatar.ref,uid,row.activityAvatar===avatar.id?row:{});
       next=more?{phase:'avatars',...(row.after && {after:row.after}),activityAvatar:avatar.id,...more}:
@@ -462,7 +556,7 @@ export const processAccountErasure = onDocumentWritten({document:'accountErasure
       const progress=row.receiptFeed && row.receiptFeed!==feed.id ?
         {phase:'feeds',avatar:avatar.id,...(row.afterFeed && {afterFeed:row.afterFeed})} : row;
       if(!progress.afterReceipt && !await clearReactions(feed.ref,uid)) next=progress;
-      else next=await retainTextPage(feed.ref,uid,progress) ??
+      else next=await clearTextPage(feed.ref,uid,progress,current.createTime!) ??
         {phase:'feeds',avatar:avatar.id,afterFeed:feed.id};
     }
   } else if(row.phase==='profile') {
@@ -472,14 +566,16 @@ export const processAccountErasure = onDocumentWritten({document:'accountErasure
       const afterVisit=await eraseAdVisitPage(uid,row.afterVisit);
       if(afterVisit)next={phase:'profile',afterVisit};
       else {
-        await finishAccount(uid);
+        await finishAccount(uid,erasePersonalData);
         next={phase:'done',completedAt:FieldValue.serverTimestamp()};
       }
     }
   } else throw new Error('Unknown erasure phase.');
   await db.runTransaction(async tx=>{
     if((await tx.get(job)).get('step')===row.step) {
-      tx.set(job,{...next,step:row.step+1,...(next.phase!=='done' && {uploadsRevoked:true,pagesRetired:true})});
+      if (next.phase==='done') await retainDeletedAccountRecords(tx,db,uid);
+      tx.set(job,{...next,step:row.step+1,...(erasePersonalData && {erasePersonalData:true}),
+        ...(next.phase!=='done' && {uploadsRevoked:true,pagesRetired:true})});
     }
   });
 });

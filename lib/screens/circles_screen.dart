@@ -431,8 +431,8 @@ class _GhostJournalState extends State<_GhostJournal> {
 }
 
 class GhostBalance extends StatefulWidget {
-  const GhostBalance({super.key, required this.uid, this.avatarId});
-  final String? avatarId;
+  const GhostBalance({super.key, required this.uid, required this.avatarId});
+  final String avatarId;
   final String uid;
   @override
   State<GhostBalance> createState() => _GhostBalanceState();
@@ -442,36 +442,27 @@ class _GhostBalanceState extends State<GhostBalance> {
   @override
   void initState() {
     super.initState();
-    if (widget.avatarId != null) {
-      GhostCreditService.prepare(widget.uid).ignore();
-    }
+    GhostCreditService.prepare(widget.uid).ignore();
   }
 
   late final wallet = FirebaseFirestore.instance
       .collection('ghostWallets')
       .doc(widget.uid)
       .collection('avatars')
-      .doc(widget.avatarId!)
+      .doc(widget.avatarId)
       .snapshots();
   @override
-  Widget build(BuildContext context) => widget.avatarId == null
-      ? ListTile(
-          leading: const Icon(Icons.receipt_long_outlined),
-          title: Text(
-            context.watch<LocalizationService>().t('circles.credits'),
+  Widget build(BuildContext context) =>
+      StreamBuilder<DocumentSnapshot<CircleRow>>(
+        stream: wallet,
+        builder: (ctx, s) => ListTile(
+          onTap: () =>
+              showGhostJournal(ctx, widget.uid, avatarId: widget.avatarId),
+          leading: const Icon(Icons.account_balance_wallet_outlined),
+          title: Text(ctx.watch<LocalizationService>().t('circles.credits')),
+          trailing: Text(
+            s.hasData ? "${s.data!.data()?['balance'] ?? 0}" : '…',
           ),
-          onTap: () => showGhostJournal(context, widget.uid),
-        )
-      : StreamBuilder<DocumentSnapshot<CircleRow>>(
-          stream: wallet,
-          builder: (ctx, s) => ListTile(
-            onTap: () =>
-                showGhostJournal(ctx, widget.uid, avatarId: widget.avatarId),
-            leading: const Icon(Icons.account_balance_wallet_outlined),
-            title: Text(ctx.watch<LocalizationService>().t('circles.credits')),
-            trailing: Text(
-              s.hasData ? "${s.data!.data()?['balance'] ?? 0}" : '…',
-            ),
-          ),
-        );
+        ),
+      );
 }

@@ -114,6 +114,25 @@ async function locateUnconfirmed(marker: Ref, names: string[]) {
   if (unresolved) throw Error('Voice lookup pending');
 }
 
+// A used-only slot is private avatar state. Keep the provider's retirement
+// queue until its last operation has actually succeeded.
+function hasPendingVoice(row:FirebaseFirestore.DocumentSnapshot) {
+  return row.get('voiceId') || row.get('retiredVoices')?.length || row.get('unconfirmedClones')?.length;
+}
+
+export async function retireTrainingSlots(uid:string,avatarId:string) {
+  const refs = (['voiceClonePreview','voiceClone','dynamics'] as const).map(service=>slot(uid,avatarId,service));
+  await refs[0].firestore.runTransaction(async tx=>{
+    const slots=await tx.getAll(...refs);
+    for(const row of slots) {
+      if(!row.exists)continue;
+      if(row.get('active') || row.get('voiceId'))throw Error('Avatar retirement incomplete');
+      if(!hasPendingVoice(row))tx.delete(row.ref);
+      else if(!row.get('removeWhenEmpty'))tx.update(row.ref,{removeWhenEmpty:true});
+    }
+  });
+}
+
 // A failed provider request must not strand an avatar in the deleting state.
 // The same cleanup covers replacement and a clone returned after deletion.
 export const retireAvatarVoices = onDocumentWritten({
@@ -148,6 +167,10 @@ export const retireAvatarVoices = onDocumentWritten({
     }
   }
   if (failed) throw Error('Voice deletion pending');
+  if (marker.get('removeWhenEmpty')) await marker.ref.firestore.runTransaction(async tx=>{
+    const current=await tx.get(marker.ref);
+    if (current.get('removeWhenEmpty') && !current.get('active') && !hasPendingVoice(current))tx.delete(marker.ref);
+  });
 });
 
 async function requireVoicePremium(tx: FirebaseFirestore.Transaction, uid: string) {

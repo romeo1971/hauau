@@ -39,6 +39,7 @@ exports.listAvatarBundles = listAvatarBundles;
 const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");
 const avatarPublication_1 = require("./avatarPublication");
+const galleryStorageTier_1 = require("./galleryStorageTier");
 const campaignSeats_1 = require("./campaignSeats");
 const mediaMoment_1 = require("./mediaMoment");
 const mediaPricing_1 = require("./mediaPricing");
@@ -51,7 +52,7 @@ const unavailable = () => new v1_1.https.HttpsError('failed-precondition', 'Dies
 const bundleReceipt = (uid, avatar, id, revision) => admin.firestore().collection('users').doc(uid)
     .collection('purchased_bundles').doc((0, mediaPricing_1.mediaKey)([avatar, id, String(revision)]));
 exports.bundleReceipt = bundleReceipt;
-async function readAvatarBundle(tx, doc, knownAvatar) {
+async function readAvatarBundle(tx, doc, knownAvatar, access = 'new') {
     const row = doc.data(), avatar = knownAvatar !== null && knownAvatar !== void 0 ? knownAvatar : await tx.get(doc.ref.parent.parent);
     if (!row || !Number.isSafeInteger(row.revision) || typeof row.title !== 'string' || !row.title.trim() ||
         !Array.isArray(row.items) || row.items.length < 2 || row.items.length > avatarBundleLimits_1.maxBundleFiles || !Number.isFinite(row.price) ||
@@ -64,7 +65,9 @@ async function readAvatarBundle(tx, doc, knownAvatar) {
         return avatar.ref.collection(mediaPricing_1.mediaFolders[item.mediaType]).doc(item.documentId);
     });
     const docs = knownAvatar ? await tx.getAll(...refs, { fieldMask: ['id', 'url', 'downloadRotation', 'originalFileName', 'durationMs', 'explicitContent',
-            'bundleOnlyIds', 'rightsMode', 'rightsReceipt', 'rightsUid', 'rightsAt', 'saleSuspended', 'storagePath', 'musicRights'] }) : await tx.getAll(...refs);
+            'storageTier', 'storageTierOwner', 'bundleOnlyIds', 'rightsMode', 'rightsReceipt', 'rightsUid', 'rightsAt', 'saleSuspended', 'storagePath', 'musicRights'] }) : await tx.getAll(...refs);
+    if (access === 'new' && (await (0, galleryStorageTier_1.usableGalleryMedia)(docs, tx)).length !== docs.length)
+        throw unavailable();
     const files = docs.map((file, index) => {
         const item = row.items[index];
         if (!file.exists || (file.get('id') || file.id) !== item.mediaId)
@@ -86,6 +89,8 @@ async function listAvatarBundles(data, uid) {
         const avatar = await tx.get(ref);
         if (!avatar.exists || !(0, avatarPublication_1.isLiveAvatar)(avatar) || avatar.get('deleting'))
             return { items: [], next: null };
+        if (data.embed === true && await (0, avatarPublication_1.privateChatDeadline)(avatar, tx) <= Date.now())
+            throw unavailable();
         let query = ref.collection('bundles').orderBy(admin.firestore.FieldPath.documentId()).limit(10);
         if (data.after)
             query = query.startAfter(data.after);
@@ -104,7 +109,7 @@ async function listAvatarBundles(data, uid) {
             selected.push(doc);
             fileCount += count;
         }
-        const receipts = uid ? await tx.getAll(...selected.map(doc => (0, exports.bundleReceipt)(uid, ref.id, doc.id, doc.get('revision'))), { fieldMask: ['revision', 'avatarId', 'bundleId', 'order'] }) : [];
+        const receipts = data.embed !== true && uid ? await tx.getAll(...selected.map(doc => (0, exports.bundleReceipt)(uid, ref.id, doc.id, doc.get('revision'))), { fieldMask: ['revision', 'avatarId', 'bundleId', 'order'] }) : [];
         const items = await Promise.all(selected.map(async (doc, index) => {
             if (receipts[index] && await (0, mediaBuyerAccess_1.ownsBundle)(tx, receipts[index]))
                 return null;

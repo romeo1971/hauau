@@ -278,6 +278,9 @@ class BrowserTextSelection {
   }
 }
 
+@JS('hauauProfileCatalog')
+external JSPromise<JSString?>? _profileCatalog(JSString url);
+
 Future<String?> releaseLocaleCatalog(String path) async {
   final release = html.document.documentElement?.dataset['hauauRelease'];
   if (release == null || release.isEmpty) return null;
@@ -285,6 +288,10 @@ Future<String?> releaseLocaleCatalog(String path) async {
     html.document.baseUri ?? Uri.base.toString(),
   ).resolve('assets/$path').replace(queryParameters: {'v': release});
   try {
+    if (globalContext.has('hauauProfileCatalog')) {
+      final pending = _profileCatalog(uri.toString().toJS);
+      if (pending != null) return (await pending.toDart)?.toDart;
+    }
     return await html.HttpRequest.getString(uri.toString());
   } on Object {
     return null;
@@ -1103,6 +1110,14 @@ class _BrowserNavigationBarState extends State<BrowserNavigationBar> {
   }
 }
 
+@JS('hauauHoldProfileStart')
+external JSFunction? _holdProfileStart(JSString part);
+VoidCallback? holdProfileStart(String part) {
+  if (!globalContext.has('hauauHoldProfileStart')) return null;
+  final ready = _holdProfileStart(part.toJS);
+  return ready == null ? null : () => ready.callAsFunction();
+}
+
 @JS('hauauRenderProfilePart')
 external JSFunction? get _renderProfilePart;
 bool get usesBrowserProfile => _renderProfilePart != null;
@@ -1124,6 +1139,13 @@ class BrowserProfilePart extends StatefulWidget {
 }
 
 class _BrowserProfilePartState extends State<BrowserProfilePart> {
+  VoidCallback? _ready;
+  @override
+  void initState() {
+    super.initState();
+    _ready = holdProfileStart(widget.part);
+  }
+
   web.HTMLElement? _slot;
   web.ResizeObserver? _observer;
   double? _height;
@@ -1149,6 +1171,7 @@ class _BrowserProfilePartState extends State<BrowserProfilePart> {
   @override
   void dispose() {
     _observer?.disconnect();
+    _ready?.call();
     _slot?.firstElementChild?.remove();
     super.dispose();
   }
@@ -1170,7 +1193,11 @@ class _BrowserProfilePartState extends State<BrowserProfilePart> {
           slot.style.width = '100%';
           _sync();
           final content = slot.firstElementChild;
-          if (content == null) return;
+          if (content == null) {
+            _ready?.call();
+            _ready = null;
+            return;
+          }
           _observer = web.ResizeObserver(
             ((
                   JSArray<web.ResizeObserverEntry> entries,
@@ -1183,9 +1210,18 @@ class _BrowserProfilePartState extends State<BrowserProfilePart> {
                       .getBoundingClientRect()
                       .height
                       .toDouble();
-                  if (height > 0 &&
-                      height != (_height ?? widget.initialHeight)) {
+                  if (height <= 0) return;
+                  final ready = _ready;
+                  _ready = null;
+                  if (height != (_height ?? widget.initialHeight)) {
                     setState(() => _height = height);
+                    if (ready != null) {
+                      WidgetsBinding.instance.addPostFrameCallback(
+                        (_) => ready(),
+                      );
+                    }
+                  } else {
+                    ready?.call();
                   }
                 })
                 .toJS,
@@ -2391,6 +2427,23 @@ Future<void> navigateTo(String url) async {
   try {
     html.window.location.href = url;
   } catch (_) {}
+}
+
+VoidCallback onPremiumReturn(VoidCallback resume) {
+  void show(html.Event event) {
+    if (event is html.PageTransitionEvent && event.persisted == true) resume();
+  }
+
+  html.window.addEventListener('pageshow', show);
+  return () => html.window.removeEventListener('pageshow', show);
+}
+
+void finishPremiumCancellation() {
+  final history = web.window.history;
+  history.replaceState(history.state, '', '${Uri.base.path}#/subscription');
+  if (getSessionStorage('hauau.editorCheckout') == '1') {
+    web.window.location.replace('/premium-checkout.html');
+  }
 }
 
 Future<bool> openEditorCheckout(Future<Uri?> Function() request) async {

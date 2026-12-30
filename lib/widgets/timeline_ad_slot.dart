@@ -2,6 +2,7 @@ import 'dart:async';
 import '../screens/circle_post_screen.dart';
 import '../services/circle_service.dart';
 import 'account_session_view.dart';
+import 'avatar_embed.dart';
 import 'circle_cover_image.dart';
 import 'dart:convert';
 import 'dart:math';
@@ -13,7 +14,7 @@ import 'package:provider/provider.dart';
 
 import '../services/localization_service.dart';
 import '../services/owner_start_session.dart';
-import 'package:firebase_auth/firebase_auth.dart';
+import '../services/embed_session.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/ghost_share_device.dart'
     if (dart.library.js_interop) '../web/ghost_share_device_web.dart';
@@ -131,7 +132,7 @@ Future<bool> showTimelineAdPreference(
 // This choice is separate from personalized follow-up advertising.
 final _guestMeasurement = ValueNotifier(false);
 String get _measurementKey =>
-    'timeline.measurement.v1.${FirebaseAuth.instance.app.options.projectId}';
+    'timeline.measurement.v1.${EmbedSession.auth.app.options.projectId}';
 Future<bool> _readMeasurement() async {
   try {
     // On web the legacy preference has a flutter. prefix. Read just that key
@@ -233,7 +234,7 @@ class TimelineAdDelivery {
     final login = currentOwnerLogin(), visit = _adKey();
     Map<String, dynamic> cursor = {};
     do {
-      final response = await FirebaseFunctions.instance
+      final response = await EmbedSession.functions
           .httpsCallable('timelineAdAction')
           .call({
             'action': 'deliver',
@@ -245,6 +246,7 @@ class TimelineAdDelivery {
       if (!current() || currentOwnerLogin() != login) return null;
       final result = response.data;
       if (result['ad'] is Map) {
+        if (EmbedSession.active && result['ad']['circle'] != null) return null;
         return TimelineAdDelivery(
           host,
           login,
@@ -264,7 +266,7 @@ Future<void> showTimelineOfferPopup(
   String? heroImageUrl,
   String? heroThumbnail,
 }) async {
-  final cart = TimelineCart.forAuth(FirebaseAuth.instance);
+  final cart = TimelineCart.forAuth(EmbedSession.auth);
   final row = TimelineCartItem(
     offer,
     avatarName: offer.occurrence['avatarName'] as String? ?? '',
@@ -309,7 +311,7 @@ class TimelineAdSlot extends StatefulWidget {
 
 class _TimelineAdSlotState extends State<TimelineAdSlot>
     with WidgetsBindingObserver {
-  final _functions = FirebaseFunctions.instanceFor(region: 'us-central1');
+  final _functions = EmbedSession.functions;
   String get _visit => widget.delivery.visit;
   Map<String, dynamic>? _ad;
   Timer? _timer;
@@ -326,7 +328,7 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
   int _visibilityEpoch = 0;
   bool get _current => mounted && currentOwnerLogin() == widget.login;
   Future<String>? _browser;
-  bool get _guest => FirebaseAuth.instance.currentUser?.isAnonymous != false;
+  bool get _guest => EmbedSession.auth.currentUser?.isAnonymous != false;
   bool _measured = false;
   Future<void>? _measuring;
   bool get _foreground =>
@@ -341,7 +343,7 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
         (!_guest || _measured || fields['event'] == 'measure') &&
             await _readMeasurement()
         ? await (_browser ??= shareDevice(
-            'timeline.ad.${FirebaseAuth.instance.app.options.projectId}.${widget.delivery.id}',
+            'timeline.ad.${EmbedSession.auth.app.options.projectId}.${widget.delivery.id}',
             _adKey,
           ))
         : null;
@@ -571,11 +573,14 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
           }
           if (result['circle'] is Map) {
             final circle = CircleRow.from(result['circle'] as Map);
-            if (FirebaseAuth.instance.currentUser?.isAnonymous != false) {
+            if (AvatarEmbed.of(context) != null) {
+              _remove();
+              return;
+            }
+            if (_guest) {
               await Navigator.pushNamed(context, '/sign-in');
             }
-            if (!mounted ||
-                FirebaseAuth.instance.currentUser?.isAnonymous != false) {
+            if (!mounted || _guest) {
               return;
             }
             await Navigator.push(
@@ -700,7 +705,7 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
                     )
                   : const Icon(Icons.trip_origin),
             )
-          : FirebaseAuth.instance.currentUser?.isAnonymous != false
+          : _guest
           ? IconButton(
               icon: const Icon(Icons.tune),
               tooltip: loc.t('campaignShop.privacy'),
@@ -718,9 +723,7 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
               onPressed: _viewed && !_busy ? () => _act('audio') : null,
               icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
             ),
-      trailing:
-          ad['circle'] != null &&
-              FirebaseAuth.instance.currentUser?.isAnonymous != false
+      trailing: ad['circle'] != null && _guest
           ? IconButton(
               icon: const Icon(Icons.tune),
               tooltip: loc.t('campaignShop.privacy'),

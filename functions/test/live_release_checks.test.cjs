@@ -329,6 +329,14 @@ test('legacy voice backups respect account erasure without retiring shared recor
 });
 
 test('premium checkout continues or closes with blocked storage and rejects foreign destinations',()=>{
+  const index=fs.readFileSync(require.resolve('../../web/index.html'),'utf8');
+  const redirect=index.slice(index.indexOf("if (location.hash === '#/subscription'"),index.indexOf('function homeDirectoryWasEmpty'));
+  for(const [marker,search,closes] of [['1','',true],['1','?premium_cancel=A123456789B123456789',false],[null,'',false]]){
+    const redirects=[];
+    vm.runInNewContext(redirect,{URLSearchParams,sessionStorage:{getItem:key=>key==='hauau.editorCheckout'?marker:null},
+      location:{hash:'#/subscription',search,replace:target=>redirects.push(target)}});
+    assert.deepEqual(redirects,closes?['/premium-checkout.html']:[]);
+  }
   const source=fs.readFileSync(require.resolve('../../web/premium-checkout.html'),'utf8').split('<script>')[1].split('</script>')[0];
   for(const target of ['https://checkout.stripe.com/c/pay/abc','https://example.invalid','']){
     const actions=[],button={hidden:true};
@@ -715,15 +723,18 @@ test('media return checks the requested origin, the actual browser and the activ
   let project='hauau-prod';
   const {appOrigin}=load('sellerOnboarding',{'./config':{activeProjectId:()=>project}},{process:{env:{}}});
   const home='https://hauau.de',www='https://www.hauau.de',local='http://127.0.0.1:8080';
-  for(const origin of [home,www]){
-    assert.equal(appOrigin(origin,origin,'mediaCheckout'),origin);
-    assert.equal(appOrigin(origin,local,'mediaCheckout'),'https://hauau-prod.web.app');
+  for(const flow of ['mediaCheckout','storageSubscription']){
+    project='hauau-prod';
+    for(const origin of [home,www]){
+      assert.equal(appOrigin(origin,origin,flow),origin);
+      assert.equal(appOrigin(origin,local,flow),'https://hauau-prod.web.app');
+    }
+    assert.equal(appOrigin(home,home),'https://hauau-prod.web.app');
+    assert.equal(appOrigin(local,local,flow),'https://hauau-prod.web.app');
+    project='hauau-dev';
+    assert.equal(appOrigin(local,local,flow),local);
+    assert.equal(appOrigin(home,home,flow),'https://hauau-dev.web.app');
   }
-  assert.equal(appOrigin(home,home),'https://hauau-prod.web.app');
-  assert.equal(appOrigin(local,local,'mediaCheckout'),'https://hauau-prod.web.app');
-  project='hauau-dev';
-  assert.equal(appOrigin(local,local,'mediaCheckout'),local);
-  assert.equal(appOrigin(home,home,'mediaCheckout'),'https://hauau-dev.web.app');
 });
 
 test('RAG source labels and similarity use only material that entered the prompt',async()=>{

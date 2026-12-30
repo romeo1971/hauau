@@ -45,6 +45,8 @@ const firestore_2 = require("firebase-functions/v2/firestore");
 const avatarAccess_1 = require("./avatarAccess");
 const avatarCommunity_1 = require("./avatarCommunity");
 const commentNames_1 = require("./commentNames");
+const commentNameHistory_1 = require("./commentNameHistory");
+const deletedAccountRecords_1 = require("./deletedAccountRecords");
 const mediaPricing_1 = require("./mediaPricing");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const campaignCatalog_1 = require("./campaignCatalog");
@@ -134,6 +136,8 @@ async function manageDeletedText(db, uid, data) {
     return db.runTransaction(async (tx) => {
         var _a;
         await checkPlatformAdmin(tx, uid);
+        if (data.action === 'businessDeleted')
+            return (0, deletedAccountRecords_1.readDisputeContacts)(tx, db, uid, data);
         if (data.action === 'listDeleted') {
             let query = db.collectionGroup(collection).where('authorDeleted', '==', true)
                 .orderBy(firestore_1.FieldPath.documentId()).limit(26);
@@ -144,6 +148,7 @@ async function manageDeletedText(db, uid, data) {
                 var _a, _b, _c, _d, _e, _f;
                 return ({
                     path: deletedPath(doc.ref.path, collection), text: (_a = doc.get('comment')) !== null && _a !== void 0 ? _a : '',
+                    displayName: (0, commentNames_1.commentName)(doc.get('displayName')),
                     createdAt: (_d = (_c = (_b = doc.get('createdAt')) === null || _b === void 0 ? void 0 : _b.toMillis) === null || _c === void 0 ? void 0 : _c.call(_b)) !== null && _d !== void 0 ? _d : null,
                     note: (_e = doc.get('adminNote')) !== null && _e !== void 0 ? _e : '', version: (_f = doc.get('adminNoteVersion')) !== null && _f !== void 0 ? _f : 0,
                 });
@@ -159,6 +164,13 @@ async function manageDeletedText(db, uid, data) {
         const target = data.held === true ? held : post;
         if (avatar.get('deleting') || !target.exists || target.get('authorDeleted') !== true || (post.exists && held.exists))
             throw denied();
+        if (data.action === 'historyDeleted') {
+            const proof = await tx.get(feed.collection('receipts').doc(ref.id));
+            const history = await (0, commentNameHistory_1.readCommentHistory)(tx, proof, data.after);
+            if (history.reference)
+                (0, deletedAccountRecords_1.recordAccess)(tx, db, uid, history.reference, 'history');
+            return history;
+        }
         const version = (_a = target.get('adminNoteVersion')) !== null && _a !== void 0 ? _a : 0;
         if (data.version !== version)
             throw new https_1.HttpsError('aborted', 'Comment changed.');
@@ -180,7 +192,7 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
     if (!auth || ((_a = auth.token.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) === 'anonymous')
         throw denied();
     const uid = auth.uid, { avatarId, kind, id, action } = data !== null && data !== void 0 ? data : {};
-    if (['listDeleted', 'noteDeleted', 'deleteDeleted'].includes(action))
+    if (['listDeleted', 'noteDeleted', 'deleteDeleted', 'historyDeleted', 'businessDeleted'].includes(action))
         return manageDeletedText(admin.firestore(), uid, data);
     if (!(0, mediaPricing_1.validMediaId)(avatarId) || !(0, mediaPricing_1.validMediaId)(id) || !['text', 'video'].includes(kind))
         throw denied();

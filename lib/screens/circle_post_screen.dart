@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'package:video_player/video_player.dart';
 import '../services/circle_service.dart';
 import '../services/localization_service.dart';
+import '../services/public_avatar_service.dart' show PrivateChatExpiry;
 import 'deferred_avatar_chat.dart';
 import '../widgets/media/parental_advisory.dart';
 import '../web/web_helpers.dart' as web;
@@ -38,6 +39,9 @@ class _CirclePostScreenState extends State<CirclePostScreen>
   String? session;
   int confirmed = 0, generation = 0;
   Timer? finalCheckpoint, unlockTimer;
+  final _chatExpiry = PrivateChatExpiry();
+  int _chatUntil = 0;
+  bool get _chatAvailable => _chatUntil > DateTime.now().millisecondsSinceEpoch;
   bool unlocked = false, presenting = false;
   bool get staticPost =>
       post?['type'] == 'image' || post?['type'] == 'document';
@@ -63,6 +67,7 @@ class _CirclePostScreenState extends State<CirclePostScreen>
 
   @override
   void dispose() {
+    _chatExpiry.cancel();
     discussion?.clear();
     final token = session, row = post, controller = player;
     if (current &&
@@ -116,6 +121,8 @@ class _CirclePostScreenState extends State<CirclePostScreen>
   }
 
   void invalidate(Object failure) {
+    _chatExpiry.cancel();
+    _chatUntil = 0;
     discussion?.clear();
     discussion = null;
     widget.service.forgetPlayback();
@@ -144,6 +151,7 @@ class _CirclePostScreenState extends State<CirclePostScreen>
       error = null;
     });
     try {
+      final requested = DateTime.now().millisecondsSinceEpoch;
       final result = await call('open', {
         if (requestedIndex != null) 'postIndex': requestedIndex,
       });
@@ -197,6 +205,20 @@ class _CirclePostScreenState extends State<CirclePostScreen>
         discussion?.clear();
         discussion = null;
       }
+      final duration = result['privateChatForMs'];
+      _chatUntil =
+          result['chatReady'] == true && duration is int && duration > 0
+          ? requested + duration
+          : 0;
+      _chatExpiry.watch(_chatAvailable ? _chatUntil : 0, () {
+        if (!current || _chatAvailable) return;
+        // A renewal may already have extended the term. The open call reuses
+        // the confirmed media version and the current player.
+        setState(() {
+          _chatUntil = 0;
+        });
+        if (!busy) unawaited(load());
+      });
       setState(() {
         redeemed = result['owned'] == true;
         post = result;
@@ -531,16 +553,19 @@ class _CirclePostScreenState extends State<CirclePostScreen>
                       : '${loc.t('circles.claim')} (+${row['points']})',
                 ),
               ),
-            if (done && row['chatReady'] == true)
+            if (done && _chatAvailable)
               FilledButton.icon(
                 onPressed: busy
                     ? null
                     : () async {
-                        if (busy) return;
+                        if (busy || !_chatAvailable) return;
                         setState(() => busy = true);
                         try {
                           await controller?.pause();
-                          if (context.mounted && current)
+                          if (context.mounted &&
+                              current &&
+                              post == row &&
+                              _chatAvailable) {
                             await openCircleAvatarChat(
                               context,
                               widget.service.avatarId,
@@ -549,6 +574,7 @@ class _CirclePostScreenState extends State<CirclePostScreen>
                               row['total'] as int,
                               uid!,
                             );
+                          }
                         } finally {
                           if (mounted) setState(() => busy = false);
                         }

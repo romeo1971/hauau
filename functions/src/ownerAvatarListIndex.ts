@@ -49,9 +49,14 @@ export async function syncOwnerListRow(source: FirebaseFirestore.DocumentReferen
     ))];
     if (!owners.length) return;
     const refs = owners.map(uid => db.collection('ownerAvatarLists').doc(uid).collection('cards').doc(source.id));
-    const existing = await tx.getAll(...refs);
+    const snapshots = await tx.getAll(...refs, ...owners.map(uid => db.collection('accountErasures').doc(uid)));
+    const existing = snapshots.slice(0, refs.length);
     const expected = ownerListIndex(current);
     for (const [index, row] of existing.entries()) {
+      if (snapshots[refs.length + index].exists) {
+        if (row.exists) tx.delete(row.ref);
+        continue;
+      }
       const next = owners[index] === owner ? expected : null;
       if (!writeProjection(tx, row, next)) continue;
       const sizeChanged = row.exists !== (next !== null);
@@ -87,7 +92,8 @@ export const prepareOwnerAvatarList = onCall({region: 'us-central1'}, async requ
   const db = admin.firestore();
   const meta = db.collection('ownerAvatarLists').doc(uid);
   return db.runTransaction(async tx => {
-    const state = await tx.get(meta);
+    const [state, erasure] = await tx.getAll(meta, db.collection('accountErasures').doc(uid));
+    if (erasure.exists) throw new HttpsError('permission-denied', 'Account unavailable.');
     if (state.get('complete') === true) return {complete: true};
 
     const cursor = state.get('through');

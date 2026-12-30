@@ -260,9 +260,12 @@ void main() {
       await tester.pump();
       final unmute = find.byTooltip('hero.unmute');
       expect(platform.volumes[1], 0);
+      final buttonSize = tester.getSize(find.byType(IconButton));
+      expect(buttonSize.shortestSide, greaterThanOrEqualTo(48));
+      // A card-sized switch intercepts clicks on the web toolbar and action rail.
       expect(
-        tester.getSize(find.byType(IconButton)).shortestSide,
-        greaterThanOrEqualTo(48),
+        tester.getSemantics(find.byType(HeroSoundButton)).rect.size,
+        buttonSize,
       );
       await tester.tap(unmute);
       await tester.pump();

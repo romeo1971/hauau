@@ -10,6 +10,7 @@ import '../models/media_models.dart';
 import '../services/media_service.dart';
 import '../services/avatar_section_session.dart';
 import '../services/playlist_service.dart';
+import '../services/playlist_gallery_access.dart';
 import '../theme/app_theme.dart';
 import 'playlist_media_assets_screen.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -36,6 +37,22 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   final bool _showTimeline = true; // Toggle: Timeline sichtbar
   final _mediaSvc = MediaService();
   final _playlistSvc = PlaylistService();
+  PlaylistGalleryAccess? _access;
+  bool _canUse(AvatarMedia media) => _access?.allows(media) == true;
+
+  void _accessChanged() {
+    if (!mounted) return;
+    _audio.recheckAccess();
+    setState(() {
+      if (_access?.current != true) {
+        _loadFailed = true;
+        _allMedia.clear();
+        _assets.clear();
+        _timeline.clear();
+      }
+    });
+  }
+
   List<AvatarMedia> _allMedia = [];
   var _links = PlaylistMediaLinks([], []);
   var _loadedEntryIds = <String>{};
@@ -107,6 +124,9 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   }
 
   Future<void> _setTimelineItemMinutes(int index, int minutes) {
+    if (index >= _timeline.length || !_canUse(_timeline[index])) {
+      return Future.value();
+    }
     final id = _getTimelineEntryId(index);
     final selected = minutes.clamp(1, 30);
     final seconds = selected * 60;
@@ -121,6 +141,9 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   }
 
   Future<void> _toggleEntryActivity(int index) {
+    if (index >= _timeline.length || !_canUse(_timeline[index])) {
+      return Future.value();
+    }
     final id = _getTimelineEntryId(index);
     final enabled = !(_itemEnabled[id] ?? true);
     return _editTimelineEntry(id, _itemEnabled, enabled, {'activity': enabled});
@@ -137,6 +160,12 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     setState(() => values[id] = value);
     return _queueTimelineWrite(() async {
       try {
+        final index = _timelineEntryIds.indexOf(id);
+        if (index < 0 ||
+            index >= _timeline.length ||
+            !_canUse(_timeline[index])) {
+          throw StateError('Timeline entry unavailable');
+        }
         await _playlistSvc.updateTimelineEntry(
           playlist.avatarId,
           playlist.id,
@@ -164,7 +193,9 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   late final AnimationController _pulseCtrl;
   late final Animation<double> _pulse;
 
-  final _audio = PlaylistAudio();
+  late final _audio = PlaylistAudio(
+    canPlay: (url) => _assets.any((m) => m.url == url && _canUse(m)),
+  );
   bool _loading = false; // Ladezustand für sanfte UI
   bool _firstLoadDone = false; // verhindert flackernde Start-UI
   bool _loadFailed = false;
@@ -254,6 +285,11 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
 
   @override
   void dispose() {
+    final access = _access;
+    if (access != null) {
+      access.removeListener(_accessChanged);
+      unawaited(_pendingTimelineWrite.whenComplete(access.dispose));
+    }
     // Puls-Animation freigeben
     try {
       _pulseCtrl.dispose();
@@ -412,7 +448,17 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
       final avatarId = widget.playlist.avatarId;
       final playlistId = widget.playlist.id;
 
-      final visit = AvatarSectionSession.lookup(avatarId);
+      final visit = AvatarSectionSession.forCurrentOwner(avatarId);
+      if (visit == null) throw StateError('Playlist owner unavailable');
+      if (!visit.hasLiveOwner) await AvatarSectionSession.avatar(avatarId);
+      if (!mounted ||
+          !identical(visit, AvatarSectionSession.lookup(avatarId))) {
+        return;
+      }
+      if (!identical(_access?.visit, visit)) {
+        _access?.dispose();
+        _access = PlaylistGalleryAccess(visit)..addListener(_accessChanged);
+      }
       final (mediaList, assets2, items2, data) = await (
         _mediaSvc.list(avatarId, visit: visit),
         _playlistSvc.listAssets(
@@ -424,7 +470,12 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
         _playlistSvc.listTimelineItems(avatarId, playlistId, visit: visit),
         _playlistSvc.playlistFields(avatarId, playlistId, visit: visit),
       ).wait;
-      if (!mounted) return;
+      if (!mounted ||
+          _access?.current != true ||
+          !identical(_access?.visit, visit)) {
+        return;
+      }
+      _access!.useLoadedRows();
       _allMedia = mediaList;
 
       _links = PlaylistMediaLinks(mediaList, assets2);
@@ -519,7 +570,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     for (int i = 0; i < medias.length; i += batchSize) {
       final batch = medias.sublist(i, (i + batchSize).clamp(0, medias.length));
       final futures = batch
-          .where((m) => m.coverImages == null && m.url.isNotEmpty)
+          .where((m) => m.coverImages == null && m.url.isNotEmpty && _canUse(m))
           .map((m) async {
             try {
               return MapEntry(m.identity, await coverSvc.getCoverImages(m));
@@ -536,7 +587,9 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
           for (var k = 0; k < items.length; k++) {
             final media = items[k];
             final covers = byId[media.identity];
-            if (covers != null) items[k] = media.withCovers(covers);
+            if (covers != null && _canUse(media)) {
+              items[k] = media.withCovers(covers);
+            }
           }
         }
       });
@@ -545,6 +598,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
 
   List<AvatarMedia> get _filtered {
     final list = _allMedia.where((m) {
+      if (!_canUse(m)) return false;
       switch (_tab) {
         case 'images':
           if (m.type != AvatarMediaType.image) return false;
@@ -1365,9 +1419,11 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   Future<void> _persistTimelineItems() async {
     var startSec = 0;
     final rows = <Map<String, dynamic>>[];
+    final sources = <String, AvatarMedia>{};
     for (var i = 0; i < _timeline.length; i++) {
       final media = _timeline[i];
       final id = _getTimelineEntryId(i);
+      sources[id] = media;
       final delay = _itemDelaySec[id] ?? 60;
       rows.add({
         'id': id,
@@ -1385,6 +1441,33 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     }
     final playlist = widget.playlist;
     return _queueTimelineWrite(() async {
+      if (_access?.current != true) return;
+      // Retain existing references. Never publish a new occurrence that
+      // became unavailable while another timeline write was pending.
+      final rejected = sources.keys
+          .where(
+            (id) => !_loadedEntryIds.contains(id) && !_canUse(sources[id]!),
+          )
+          .toSet();
+      if (rejected.isNotEmpty) {
+        rows.removeWhere((row) => rejected.contains(row['id']));
+        var start = 0;
+        for (final row in rows) {
+          row['startSec'] = start;
+          start += row['delaySec'] as int;
+        }
+        if (mounted) {
+          setState(() {
+            for (final id in rejected) {
+              final index = _timelineEntryIds.indexOf(id);
+              if (index < 0) continue;
+              _timelineEntryIds.removeAt(index);
+              _timeline.removeAt(index);
+              _timelineKeys.removeAt(index);
+            }
+          });
+        }
+      }
       await _playlistSvc.writeTimelineItems(
         playlist.avatarId,
         playlist.id,
@@ -1396,8 +1479,13 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   }
 
   Future<void> _queueTimelineWrite(Future<void> Function() action) {
+    final access = _access;
     _pendingTimelineWrite = _pendingTimelineWrite
-        .then((_) => action())
+        .then((_) async {
+          if (access != null && access.current && identical(access, _access)) {
+            await action();
+          }
+        })
         .catchError((Object error) {
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
@@ -1415,11 +1503,15 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   }
 
   Future<void> _removeAsset(AvatarMedia media) async {
-    if (!_removing.add(media.identity)) return;
+    final access = _access;
+    if (access == null || !access.current || !_removing.add(media.identity)) {
+      return;
+    }
     try {
       if (!await confirmPlaylistAssetRemoval(context, media)) return;
       final keys = _links.keysFor(media).toList();
       for (final key in keys) {
+        if (!mounted || !access.current || !identical(access, _access)) return;
         await _playlistSvc.changeAsset(
           widget.playlist.avatarId,
           widget.playlist.id,
@@ -1438,6 +1530,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
           _loadedEntryIds.remove(_timelineEntryIds.removeAt(i));
         }
       });
+      _audio.recheckAccess();
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1542,6 +1635,12 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
           itemCount: view.length,
           itemBuilder: (context, i) {
             final m = view[i];
+            if (!_canUse(m)) {
+              return LockedPlaylistFile(
+                media: m,
+                onRemove: () => _removeAsset(m),
+              );
+            }
             final usage = _timeline.where(m.isSameItem).length;
 
             // Für Audio: Column mit Kachel oben + Buttons unten
@@ -1569,6 +1668,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                       ),
                       child: GestureDetector(
                         onTap: () async {
+                          if (!_canUse(m)) return;
                           setState(() {
                             _timeline.add(m);
                             _timelineKeys.add(UniqueKey());
@@ -1690,6 +1790,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
               ),
               child: GestureDetector(
                 onTap: () async {
+                  if (!_canUse(m)) return;
                   setState(() {
                     _timeline.add(m);
                     _timelineKeys.add(UniqueKey());
@@ -1772,24 +1873,57 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
 
   Future<void> _openAssetsPicker() async {
     // Thumbnails are recovered lazily for the items shown by the picker.
-    if (!mounted) return;
+    final access = _access;
+    if (!mounted || access == null || !access.current) return;
+    _audio.pause();
     final result = await Navigator.push<List<AvatarMedia>>(
       context,
       MaterialPageRoute(
         builder: (_) => PlaylistMediaAssetsScreen(
+          access: access,
           avatarId: widget.playlist.avatarId,
           playlistId: widget.playlist.id,
           preselected: _assets,
         ),
       ),
     );
-    if (result != null && mounted) {
+    if (result != null && mounted && access.current) {
       final before = _assets.map((m) => m.identity).toSet();
       final after = result.map((m) => m.identity).toSet();
       if (before.length != after.length || !before.containsAll(after)) {
         await _load(assetsChanged: true);
       }
     }
+  }
+
+  Future<void> _removeLockedEntry(String id) async {
+    final loc = context.read<LocalizationService>();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(loc.t('profile.remove')),
+        content: Text(loc.t('playlists.removeTimeline')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(loc.t('buttons.cancel')),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(loc.t('profile.remove')),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || _access?.current != true) return;
+    final index = _timelineEntryIds.indexOf(id);
+    if (index < 0) return;
+    setState(() {
+      _timeline.removeAt(index);
+      _timelineKeys.removeAt(index);
+      _timelineEntryIds.removeAt(index);
+    });
+    await _persistTimelineItems();
   }
 
   Widget _buildTimelinePane() {
@@ -1845,6 +1979,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                     onReorder: (oldIndex, newIndex) async {
                       // Defensive checks
                       if (oldIndex < 0 || oldIndex >= _timeline.length) return;
+                      if (!_canUse(_timeline[oldIndex])) return;
                       if (oldIndex >= _timelineKeys.length) return;
                       if (newIndex > _timeline.length) {
                         newIndex = _timeline.length;
@@ -1896,7 +2031,18 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                 : _timelineKeys.length);
                         i++
                       )
-                        if (i < _timeline.length && i < _timelineKeys.length)
+                        if (!_canUse(_timeline[i]))
+                          SizedBox(
+                            key: _timelineKeys[i],
+                            height: 64,
+                            child: LockedPlaylistFile(
+                              media: _timeline[i],
+                              onRemove: () =>
+                                  _removeLockedEntry(_getTimelineEntryId(i)),
+                            ),
+                          )
+                        else if (i < _timeline.length &&
+                            i < _timelineKeys.length)
                           Material(
                             key: _timelineKeys[i],
                             color: Colors.transparent,
@@ -2296,11 +2442,16 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
           );
         },
         onWillAcceptWithDetails: (m) {
+          if (!_canUse(m.data)) return false;
           setState(() => _timelineHover = true);
           return true;
         },
         onLeave: (m) => setState(() => _timelineHover = false),
         onAcceptWithDetails: (m) {
+          if (!_canUse(m.data)) {
+            setState(() => _timelineHover = false);
+            return;
+          }
           setState(() {
             _timeline.add(m.data);
             _timelineKeys.add(UniqueKey());

@@ -5,12 +5,12 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../theme/app_theme.dart';
 import '../models/avatar_data.dart' as model;
 import '../widgets/app_drawer.dart';
+import '../widgets/avatar_embed.dart';
 import '../widgets/chat_hero_video.dart';
 import '../services/avatar_service.dart';
 import '../services/account_profile_documents.dart';
 import '../services/feed_count_window.dart';
 import '../widgets/guest_avatar_discovery.dart';
-import '../services/ghost_avatar_share.dart';
 import '../services/chat_capabilities.dart';
 import '../services/avatar_guide_draft.dart';
 import '../services/owner_start_session.dart';
@@ -162,9 +162,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       child: GestureDetector(
         onTap: enabled ? () => _copyEmbed(avatarId) : null,
         child: Container(
-          height: 24,
           constraints: const BoxConstraints(minHeight: 24),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
           decoration: BoxDecoration(
             gradient: const LinearGradient(
               colors: [Color(0xFFE91E63), AppColors.lightBlue],
@@ -175,15 +174,18 @@ class _AvatarListScreenState extends State<AvatarListScreen>
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
-            children: const [
-              Icon(Icons.link, size: 14, color: Colors.white),
-              SizedBox(width: 6),
-              Text(
-                'Embed-Link',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
+            children: [
+              const Icon(Icons.link, size: 14, color: Colors.white),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  context.watch<LocalizationService>().t('storage.embed'),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
@@ -802,7 +804,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
           'moments': loc.t('sharedMoments.title'),
           'playlists': loc.t('playlists.title'),
           'facts': 'Fakten prüfen',
-          'embed': 'Embed-Link',
+          'embed': loc.t('storage.embed'),
           'resume': loc.t('avatars.setup.resume'),
         },
         'glyphs': {
@@ -924,8 +926,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
           context.read<LocalizationService>().t('avatars.premiumEmbed'),
         ),
         action: SnackBarAction(
-          label: 'Premium',
-          onPressed: () => Navigator.pushNamed(context, '/payment-overview'),
+          label: context.read<LocalizationService>().t('storage.subscription'),
+          onPressed: () => Navigator.pushNamed(context, '/subscription'),
         ),
       ),
     );
@@ -954,7 +956,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     final origin = kIsWeb
         ? Uri.base.origin
         : 'https://${owner.project}.web.app';
-    final url = GhostAvatarShare.url(origin, id, null);
+    final url = avatarEmbedLink(origin, id);
     try {
       await Clipboard.setData(ClipboardData(text: url));
     } on PlatformException {
@@ -962,7 +964,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         await showDialog<void>(
           context: context,
           builder: (ctx) => AlertDialog(
-            title: const Text('Embed-Link'),
+            title: Text(loc.t('storage.embed')),
             content: SelectableText(url),
           ),
         );

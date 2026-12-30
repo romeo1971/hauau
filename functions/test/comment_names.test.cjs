@@ -102,7 +102,7 @@ test('visible IDs only, no name copies for new rows, correct @ for nested and se
   assert.equal((await read(nested.id)).names[nested.id].replyToName,'');
 });
 
-test('a deleted author and mentions stay anonymous even when a profile reappears',async()=>{
+test('a deleted author and mentions retain the original public name even when a profile reappears',async()=>{
   const {author,other,threads,change}=await fixture();
   const root=threads.doc(),reply=threads.doc();
   await change(author,{action:'comment',requestId:root.id,text:'Original'});
@@ -110,8 +110,13 @@ test('a deleted author and mentions stay anonymous even when a profile reappears
   await root.update({displayName:'Final',authorDeleted:true});
   await author.update({displayName:'Another name'});
   const result=await change(other,{action:'visibleNames',ids:[root.id,reply.id]});
-  assert.deepEqual(result.names[root.id],{displayName:'',authorDeleted:true});
-  assert.deepEqual(result.names[reply.id],{displayName:'Mira',mine:true,replyToName:'',replyToDeleted:true,replyToId:root.id});
+  assert.deepEqual(result.names[root.id],{displayName:'Final',authorDeleted:true});
+  assert.deepEqual(result.names[reply.id],{displayName:'Mira',mine:true,replyToName:'Final',replyToDeleted:true,replyToId:root.id});
+  await root.update({displayName:admin.firestore.FieldValue.delete()});
+  const old=await change(other,{action:'visibleNames',ids:[root.id,reply.id]});
+  assert.deepEqual(old.names[root.id],{displayName:'',authorDeleted:true});
+  assert.equal(old.names[reply.id].replyToName,'');
+  assert.equal(old.names[reply.id].replyToDeleted,true);
   await assert.rejects(change(other,{action:'comment',requestId:threads.doc().id,
     rootId:root.id,text:'Blocked'}),{code:'failed-precondition'});
   await change(other,{action:'comment',requestId:threads.doc().id,

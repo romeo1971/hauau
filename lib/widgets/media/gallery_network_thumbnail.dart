@@ -7,6 +7,7 @@ import 'package:flutter/painting.dart';
 import 'package:http/http.dart' as http;
 
 import '../../services/avatar_section_session.dart';
+import '../../services/embed_session.dart';
 
 class GalleryNetworkThumbnail extends ImageProvider<GalleryNetworkThumbnail> {
   const GalleryNetworkThumbnail(
@@ -50,7 +51,7 @@ class GalleryNetworkThumbnail extends ImageProvider<GalleryNetworkThumbnail> {
         uri.path != '/imageThumbnail') {
       return NetworkImage(url);
     }
-    final auth = FirebaseAuth.instance;
+    final auth = EmbedSession.auth;
     if (!managed(uri, auth.app.options.projectId)) return NetworkImage(url);
     return GalleryNetworkThumbnail(
       session,
@@ -117,16 +118,16 @@ class GalleryNetworkThumbnail extends ImageProvider<GalleryNetworkThumbnail> {
         final user = owner;
         final headers = <String, String>{};
         if (user != null &&
-            managed(uri, FirebaseAuth.instance.app.options.projectId)) {
+            managed(uri, EmbedSession.auth.app.options.projectId)) {
           final token = await user.getIdToken();
-          if (token == null || FirebaseAuth.instance.currentUser != user) {
+          if (token == null || EmbedSession.auth.currentUser != user) {
             throw StateError('Session changed');
           }
           headers['Authorization'] = 'Bearer $token';
         }
         final response = await http.get(uri, headers: headers);
         if (response.statusCode != 200 ||
-            (user != null && FirebaseAuth.instance.currentUser != user)) {
+            (user != null && EmbedSession.auth.currentUser != user)) {
           throw StateError('Thumbnail unavailable');
         }
         final bytes = response.bodyBytes;

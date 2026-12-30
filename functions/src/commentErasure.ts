@@ -1,5 +1,7 @@
-import {FieldPath, FieldValue} from 'firebase-admin/firestore';
+import {closedHistory,deletedAccountKey} from './commentNameHistory';
+import {FieldPath, FieldValue, Timestamp} from 'firebase-admin/firestore';
 import {mediaKey, validMediaId} from './mediaPricing';
+import {commentName} from './commentNames';
 
 type Doc = FirebaseFirestore.DocumentSnapshot;
 type Tx = FirebaseFirestore.Transaction;
@@ -22,16 +24,29 @@ export function textReport(feed: FirebaseFirestore.DocumentReference, id: string
   return feed.parent.parent!.collection('commentReports').doc(prefix + 'text-' + id);
 }
 
-// Keep the text, thread links, moderation state and idempotency proof. The
-// private author reference and all previous public name hints must go together.
-export function retireComment(tx: Tx, uid: string, proof: Doc, row: Doc, ticket: Doc, replyTo: unknown) {
+export function retireTextReport(tx: Tx, ticket: Doc, name='') {
+  tx.update(ticket.ref, {authorDeleted:true, author:null, name:name || FieldValue.delete()});
+}
+
+// Only a receipt with a known author exposed a public name to other readers.
+// Digest-only comments must not gain an identity when the account disappears.
+export function retireComment(tx: Tx, uid: string, proof: Doc, row: Doc, ticket: Doc, replyTo: unknown,
+  profile: Doc, end = Timestamp.now()) {
   const avatar = proof.ref.parent.parent!.parent.parent!;
+  const known = row.exists && proof.get('uid')===uid && profile.createTime &&
+    profile.createTime.valueOf() <= end.valueOf() && profile.createTime.valueOf() <= proof.createTime!.valueOf();
+  const name = known ? commentName(profile.get('displayName')) : '';
   if (row.exists) {
-    tx.update(row.ref, {authorDeleted:true, displayName:FieldValue.delete(),
+    tx.update(row.ref, {authorDeleted:true, displayName:name || FieldValue.delete(),
       profileName:FieldValue.delete(), replyToName:FieldValue.delete()});
   }
-  if (ticket.exists) tx.update(ticket.ref, {authorDeleted:true, author:null, name:FieldValue.delete()});
+  if (ticket.exists) retireTextReport(tx,ticket,name);
   tx.set(proof.ref, {authorDeleted:true, authorKey:mediaKey(['account',avatar.id,uid]),
+    ...(known ? closedHistory(proof,profile,end) :
+      // A member may have posted before creating a profile. No public name
+      // is inferred. Contact lookup must verify the Auth creation date.
+      row.exists && proof.get('uid')===uid && !proof.get('historyKey') &&
+        proof.createTime!.valueOf()<=end.valueOf() && {accountRef:deletedAccountKey(uid)}),
     ...(proof.get('digest') && {digest:proof.get('digest')}), ...(validMediaId(replyTo) && {replyTo})});
   tx.delete(proof.ref.parent.parent!.collection('authorChecks').doc(proof.id));
 }
@@ -50,14 +65,15 @@ export async function retireAvatarComments(db: FirebaseFirestore.Firestore, uid:
       const proofs = batch.docs.filter(p => p.get('uid') === uid &&
         /^avatars\/[^/]+\/community\/(feed|post-[a-f0-9]{64})\/receipts\/[a-zA-Z0-9]{20}$/.test(p.ref.path));
       if (proofs.length) {
-        const rows = await tx.getAll(...proofs.flatMap(p => {
+        const [profile,...rows] = await tx.getAll(db.collection('users').doc(uid),...proofs.flatMap(p => {
           const feed = p.ref.parent.parent!;
           return [feed.collection('threads').doc(p.id), feed.collection('heldComments').doc(p.id),
             textReport(feed,p.id)];
-        }), {fieldMask:['parentCommentId','status']});
+        }), {fieldMask:['parentCommentId','displayName']});
+        const end = profile.readTime;
         for (const [i,proof] of proofs.entries()) {
           const row = rows[i*3].exists ? rows[i*3] : rows[i*3+1];
-          retireComment(tx,uid,proof,row,rows[i*3+2],proof.get('replyTo') ?? row.get('parentCommentId'));
+          retireComment(tx,uid,proof,row,rows[i*3+2],proof.get('replyTo') ?? row.get('parentCommentId'),profile,end);
         }
       }
       return batch.size === 40 ? batch.docs[39].ref.path : undefined;

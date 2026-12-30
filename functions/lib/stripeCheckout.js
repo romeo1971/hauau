@@ -318,10 +318,12 @@ exports.createCreditsCheckoutSession = (0, https_1.onCall)({ region: 'us-central
     return startCreditsPackage(getStripe(), req.auth.uid, (_b = req.data) !== null && _b !== void 0 ? _b : {});
 });
 exports.manageCreditSubscription = (0, https_1.onCall)({ region: 'us-central1' }, async (req) => {
-    var _a;
+    var _a, _b;
     if (!req.auth)
         throw new https_1.HttpsError('unauthenticated', 'Sign in to manage your subscription');
-    const { action, plan, orderId } = (_a = req.data) !== null && _a !== void 0 ? _a : {};
+    if (((_a = req.data) === null || _a === void 0 ? void 0 : _a.expectedUserId) !== undefined && req.data.expectedUserId !== req.auth.uid)
+        throw new https_1.HttpsError('permission-denied', 'Account changed');
+    const { action, plan, orderId } = (_b = req.data) !== null && _b !== void 0 ? _b : {};
     if (!['start', 'status', 'cancel'].includes(action))
         throw new https_1.HttpsError('invalid-argument', 'Unknown action');
     if (action === 'status' && req.data.accountDeletion === true)
@@ -474,13 +476,16 @@ exports.stripeWebhook = functions
         (event.type === 'checkout.session.async_payment_succeeded' && ((_e = event.data.object.metadata) === null || _e === void 0 ? void 0 : _e.type) === 'credits_purchase')) {
         const session = event.data.object;
         const md = session.metadata || {};
-        if (md.type === 'storage_subscription' && md.plan === 'year') {
-            try {
-                await (0, storageSubscription_1.settleStorageYear)(stripe, session);
-            }
-            catch (_m) {
-                res.status(500).send('Yearly storage payment pending');
-                return;
+        if (md.type === 'storage_subscription') {
+            // Recurring Premium is granted only by the paid invoice, never by checkout completion.
+            if (session.mode === 'payment' && md.plan === 'year') {
+                try {
+                    await (0, storageSubscription_1.settleStorageYear)(stripe, session);
+                }
+                catch (_m) {
+                    res.status(500).send('Yearly storage payment pending');
+                    return;
+                }
             }
             res.json({ received: true });
             return;

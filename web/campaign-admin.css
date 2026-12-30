@@ -121,6 +121,23 @@ main .primary, main button.primary, #invite button, #find button:first-child {
 .workspace .actions { gap:8px; margin-top:14px; }
 .workspace article { background:#171719; margin:12px 0; border:1px solid var(--line); overflow-wrap:anywhere; }
 .workspace article button { margin:3px; }
+#deletedList .author-line { position:relative; }
+#deletedList .history-info {
+  border:1px solid currentColor; border-radius:50%; padding:0; width:28px; height:28px;
+  min-height:0; margin-inline:6px; background:transparent; color:var(--blue);
+  font:bold 17px/1 Georgia,serif; vertical-align:middle;
+}
+#deletedList .history-info[aria-expanded=true] { background:var(--blue); color:var(--field); }
+#deletedList .history-popup {
+  position:absolute; inset-inline:0; top:100%; z-index:3; max-height:min(50vh,22rem);
+  overflow:auto; padding:12px; border:1px solid #474751; border-radius:12px;
+  background:#202025; color:#fff; font-size:.9rem; box-shadow:0 6px 20px #0009;
+}
+#deletedList .history-popup > span, #deletedList .history-popup small { display:block; margin-block:5px; }
+#deletedList .history-popup small { color:#c6c6d3; }
+#disputeLookup button, #deletedList .history-popup button { white-space:normal; overflow-wrap:anywhere; max-width:100%; }
+#disputeResult, #deletedList .history-popup { overflow-wrap:anywhere; user-select:text; -webkit-user-select:text; }
+#disputeResult article { display:grid; gap:5px; }
 .workspace .grid:empty { display:none; }
 #packs .row + .row { border-top:1px solid var(--line); margin-top:10px; padding-top:10px; }
 #packs .row button { justify-self:start; margin-bottom:10px; }

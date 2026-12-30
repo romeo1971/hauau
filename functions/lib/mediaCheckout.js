@@ -157,11 +157,13 @@ async function startMediaCheckout(uid, data, client, orderEmail, origin) {
     for (let attempt = 0; attempt < 5; attempt++) {
         const action = await (0, mediaCheckoutReservation_1.withCartCheck)(client, () => (0, mediaPricing_1.runMediaTransaction)(db, async (tx) => {
             var _a, _b, _c, _d, _e, _f, _g, _h;
-            const offer = await (0, mediaPricing_1.readMediaOffer)(tx, data !== null && data !== void 0 ? data : {}, 'historical');
+            const { offer, medium } = await (0, mediaPricing_1.readMediaSource)(tx, data !== null && data !== void 0 ? data : {});
             const promoted = await (0, campaignOffers_1.campaignAccess)(tx, data.campaignId, offer);
             if (data.campaignId && !promoted)
                 throw new functions.https.HttpsError('failed-precondition', 'Kampagnenangebot nicht verfügbar.');
-            if (offer.sellerId !== uid && !promoted && !(await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, data, offer)).length) {
+            // Check the gallery tier below only for new reservations. A genuine
+            // in-flight Stripe payment can still be recovered after Premium ends.
+            if (offer.sellerId !== uid && !promoted && !(await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, data, offer, undefined, 'reserved')).length) {
                 throw new functions.https.HttpsError('permission-denied', 'Media is not published');
             }
             const purchases = db.collection('users').doc(uid).collection('purchased_media');
@@ -194,6 +196,7 @@ async function startMediaCheckout(uid, data, client, orderEmail, origin) {
                 throw new functions.https.HttpsError('failed-precondition', 'Account unavailable');
             const active = await (0, mediaCheckoutReservation_1.currentOrder)(tx, uid, offer);
             if (!active) {
+                await (0, mediaPricing_1.requireGalleryMedia)(tx, medium);
                 const musicLicense = await (0, mediaMusicLicense_1.quoteMusicLicense)(tx, [offer], { buyerId: uid, grossCents: offer.cents, currency: offer.currency, method: 'stripe', bundle: false, sellerAccount: seller.stripeConnectAccountId });
                 if (!(0, mediaMoment_1.managedOriginal)(offer))
                     throw new functions.https.HttpsError('failed-precondition', mediaMoment_1.missingPaidOriginal);
@@ -453,7 +456,10 @@ async function handleMediaPurchaseWebhook(session, firebase = admin, client = ex
         const staged = (saved === null || saved === void 0 ? void 0 : saved.staged) ? md.orderKey : undefined;
         const gateway = (saved === null || saved === void 0 ? void 0 : saved.musicLicense) ? new URL('/promotion.html', saved.returnBase).toString() + '?order=' + md.orderKey + '&file=0' : null;
         const delivery = gateway ? { ...asset, mediaUrl: gateway, thumbUrl: null } : asset;
-        const previous = await tx.get(txRef);
+        // A delayed charge can still require settlement after the buyer has left.
+        // Keep its evidence without reopening the personal library.
+        const [previous, erasure] = await tx.getAll(txRef, db.collection('accountErasures').doc(md.userId));
+        const erased = erasure.get('erasePersonalData') === true;
         if (previous.exists) {
             if (previous.get('type') === 'media_purchase_refund' && previous.get('reason') === 'music_review')
                 return { musicRefund: true, staged };
@@ -465,6 +471,8 @@ async function handleMediaPurchaseWebhook(session, firebase = admin, client = ex
             const existingMoment = await tx.get(moment);
             if (order)
                 tx.update(order, { fulfilled: true, sessionId: session.id });
+            if (erased)
+                return { staged };
             if (gateway)
                 return {};
             if (saved === null || saved === void 0 ? void 0 : saved.buyerAccessRevoked)
@@ -482,8 +490,9 @@ async function handleMediaPurchaseWebhook(session, firebase = admin, client = ex
                 ((saved === null || saved === void 0 ? void 0 : saved.sourceCreated) != null && old.purchasedAt != null));
         const prior = (_l = owned.data()) !== null && _l !== void 0 ? _l : (oldMatch && !await (0, mediaBuyerAccess_1.revokedPurchase)(tx, old, legacy.id, undefined, md.userId) ? old : undefined);
         const timestamp = firebase.firestore.FieldValue.serverTimestamp();
+        const { mediaUrl, thumbUrl: _thumbnail, tags: _tags, ...evidence } = delivery;
         const ledger = { userId: md.userId, receiptId: ref.id, amount, currency, priceIncludesVat: true, createdAt: timestamp,
-            mediaId: md.mediaId, documentId, mediaType: md.mediaType, mediaUrl: delivery.mediaUrl, mediaName: asset.mediaName,
+            mediaId: md.mediaId, documentId, mediaType: md.mediaType, ...(!erased && { mediaUrl }), mediaName: asset.mediaName,
             avatarId: md.avatarId, stripeSessionId: session.id, paymentIntent: intent !== null && intent !== void 0 ? intent : null, ...(account && { stripeAccount: account }) };
         if (prior && prior.stripeSessionId !== session.id) {
             const exact = Boolean((saved === null || saved === void 0 ? void 0 : saved.documentId) || md.documentId) && prior.documentId === documentId &&
@@ -508,7 +517,7 @@ async function handleMediaPurchaseWebhook(session, firebase = admin, client = ex
         const [savedMoment, buyerProfile] = await tx.getAll(moment, buyer);
         const sellerProfile = asset.sellerId ? await tx.get(db.collection('users').doc(asset.sellerId)) : undefined;
         const number = 'D-' + (0, mediaPricing_1.mediaKey)([session.id]).slice(0, 24);
-        const invoice = (0, invoiceBasis_1.invoiceBasis)({ ...ledger, ...((saved === null || saved === void 0 ? void 0 : saved.deliveryConsent) && { deliveryConsent: saved.deliveryConsent }), previewStoragePath: gateway ? undefined : (0, mediaMoment_1.invoicePreviewPath)(md.userId, moment.id, asset, staged) }, number, paymentDate, md.userId, buyerProfile.data(), sellerProfile === null || sellerProfile === void 0 ? void 0 : sellerProfile.data());
+        const invoice = (0, invoiceBasis_1.invoiceBasis)({ ...ledger, ...((saved === null || saved === void 0 ? void 0 : saved.deliveryConsent) && { deliveryConsent: saved.deliveryConsent }), previewStoragePath: gateway || erased ? undefined : (0, mediaMoment_1.invoicePreviewPath)(md.userId, moment.id, asset, staged) }, number, paymentDate, md.userId, buyerProfile.data(), sellerProfile === null || sellerProfile === void 0 ? void 0 : sellerProfile.data());
         if (saved === null || saved === void 0 ? void 0 : saved.contractSnapshot)
             invoice.confirmationId = (0, purchaseConfirmation_1.confirmationId)(txRef);
         let musicLicense;
@@ -551,17 +560,18 @@ async function handleMediaPurchaseWebhook(session, firebase = admin, client = ex
         (0, purchaseConfirmation_1.queueSingleConfirmation)(tx, txRef, md.userId, invoice, 'stripe', asset.mediaName, saved === null || saved === void 0 ? void 0 : saved.contractSnapshot, undefined, (_q = session.customer_details) === null || _q === void 0 ? void 0 : _q.email);
         if (!owned.exists)
             tx.create(ref, { avatarId: md.avatarId, mediaId: md.mediaId, documentId, type: md.mediaType,
-                price: asset.price, currency, mediaUrl: delivery.mediaUrl, mediaName: asset.mediaName, purchasedAt: timestamp, explicitContent: asset.explicitContent,
+                price: asset.price, currency, ...(!erased && { mediaUrl }), mediaName: asset.mediaName, purchasedAt: timestamp, explicitContent: asset.explicitContent,
                 paymentMethod: 'stripe', stripeSessionId: session.id, paymentIntent: intent !== null && intent !== void 0 ? intent : null, momentId: moment.id,
                 ...((saved === null || saved === void 0 ? void 0 : saved.sourceCreated) != null && { sourceCreated: saved.sourceCreated }),
-                ...(gateway ? { cartOrder: md.orderKey, storedUrl: gateway } : { stagedOrderKey: staged !== null && staged !== void 0 ? staged : null, ...(staged && { deliveryEvidenceVersion: 1 }) }), delivery });
-        if (!savedMoment.exists)
+                ...(gateway ? { cartOrder: md.orderKey, ...(!erased && { storedUrl: gateway }) } : { stagedOrderKey: staged !== null && staged !== void 0 ? staged : null, ...(staged && { deliveryEvidenceVersion: 1 }) }),
+                delivery: erased ? evidence : delivery });
+        if (!erased && !savedMoment.exists)
             tx.create(moment, { ...(0, mediaMoment_1.purchasedMoment)(md.userId, moment.id, delivery, 'stripe'),
                 ...(gateway ? { copyPending: false, cartOrder: md.orderKey } : staged ? { stagedOrderKey: staged } : {}), receiptId: ref.id });
         if (order)
             tx.update(order, { fulfilled: true, sessionId: session.id, ...(musicLicense && ((_r = saved === null || saved === void 0 ? void 0 : saved.musicLicense) === null || _r === void 0 ? void 0 : _r.schema) === 'society-download-v1' &&
                     { licenseCountry: musicLicense.territory, licensePaidAt: musicLicense.paidAt }) });
-        return gateway ? {} : { asset, staged };
+        return erased ? { staged } : gateway ? {} : { asset, staged };
     });
     if (result.musicRefund && intent) {
         if ((await txRef.get()).get('status') !== 'refunded') {

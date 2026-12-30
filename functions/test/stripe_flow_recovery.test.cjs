@@ -252,11 +252,12 @@ test('a package dispute keeps one case and separates loss and reinstatement',asy
 
 test('recurring refunds bind to the exact credit or storage invoice, with no silent cancellation',async()=>{
   const {reviewInvoiceAdjustment}=require('../lib/billingAdjustmentReviews');
-  for(const [type,group] of [['storage_subscription','storage'],['credit_subscription','credit']]){
+  for(const [type,group,plan] of [['storage_subscription','storage','month'],['credit_subscription','credit','month'],
+    ['storage_subscription','storage','year']]){
     const uid=randomUUID(),customer='cus_'+uid,intent='pi_'+uid,subscription='sub_'+uid,id='in_'+uid;
     const order=db.collection(group+'Subscriptions/'+uid+'/orders').doc();
-    const metadata={userId:uid,orderId:order.id,plan:'month',type};
-    await order.set({uid,customer,sessionId:'cs_'+uid,plan:'month',state:'active'});
+    const metadata={userId:uid,orderId:order.id,plan,type};
+    await order.set({uid,customer,sessionId:'cs_'+uid,plan,state:'active',...(plan==='year'&&{annualSubscription:true})});
     const session={id:'cs_'+uid,subscription,client_reference_id:uid,metadata,status:'complete',mode:'subscription',customer};
     const charge={id:'ch_'+uid,payment_intent:intent,paid:true,amount:990,customer,currency:'eur',livemode:false};
     const source={object:'refund',id:'re_'+uid,payment_intent:intent,charge:charge.id,status:'succeeded',amount:990,currency:'eur'};
@@ -271,6 +272,18 @@ test('recurring refunds bind to the exact credit or storage invoice, with no sil
     assert.equal(row.get('revision'),1);
     assert.equal(row.get('periodStart'),10);
     assert.equal(row.get('state'),'review');
+    if(plan==='year'){
+      await order.update({cancelInvoiceId:id});
+      source.id='re_cancel_'+uid;
+      source.amount=495;
+      await order.collection('invoices').doc(id).set({refundId:source.id,refundAmount:495,creditNoteId:'cn_'+uid});
+      const automatic=db.doc('storageBookingReviews/refund_'+id+'_'+source.id);
+      await reviewInvoiceAdjustment(stripe,event,intent,charge.id);
+      assert.equal((await automatic.get()).get('state'),'released');
+      source.status='failed';
+      await reviewInvoiceAdjustment(stripe,event,intent,charge.id);
+      assert.equal((await automatic.get()).get('state'),'review');
+    }
     assert.equal((await order.get()).get('state'),'active');
   }
 });

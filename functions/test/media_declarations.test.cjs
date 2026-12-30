@@ -10,7 +10,7 @@ for(const name of ['FIRESTORE_EMULATOR_HOST','FIREBASE_AUTH_EMULATOR_HOST']){
 admin.initializeApp({projectId:project});
 after(()=>admin.app().delete());
 
-test('new free files, revisions, prices, and immutable declarations use the owner and file version',async()=>{
+test('new free files, revisions, prices, and immutable declarations use the owner and file version',async t=>{
   const signup=await fetch('http://'+process.env.FIREBASE_AUTH_EMULATOR_HOST+
     '/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify({returnSecureToken:true})});
@@ -39,8 +39,8 @@ test('new free files, revisions, prices, and immutable declarations use the owne
   const sourceCode=require('node:fs').readFileSync(require.resolve('../../lib/services/media_rights.dart'),'utf8');
   const statement=sourceCode.match(/static const statement\s*=\s*'([^']+)'/)[1];
   assert.match(sourceCode,/'statement': statement/);
-  function proof(receipt,mode,path,url){
-    return doc(user.path+'/mediaDeclarations/'+receipt,{...marker(receipt,mode),target:str(target),
+  function proof(receipt,mode,path,url,mediaTarget=target){
+    return doc(user.path+'/mediaDeclarations/'+receipt,{...marker(receipt,mode),target:str(mediaTarget),
       source:str(path),...(url&&{url:str(url)}),version:str('media-rights-v1'),locale:str('en'),
       accepted:{booleanValue:true},statement:str(statement),
       ...(!url&&{checksum:str('file-digest')}),
@@ -55,10 +55,11 @@ test('new free files, revisions, prices, and immutable declarations use the owne
   await commit([proof(id,'free',source),doc(job,{...intent,...marker(id,'free')},['rightsAt'])],true);
   const at=(await db.doc(job).get()).get('rightsAt');
   const url='https://example.test/a.wav';
-  const fields={...marker(id,'free'),rightsAt:{timestampValue:at.toDate().toISOString()},
-    id:str(id),createdAt:intent.createdAt,storagePath:str(source),url:str(url)};
   // The backend timestamp can include microseconds. Preserve those in the REST value.
-  fields.rightsAt.timestampValue=new Date(at.seconds*1000).toISOString().replace(/\.000Z$/,'.'+String(at.nanoseconds).padStart(9,'0')+'Z');
+  const timestamp=stamp=>({timestampValue:new Date(stamp.seconds*1000).toISOString()
+    .replace(/\.000Z$/,'.'+String(stamp.nanoseconds).padStart(9,'0')+'Z')});
+  const fields={...marker(id,'free'),rightsAt:timestamp(at),
+    id:str(id),createdAt:intent.createdAt,storagePath:str(source),url:str(url)};
   const publish=()=>[doc(target,fields,['mediaCreatedAt']),{delete:base+'/'+job}];
   await commit(publish(),false);
   const verified={durationMs:600000,generation:'1',url};
@@ -120,4 +121,63 @@ test('new free files, revisions, prices, and immutable declarations use the owne
   await commit([proof(replacement,'free',newPath,newUrl),doc(target,{
     ...marker(replacement,'free'),storagePath:str(newPath),url:str(newUrl)},['rightsAt'],true)],true);
   assert.equal((await user.collection('mediaDeclarations').get()).size,3);
+  await t.test('only server-assigned storage tiers are accepted and Premium expiry preserves owner read and delete',async()=>{
+    const subscription=db.doc('ownerStorage/'+uid);
+    await subscription.set({plan:'month',paidUntil:Date.now()+86400000});
+    const premium={storageTier:str('premium'),storageTierOwner:str(uid)};
+    const key='premium-photo',path=avatar.path+'/images/'+key,file=path+'.jpg';
+    const pending=avatar.collection('galleryUploads').doc(key);
+    const upload={...intent,...marker(key,'free'),id:str(key),type:str('image'),storagePath:str(file)};
+    await commit([proof(key,'free',file,null,path),doc(pending.path,upload,['rightsAt'])],true);
+    const image={...marker(key,'free'),rightsAt:timestamp((await pending.get()).get('rightsAt')),
+      id:str(key),createdAt:upload.createdAt,storagePath:str(file),url:str('https://example.test/cover.jpg'),isFree:{booleanValue:true}};
+    const publishImage=tier=>[doc(path,{...image,...tier},['mediaCreatedAt']),{delete:base+'/'+pending.path}];
+    await commit(publishImage(premium),false);
+    await commit([doc(pending.path,{storagePermit:{mapValue:{fields:{storageTier:str('premium')}}}},[],true)],false);
+    await pending.update({storagePermit:{path:file,storageTier:'premium'}});
+    await commit(publishImage({}),false);
+    await commit(publishImage({...premium,storageTier:str('basic')}),false);
+    await commit(publishImage({...premium,storageTierOwner:str('another-owner')}),false);
+    await commit(publishImage(premium),true);
+
+    const edit=fields=>[doc(path,fields,[],true)];
+    await commit(edit({storageTier:str('basic')}),false);
+    await commit(edit({storageTierOwner:str('another-owner')}),false);
+    await commit([{...doc(path,{}),updateMask:{fieldPaths:['storageTier','storageTierOwner']}}],false);
+    await commit([doc(target,premium,[],true)],false);
+    await commit([doc(avatar.path,{storagePremiumUrls:{arrayValue:{values:[image.url]}}},[],true)],false);
+    await commit([doc(avatar.path,{storageProfileRevision:str('forged')},[],true)],false);
+    const rename=name=>edit({originalFileName:str(name)});
+    await commit(rename('Before expiry'),true);
+    const {thumbnailUrl,thumbnailFile}=require('../lib/imageThumbnail');
+    const link=thumbnailUrl(avatar.id,key,randomUUID(),'123',project);
+    const thumb=viewer=>thumbnailFile(db,Object.fromEntries(new URL(link).searchParams),project,viewer);
+    await avatar.update({isPublic:true});
+    await db.doc(path).update({thumbnailLocator:link,thumbUrl:link,thumbnailSource:image.url.stringValue});
+    assert.ok(await thumb());
+    const playlist=avatar.collection('playlists').doc('tier-test');
+    await playlist.set({name:'Tier test'});
+    const assetLink={type:str('image'),mediaDocumentId:str(key)};
+    const occurrence={assetId:str('photo'),type:str('image')};
+    await commit([doc(playlist.path+'/timelineAssets/photo',assetLink)],true);
+    await commit([doc(playlist.path+'/timelineItems/first',occurrence)],true);
+    await subscription.update({paidUntil:Date.now()-1});
+    await commit([doc(playlist.path+'/timelineAssets/duplicate',assetLink)],false);
+    await commit([doc(playlist.path+'/timelineItems/second',occurrence)],false);
+    assert.equal(await thumb(),null);
+    assert.ok(await thumb(uid));
+    const read=await fetch('http://'+process.env.FIRESTORE_EMULATOR_HOST+'/v1/'+base+'/'+path,
+      {headers:{Authorization:'Bearer '+idToken}});
+    assert.equal(read.status,200);
+    assert.equal((await read.json()).fields.storageTier.stringValue,'premium');
+    await commit(rename('Locked'),false);
+    await commit([doc(target,{originalFileName:str('Basic still editable')},[],true)],true);
+    await subscription.update({plan:'year',paidUntil:Date.now()+86400000});
+    await commit(rename('After renewal'),true);
+    await commit([doc(playlist.path+'/timelineItems/second',occurrence)],true);
+    assert.ok(await thumb());
+    await subscription.update({paidUntil:Date.now()-1});
+    await commit([{delete:base+'/'+path}],true);
+    assert.equal((await db.doc(path).get()).exists,false);
+  });
 });

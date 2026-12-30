@@ -39,9 +39,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.sendPurchaseConfirmation = exports.campaignMediaDownload = exports.campaignMediaCheckout = exports.closeTimelineAds = exports.timelineAdAction = exports.prepareAvatarShareImage = exports.avatarSharePage = exports.ghostAvatarShare = exports.ghostCreditOverview = exports.reconcileGhostCash = exports.ghostCashCheckout = exports.ghostRelease = exports.ghostLabelAction = exports.expireFanVideos = exports.fanVideoAction = exports.circleAction = exports.reconcileMediaSellerTaxRefund = exports.retryMediaConnectSales = exports.settleMediaConnectSale = exports.reconcileSellerWithdrawals = exports.sellerWithdrawal = exports.verifyMediaCheckoutReturn = exports.mediaCheckoutWebhook = exports.handleMediaPurchaseWebhook = exports.createMediaCheckoutSession = exports.copyMediaToMoments = exports.cancelMediaCheckout = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.reserveOwnerStorage = exports.manageStorageSubscription = exports.syncAvatarProfileKnowledge = exports.getMomentAvatarLabels = exports.avatarCommunity = exports.prepareOwnerAvatarList = exports.indexOwnerAvatarList = exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.artistIndex = exports.retireProfileImage = exports.processAccountErasure = exports.onHauauAccountDeleted = exports.manageAccountErasure = exports.resolveReportedAuthor = exports.moderateAvatar = exports.resumeAvatarMediaRevocation = exports.indexPrivateAvatarNames = exports.avatarAccess = exports.indexAvatarFavoriteMembers = exports.authorizeLiveSpeech = void 0;
-exports.normalizeCreditWallet = exports.verifyGalleryTrack = exports.manageMediaMusicRights = exports.setAvatarBundle = exports.getAvatarBundleEditor = exports.setSellerDisclosure = exports.fixVideoAspectRatios = exports.onMediaCreateSetDocumentThumb = exports.onProfileVideoSourceChanged = exports.onMediaCreateSetVideoThumb = exports.onMediaCreateSetImageThumb = exports.onMediaCreateSetAudioThumb = exports.onMediaCreateSetAvatarImage = exports.onMediaObjectDelete = exports.backfillAudioWaveforms = exports.backfillAudioThumbsAllAvatars = exports.backfillThumbsAllAvatars = exports.cleanAllAvatarsNow = exports.retryWeeklyMediaMaintenance = exports.advanceWeeklyMediaMaintenance = exports.scheduledStorageClean = exports.cleanStorageAndFixDocThumbs = exports.tts = exports.testTTS = exports.healthCheck = exports.preparedChatContext = exports.syncPreparedAnswer = exports.retryCampaignAdBookings = exports.startCampaignAdBooking = exports.paidPromotion = exports.processPromotionCampaigns = exports.campaignWithdrawal = exports.manageAdConnections = exports.suggestCampaignCandidates = exports.notifyCampaignConsentChange = exports.notifyCampaignInvitationChange = exports.gravityChatAd = exports.chatAdPlacement = exports.promotionAction = exports.avatarPreparedContent = exports.generateLiveVideo = exports.backfillVideoPreviews = exports.generateVideoPreview = exports.queueReplacedVideoObject = exports.queueVideoPreview = exports.getMediaOfferPreview = exports.imageThumbnail = exports.getMediaTimelineOffers = exports.onCreditMediaStageExpired = exports.retryPurchaseConfirmations = void 0;
-exports.generateMissingVideoThumbs = exports.manageLegalDeclarations = exports.submitLegalDeclaration = exports.finishHeroMp4 = exports.trimVideo = exports.extractVideoFrameAtPosition = exports.backfillVideoDocuments = exports.backfillOriginalFileNames = exports.onTimelineAssetDelete = exports.onMediaRevisionJobWrite = exports.onGalleryUploadCancelled = exports.reconcileAbandonedGalleryUploads = exports.onMediaReplacementCleanup = exports.onMediaDeleteCleanup = exports.validateRAGSystem = exports.generateAvatarResponse = exports.processDocument = exports.talkingHeadCallback = exports.talkingHeadStatus = exports.createTalkingHeadJob = exports.llm = exports.restoreAvatarCovers = exports.prepareAccountDeletion = exports.deleteOwnedAvatar = exports.releaseStalledLiveAvatarPayments = exports.getPaidLiveAvatarStatus = exports.createPaidLiveAvatar = exports.cleanupPrivateVoiceSample = exports.removePrivateVoiceSample = exports.retireAvatarVoices = exports.generateAvatarTraining = exports.spendServiceCredits = void 0;
+exports.ghostCreditOverview = exports.reconcileGhostCash = exports.ghostCashCheckout = exports.ghostRelease = exports.ghostLabelAction = exports.expireFanVideos = exports.fanVideoAction = exports.circleAction = exports.reconcileMediaSellerTaxRefund = exports.retryMediaConnectSales = exports.settleMediaConnectSale = exports.reconcileSellerWithdrawals = exports.sellerWithdrawal = exports.verifyMediaCheckoutReturn = exports.mediaCheckoutWebhook = exports.handleMediaPurchaseWebhook = exports.createMediaCheckoutSession = exports.copyMediaToMoments = exports.cancelMediaCheckout = exports.manageGalleryStorage = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.reserveOwnerStorage = exports.manageStorageSubscription = exports.syncAvatarProfileKnowledge = exports.getMomentAvatarLabels = exports.getEmbedComments = exports.avatarCommunity = exports.prepareOwnerAvatarList = exports.indexOwnerAvatarList = exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.evictAvatarPoster = exports.avatarEmbedPoster = exports.artistIndex = exports.retireProfileImage = exports.processAccountErasure = exports.onHauauAccountDeleted = exports.manageAccountErasure = exports.onDeletedAuthorHeldTextRemoved = exports.onDeletedAuthorTextRemoved = exports.pruneCommentNames = exports.trackCommentNames = exports.resolveReportedAuthor = exports.moderateAvatar = exports.resumeAvatarMediaRevocation = exports.indexPrivateAvatarNames = exports.avatarAccess = exports.indexAvatarFavoriteMembers = exports.authorizeLiveSpeech = void 0;
+exports.onProfileVideoSourceChanged = exports.onMediaCreateSetVideoThumb = exports.onMediaCreateSetImageThumb = exports.onMediaCreateSetAudioThumb = exports.onMediaCreateSetAvatarImage = exports.onMediaObjectDelete = exports.backfillAudioWaveforms = exports.backfillAudioThumbsAllAvatars = exports.backfillThumbsAllAvatars = exports.cleanAllAvatarsNow = exports.retryWeeklyMediaMaintenance = exports.advanceWeeklyMediaMaintenance = exports.scheduledStorageClean = exports.cleanStorageAndFixDocThumbs = exports.tts = exports.testTTS = exports.healthCheck = exports.preparedChatContext = exports.syncPreparedAnswer = exports.retryCampaignAdBookings = exports.startCampaignAdBooking = exports.paidPromotion = exports.processPromotionCampaigns = exports.campaignWithdrawal = exports.manageAdConnections = exports.suggestCampaignCandidates = exports.notifyCampaignConsentChange = exports.notifyCampaignInvitationChange = exports.gravityChatAd = exports.chatAdPlacement = exports.promotionAction = exports.avatarPreparedContent = exports.generateLiveVideo = exports.backfillVideoPreviews = exports.generateVideoPreview = exports.queueReplacedVideoObject = exports.queueVideoPreview = exports.getMediaOfferPreview = exports.imageThumbnail = exports.getMediaTimelineOffers = exports.onCreditMediaStageExpired = exports.retryPurchaseConfirmations = exports.sendPurchaseConfirmation = exports.campaignMediaDownload = exports.campaignMediaCheckout = exports.closeTimelineAds = exports.timelineAdAction = exports.prepareAvatarShareImage = exports.avatarSharePage = exports.ghostAvatarShare = void 0;
+exports.generateMissingVideoThumbs = exports.manageLegalDeclarations = exports.submitLegalDeclaration = exports.finishHeroMp4 = exports.trimVideo = exports.extractVideoFrameAtPosition = exports.backfillVideoDocuments = exports.backfillOriginalFileNames = exports.onTimelineAssetDelete = exports.onMediaRevisionJobWrite = exports.onGalleryUploadCancelled = exports.reconcileAbandonedGalleryUploads = exports.onMediaReplacementCleanup = exports.onMediaDeleteCleanup = exports.validateRAGSystem = exports.generateAvatarResponse = exports.processDocument = exports.talkingHeadCallback = exports.talkingHeadStatus = exports.createTalkingHeadJob = exports.llm = exports.restoreAvatarCovers = exports.prepareAccountDeletion = exports.deleteOwnedAvatar = exports.releaseStalledLiveAvatarPayments = exports.getPaidLiveAvatarStatus = exports.createPaidLiveAvatar = exports.cleanupPrivateVoiceSample = exports.removePrivateVoiceSample = exports.retireAvatarVoices = exports.generateAvatarTraining = exports.spendServiceCredits = exports.normalizeCreditWallet = exports.verifyGalleryTrack = exports.manageMediaMusicRights = exports.setAvatarBundle = exports.getAvatarBundleEditor = exports.setSellerDisclosure = exports.fixVideoAspectRatios = exports.onMediaCreateSetDocumentThumb = void 0;
 const chatCapabilities_1 = require("./chatCapabilities");
 /**
  * Haupt-Cloud Function für Live AI-Assistenten
@@ -91,6 +91,12 @@ Object.defineProperty(exports, "resumeAvatarMediaRevocation", { enumerable: true
 var avatarModeration_2 = require("./avatarModeration");
 Object.defineProperty(exports, "moderateAvatar", { enumerable: true, get: function () { return avatarModeration_2.moderateAvatar; } });
 Object.defineProperty(exports, "resolveReportedAuthor", { enumerable: true, get: function () { return avatarModeration_2.resolveReportedAuthor; } });
+var commentNameHistory_1 = require("./commentNameHistory");
+Object.defineProperty(exports, "trackCommentNames", { enumerable: true, get: function () { return commentNameHistory_1.trackCommentNames; } });
+Object.defineProperty(exports, "pruneCommentNames", { enumerable: true, get: function () { return commentNameHistory_1.pruneCommentNames; } });
+Object.defineProperty(exports, "onDeletedAuthorTextRemoved", { enumerable: true, get: function () { return commentNameHistory_1.onDeletedAuthorTextRemoved; } });
+Object.defineProperty(exports, "onDeletedAuthorHeldTextRemoved", { enumerable: true, get: function () { return commentNameHistory_1.onDeletedAuthorHeldTextRemoved; } });
+const deletedAccountRecords_1 = require("./deletedAccountRecords");
 const accountErasure_2 = require("./accountErasure");
 const mediaMoment_1 = require("./mediaMoment");
 var accountErasure_3 = require("./accountErasure");
@@ -101,6 +107,10 @@ Object.defineProperty(exports, "retireProfileImage", { enumerable: true, get: fu
 __exportStar(require("./avatarChat"), exports);
 var campaignArtistIndex_1 = require("./campaignArtistIndex");
 Object.defineProperty(exports, "artistIndex", { enumerable: true, get: function () { return campaignArtistIndex_1.artistIndex; } });
+var avatarEmbedPoster_1 = require("./avatarEmbedPoster");
+Object.defineProperty(exports, "avatarEmbedPoster", { enumerable: true, get: function () { return avatarEmbedPoster_1.avatarEmbedPoster; } });
+Object.defineProperty(exports, "evictAvatarPoster", { enumerable: true, get: function () { return avatarEmbedPoster_1.evictAvatarPoster; } });
+const mediaDelivery_1 = require("./mediaDelivery");
 var publicAvatarDirectory_1 = require("./publicAvatarDirectory");
 Object.defineProperty(exports, "getPublicAvatars", { enumerable: true, get: function () { return publicAvatarDirectory_1.getPublicAvatars; } });
 Object.defineProperty(exports, "notifyPublicAvatarChange", { enumerable: true, get: function () { return publicAvatarDirectory_1.notifyPublicAvatarChange; } });
@@ -109,6 +119,7 @@ Object.defineProperty(exports, "indexOwnerAvatarList", { enumerable: true, get: 
 Object.defineProperty(exports, "prepareOwnerAvatarList", { enumerable: true, get: function () { return ownerAvatarListIndex_1.prepareOwnerAvatarList; } });
 var avatarCommunity_1 = require("./avatarCommunity");
 Object.defineProperty(exports, "avatarCommunity", { enumerable: true, get: function () { return avatarCommunity_1.avatarCommunity; } });
+Object.defineProperty(exports, "getEmbedComments", { enumerable: true, get: function () { return avatarCommunity_1.getEmbedComments; } });
 var momentAvatarLabels_1 = require("./momentAvatarLabels");
 Object.defineProperty(exports, "getMomentAvatarLabels", { enumerable: true, get: function () { return momentAvatarLabels_1.getMomentAvatarLabels; } });
 __exportStar(require("./memoryApi"), exports);
@@ -124,6 +135,9 @@ var ownerStorage_1 = require("./ownerStorage");
 Object.defineProperty(exports, "reserveOwnerStorage", { enumerable: true, get: function () { return ownerStorage_1.reserveOwnerStorage; } });
 Object.defineProperty(exports, "ownerObjectFinalized", { enumerable: true, get: function () { return ownerStorage_1.ownerObjectFinalized; } });
 Object.defineProperty(exports, "ownerObjectDeleted", { enumerable: true, get: function () { return ownerStorage_1.ownerObjectDeleted; } });
+var galleryStorage_1 = require("./galleryStorage");
+Object.defineProperty(exports, "manageGalleryStorage", { enumerable: true, get: function () { return galleryStorage_1.manageGalleryStorage; } });
+const galleryStorage_2 = require("./galleryStorage");
 __exportStar(require("./invoiceGenerator"), exports);
 var mediaCheckout_1 = require("./mediaCheckout");
 Object.defineProperty(exports, "cancelMediaCheckout", { enumerable: true, get: function () { return mediaCheckout_1.cancelMediaCheckout; } });
@@ -694,9 +708,12 @@ async function createVideoThumbFromFirstFrame(snapshot) {
 exports.onMediaObjectDelete = functionsStorage.onObjectDeleted({ region: 'us-central1', retry: true }, async (event) => {
     const name = event.data.name;
     const parts = name.split('/');
-    if (parts.length !== 4 || parts[0] !== 'avatars' || !parts[1])
-        return;
-    await (0, mediaDeletion_1.cleanupDeletedObject)(admin.firestore().collection('avatars').doc(parts[1]), admin.storage().bucket(event.data.bucket), name, Date.parse(event.time));
+    if (parts.length === 4 && parts[0] === 'avatars' && parts[1]) {
+        await (0, mediaDeletion_1.cleanupDeletedObject)(admin.firestore().collection('avatars').doc(parts[1]), admin.storage().bucket(event.data.bucket), name, Date.parse(event.time));
+    }
+    if (event.data.generation && /^(avatars\/[^/]+\/(?:images\/|videos\/|audios?\/|avatar_)|users\/[^/]+\/uploads\/|mediaOfferPreviews\/)/.test(name)) {
+        await (0, mediaDelivery_1.evictMedia)(name, String(event.data.generation));
+    }
 });
 function isMediaCollection(collectionId) {
     return ['images', 'videos', 'documents', 'audios'].includes(collectionId);
@@ -1317,6 +1334,8 @@ exports.reconcileAbandonedGalleryUploads = functions.region('us-central1')
     const results = await Promise.allSettled([
         (0, mediaDeletion_1.reconcileGalleryUploads)(admin.firestore(), admin.storage().bucket(), Date.now()),
         (0, accountErasure_2.reconcileProfileUploads)(Date.now()),
+        (0, galleryStorage_2.reconcileGalleryTiers)(),
+        (0, deletedAccountRecords_1.expireDeletedAccountRecords)(admin.firestore(), Date.now()),
         (0, mediaMoment_1.reconcileHistoricalCopies)(Date.now()),
         (0, mediaDeletion_1.reconcileMediaEdits)(admin.firestore(), admin.storage().bucket(), Date.now()),
     ]);

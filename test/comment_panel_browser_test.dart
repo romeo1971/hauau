@@ -414,12 +414,34 @@ void main() {
             'parentCommentId': 'retired',
             'comment': 'Earlier reply',
             'displayName': 'Mira',
+            'replyToName': 'Previous',
+            'replyToDeleted': true,
           },
         },
       ];
       await settle();
       expect(content(), contains('Benutzer gelöscht'));
-      expect(content(), isNot(contains('Previous')));
+      final retiredName = get('[data-comment-id="retired"] .ig-comment-name');
+      final badge = get('[data-comment-id="retired"] .ig-deleted-user');
+      expect(retiredName.textContent, 'Previous');
+      expect(badge.textContent, 'Benutzer gelöscht');
+      expect(
+        get('[data-comment-id="retired"] .ig-comment-avatar').textContent,
+        'P',
+      );
+      final browser = frame.contentWindow!;
+      double size(web.HTMLElement element) => double.parse(
+        browser.getComputedStyle(element).fontSize.replaceAll('px', ''),
+      );
+      expect(size(badge), lessThan(size(retiredName)));
+      expect(
+        get('[data-comment-id="existing"] .ig-mention').textContent,
+        '@Previous',
+      );
+      expect(
+        get('[data-comment-id="existing"] .ig-deleted-user').textContent,
+        'Benutzer gelöscht',
+      );
       expect(content(), contains('Hinweis von hauau'));
       expect(content(), contains('<b>Explanation</b>'));
       expect(content(), contains('Earlier reply'));
@@ -431,6 +453,34 @@ void main() {
         frame.contentDocument!.querySelector('[data-report-comment="retired"]'),
         isNull,
       );
+      final retiredData = state['rows'][0]['data'];
+      retiredData['displayName'] = '';
+      await settle();
+      expect(
+        get('[data-comment-id="retired"] .ig-comment-name').textContent,
+        'Benutzer gelöscht',
+      );
+      expect(
+        frame.contentDocument!.querySelector(
+          '[data-comment-id="retired"] .ig-deleted-user',
+        ),
+        isNull,
+      );
+      retiredData['displayName'] = '<b>Long public name</b>' * 3;
+      await settle();
+      expect(
+        get('[data-comment-id="retired"] .ig-comment-name').textContent,
+        retiredData['displayName'],
+      );
+      for (final width in ['320px', '960px']) {
+        frame.style.width = width;
+        await settle();
+        final row = get('[data-comment-id="retired"]');
+        expect(row.scrollWidth, lessThanOrEqualTo(row.clientWidth + 1));
+      }
+      frame.style.width = '340px';
+      retiredData['displayName'] = 'Previous';
+      await settle();
       type('Selected author');
       expect(get('[data-comments-send]').hasAttribute('disabled'), isTrue);
       final author = get('[name="authorAvatarId"]') as web.HTMLSelectElement;

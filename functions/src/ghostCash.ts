@@ -199,7 +199,7 @@ export async function settleGhostCash(stripe:Stripe,session:Stripe.Checkout.Sess
       if(reservation.get('order')!==ref.id)throw review();
       try {
         const reservedTariff=order.license?.schema==='society-download-v1';
-        const offer=await cashWhiteLabel(tx,order.labelId,order.uid,order.amount,time,reservedTariff);
+        const offer=await cashWhiteLabel(tx,order.labelId,order.uid,order.amount,time,reservedTariff,'reserved');
         if(offer.data.version!==order.version || ((order.directCountries||offer.directCountries)&&offer.declarationId!==order.declarationId) || (reservedTariff?offer.declarationId!==order.license.declarationId:
           offer.license?.declarationId!==order.license?.declarationId||offer.license?.contractRevision!==order.license?.contractRevision))throw review();
       }catch(error){

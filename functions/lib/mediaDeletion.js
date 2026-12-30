@@ -1082,7 +1082,7 @@ async function resolveAbandonedGalleryUpload(job, bucket, now, expiredDeletion =
     // user deletion. Only a late, complete transfer needs this receipt.
     const expiryReceipt = job.ref.collection('expiryReceipts').doc(job.createTime.seconds + '-' + job.createTime.nanoseconds);
     await avatar.firestore.runTransaction(async (tx) => {
-        var _a, _b;
+        var _a, _b, _c;
         const [current, medium, owner] = await tx.getAll(job.ref, target, avatar);
         if (expiredDeletion) {
             if ((await tx.get(expiryReceipt)).exists)
@@ -1168,6 +1168,10 @@ async function resolveAbandonedGalleryUpload(job, bucket, now, expiredDeletion =
             fields.explicitContent = true;
         if (durationMs !== undefined)
             fields.durationMs = durationMs;
+        if (((_c = data.storagePermit) === null || _c === void 0 ? void 0 : _c.storageTier) === 'premium') {
+            fields.storageTier = 'premium';
+            fields.storageTierOwner = data.ownerUid;
+        }
         tx.create(target, { ...fields, url, storagePath: name, mediaCreatedAt: firestore_1.FieldValue.serverTimestamp() });
         if (expiredDeletion)
             tx.create(expiryReceipt, { handledAt: firestore_1.FieldValue.serverTimestamp() });

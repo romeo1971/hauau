@@ -34,6 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.manageMediaMusicRights = exports.verifyGalleryTrack = void 0;
+const galleryStorageTier_1 = require("./galleryStorageTier");
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const mediaPricing_1 = require("./mediaPricing");
@@ -73,6 +74,8 @@ exports.manageMediaMusicRights = (0, https_1.onCall)({ region: 'us-central1', me
         }
         if (!snapshot.exists)
             throw new https_1.HttpsError('not-found', 'Media not found.');
+        if (requested && !await (0, galleryStorageTier_1.galleryMediaUsable)(snapshot, tx))
+            throw new https_1.HttpsError('failed-precondition', 'Premium media locked.');
         const raw = snapshot.data();
         if (expectedUrl !== raw.url)
             throw new https_1.HttpsError('aborted', 'The source file changed.');

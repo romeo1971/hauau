@@ -169,3 +169,69 @@ test('account erasure revokes live permits, including finalized jobs and histori
     assert.equal((await holds.get()).size,0);
     assert.deepEqual((await usage.get()).data(),{plan:'year',paidUntil:123});
   });
+
+test('confirmed self-erasure rejects late private files and inventory replays while keeping other buyers',
+  {skip:!local},async t=>{
+    for (const key of ['FIRESTORE_EMULATOR_HOST','FIREBASE_STORAGE_EMULATOR_HOST']) {
+      assert.match(process.env[key],/^127\.0\.0\.1:\d+$/);
+    }
+    const projectId=process.env.GCLOUD_PROJECT;
+    assert.match(projectId,/^demo-[a-z0-9-]+$/);
+    const app=admin.initializeApp({projectId,storageBucket:projectId+'.appspot.com'});
+    t.after(()=>app.delete());
+    const {eraseOwnerStorageInventory,ownerObjectFinalized,ownerObjectDeleted,storageUsage}=require('../lib/ownerStorage');
+    const {registerLibraryOriginal,libraryRef}=require('../lib/libraryDelivery');
+    const {mediaKey}=require('../lib/mediaPricing');
+    const db=app.firestore(),bucket=app.storage().bucket(),uid=db.collection('users').doc().id;
+    const other=db.collection('users').doc().id,usage=db.doc('ownerStorage/'+uid);
+    const job=db.doc('accountErasures/'+uid),inventory=db.collection('ownerStorageObjects');
+    const avatar=db.collection('avatars').doc(),source='users/'+uid+'/uploads/shared.jpg';
+    const object=inventory.doc(createHash('sha256').update(source).digest('hex'));
+    const pending=db.collection('pendingProfileUploads').where('path','==','users/'+uid+'/images/profileImage/profile_'+uid+'.jpg');
+    async function late(name,metadata={}) {
+      const file=bucket.file(name);
+      await file.save('sample',{metadata:{metadata}});
+      const [meta]=await file.getMetadata();
+      const event={data:{bucket:bucket.name,name,generation:meta.generation,size:meta.size,metadata}};
+      return {event,file,meta};
+    }
+    await db.doc('creditPackageOrders/'+uid).set({erasePersonalData:true,deletionUntil:Date.now()+60000});
+    const original=await late(source);
+    await ownerObjectFinalized.run(original.event);
+    await eraseOwnerStorageInventory(uid);
+    assert.equal((await object.get()).get('uid'),uid);
+    assert.equal((await original.file.exists())[0],true);
+    const seed=db.batch(),otherItem=inventory.doc();
+    seed.set(usage,{initialized:true,bytes:6,reservationRevision:3,plan:'year',paidUntil:123});
+    seed.set(otherItem,{uid:other,bytes:7});
+    for (let i=0;i<100;i++) seed.set(inventory.doc(),{uid,deleted:true,generation:'9'});
+    seed.set(job,{phase:'avatars',erasePersonalData:true});
+    await seed.commit();
+    await ownerObjectFinalized.run(original.event);
+    assert.equal((await original.file.exists())[0],true,'seller still needs the file during purchase protection');
+    await avatar.set({deletionReceipt:mediaKey([uid,avatar.id])});
+    const avatarCopy=await late(avatar.path+'/images/old.jpg',{storageOwner:uid});
+    await ownerObjectFinalized.run(avatarCopy.event);
+    assert.equal((await avatarCopy.file.exists())[0],false);
+    await job.update({phase:'profile'});
+    await eraseOwnerStorageInventory(uid);
+    await job.update({phase:'done'});
+    const photo=await late('users/'+uid+'/images/profileImage/profile_'+uid+'.jpg',{profileUpload:'pending-v1'});
+    const moment=await late('users/'+uid+'/moments/'+avatar.id+'/copy.jpg');
+    await assert.rejects(registerLibraryOriginal(uid,'copy',moment.file.name,moment.meta,'photo','checkout_original'),
+      /Account unavailable/);
+    assert.equal((await libraryRef(uid,'copy').get()).exists,false);
+    const retained=await late('users/'+other+'/moments/'+avatar.id+'/copy.jpg',{storageOwner:uid});
+    await ownerObjectFinalized.run(retained.event);
+    assert.equal((await retained.file.exists())[0],true);
+    for (const {file,event} of [original,photo,moment,await late('analytics/'+uid+'/late.jpg')]) {
+      await ownerObjectFinalized.run(event);
+      await ownerObjectDeleted.run(event);
+      await ownerObjectFinalized.run(event);
+      assert.equal((await file.exists())[0],false);
+    }
+    assert.equal((await pending.get()).empty,true);
+    assert.equal((await inventory.where('uid','==',uid).get()).empty,true);
+    assert.equal((await otherItem.get()).get('bytes'),7);
+    assert.deepEqual((await storageUsage(uid)).data(),{plan:'year',paidUntil:123});
+  });

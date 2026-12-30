@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
+import 'privacy.dart';
 
 class LegalStaticPage extends StatelessWidget {
   final String title;
@@ -19,7 +20,9 @@ class LegalStaticPage extends StatelessWidget {
         backgroundColor: Colors.transparent,
         elevation: 0,
         foregroundColor: Colors.white,
-        title: Text(title),
+        title: Text(
+          title == 'privacy' ? PrivacyWidget.localizedTitle(context) : title,
+        ),
       ),
       body: FutureBuilder<String>(
         future: rootBundle.loadString(assetPath),
@@ -39,7 +42,11 @@ class LegalStaticPage extends StatelessWidget {
               ),
             );
           }
-          final text = _stripHtmlToText(content);
+          final text = _stripHtmlToText(
+            assetPath == 'assets/legal/privacy.html'
+                ? PrivacyWidget.localizedBody(context, content)
+                : content,
+          );
           return SingleChildScrollView(
             padding: const EdgeInsets.all(16),
             child: SelectableText(
@@ -66,7 +73,7 @@ class LegalStaticPage extends StatelessWidget {
 
 class PrivacyPage extends LegalStaticPage {
   const PrivacyPage({super.key})
-    : super(title: 'Datenschutz', assetPath: 'assets/legal/privacy.html');
+    : super(title: 'privacy', assetPath: 'assets/legal/privacy.html');
 }
 
 class TermsPage extends LegalStaticPage {

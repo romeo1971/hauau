@@ -52,6 +52,7 @@ const libraryDelivery_1 = require("./libraryDelivery");
 const ghostWallet_1 = require("./ghostWallet");
 const invoiceBasis_1 = require("./invoiceBasis");
 const mediaBuyerAccess_1 = require("./mediaBuyerAccess");
+const galleryStorageTier_1 = require("./galleryStorageTier");
 const db = () => admin.firestore();
 const config = () => db().doc('campaignSettings/ghostAvatar');
 const labels = () => db().collection('ghostSubmissions');
@@ -74,12 +75,12 @@ async function live(tx, avatarId) {
         !avatar.get('ghostGallery') || !(0, avatarPublication_1.isLiveAvatar)(avatar))
         throw unavailable();
 }
-async function source(tx, ref, uid, expected, exclusive, cash, forPublication) {
+async function source(tx, ref, uid, expected, exclusive, cash, forPublication, use) {
     var _a, _b, _c, _d, _e;
     if (exclusive === void 0) { exclusive = true; }
     if (cash === void 0) { cash = (_a = expected === null || expected === void 0 ? void 0 : expected.cashCents) !== null && _a !== void 0 ? _a : 0; }
     if (forPublication === void 0) { forPublication = false; }
-    const offer = await (0, mediaPricing_1.readMediaOffer)(tx, ref);
+    const offer = await (0, mediaPricing_1.readMediaOffer)(tx, ref, use);
     if (offer.sellerId !== uid || offer.avatar.get('deleting') || !offer.releaseRights || offer.bundleOnly)
         throw unavailable();
     const path = (0, mediaMoment_1.sourcePath)(offer, offer.mediaUrl);
@@ -236,9 +237,11 @@ async function manage(uid, d) {
     });
 }
 // Frozen editions keep the publication label if their original has since been replaced.
-async function editionAdvisory(tx, r) {
+async function editionAdvisory(tx, r, publicListing = false) {
     const { avatarId, mediaType, documentId } = r.input;
     const original = await tx.get(db().collection('avatars').doc(avatarId).collection(mediaPricing_1.mediaFolders[mediaType]).doc(documentId));
+    if (publicListing && original.exists && !await (0, galleryStorageTier_1.galleryMediaUsable)(original, tx))
+        return null;
     if (original.exists && (0, mediaPricing_1.sourceVersion)({ key: (0, mediaPricing_1.mediaKey)([avatarId, mediaType, documentId]), sellerId: r.sellerId,
         mediaUrl: (0, mediaPricing_1.identityUrl)(original.data()), sourceCreatedAt: original.createTime }) === r.version)
         return original.get('explicitContent') === true;
@@ -292,7 +295,9 @@ async function catalog(d, uid) {
                 }
             }
             else {
-                explicitContent = await editionAdvisory(tx, r);
+                explicitContent = await editionAdvisory(tx, r, !(holder === null || holder === void 0 ? void 0 : holder.exists));
+                if (explicitContent === null)
+                    continue;
             }
             rows.push({ id: item.id, name: (0, exports.neutralName)(item.id), releaseAt: x.releaseAt, points: x.points, type: x.type, revealed, explicitContent,
                 ...(cashCents && { cashCents, creditEligible, previewAllowed: creditEligible }),
@@ -302,7 +307,7 @@ async function catalog(d, uid) {
         return { now, rows, next: page.length > 20 ? { time: list[19].get('startAt'), id: list[19].id } : null };
     });
 }
-async function cashWhiteLabel(tx, labelId, uid, amount, at = Date.now(), reservedTariff = false) {
+async function cashWhiteLabel(tx, labelId, uid, amount, at = Date.now(), reservedTariff = false, use) {
     var _a;
     const row = labels().doc(id(labelId));
     const data = (await tx.get(row)).data();
@@ -310,7 +315,7 @@ async function cashWhiteLabel(tx, labelId, uid, amount, at = Date.now(), reserve
         data.sellerId === uid || !Number.isSafeInteger(amount) || amount < 50 || data.startAt > at || data.releaseAt <= at)
         throw unavailable();
     await live(tx, data.avatarId);
-    const checked = await source(tx, data.input, data.sellerId, data, Date.now() < data.releaseAt, amount, reservedTariff);
+    const checked = await source(tx, data.input, data.sellerId, data, Date.now() < data.releaseAt, amount, reservedTariff, use);
     return { row, data, license: checked.license, directCountries: checked.directCountries, declarationId: checked.declarationId, explicitContent: checked.explicitContent };
 }
 async function redeemWhiteLabel(uid, d) {
@@ -382,6 +387,10 @@ async function revealGhostLabels() {
                     return;
                 }
                 const [moment, erasure] = await tx.getAll(buyer.collection('moments').doc(receiptId), db().collection('accountErasures').doc(uid));
+                if (erasure.get('erasePersonalData') === true) {
+                    tx.update(holder.ref, { revealed: true, withheldAfterErasure: true });
+                    return;
+                }
                 const explicitContent = await editionAdvisory(tx, r);
                 const official = (0, libraryDelivery_1.libraryRef)(uid, 'official_' + receiptId), file = r.assets.official;
                 const name = r.artist + ' – ' + r.title, page = (0, libraryDelivery_1.libraryPage)(official.id);

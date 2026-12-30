@@ -17,6 +17,8 @@ import {mkdtemp,rm,readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {extractFrame} from './videoPoster';
+import {galleryMediaUsable} from './galleryStorageTier';
+import {profileForViewer} from './profileStorageTier';
 
 type Tx = FirebaseFirestore.Transaction;
 type Doc = FirebaseFirestore.DocumentSnapshot;
@@ -50,9 +52,9 @@ function checkLegacyAudio(posts:Post[], draft:Doc, live:Doc) {
     if (!alreadySaved) throw invalid();
   }
 }
-async function source(tx:Tx, avatar:Doc, post:Post) {
+async function source(tx:Tx, avatar:Doc, post:Post, use?:'reserved') {
   const doc = await tx.get(avatar.ref.collection(mediaFolders[post.type]).doc(post.documentId));
-  if (!doc.exists) throw changed();
+  if (!doc.exists || (use !== 'reserved' && !await galleryMediaUsable(doc,tx))) throw changed();
   const offer = storedMediaOffer(avatar,doc,post.type);
   if (!offer.releaseRights || offer.bundleOnly || !await permitsMusicSample(offer)) throw denied();
   let generation=offer.musicRights?.sourceGeneration;
@@ -68,10 +70,10 @@ async function source(tx:Tx, avatar:Doc, post:Post) {
     timelineCoverImages(doc.get('coverImages'),offer.mediaUrl,true)[0]?.thumbUrl ?? null;
   return {offer,version,generation,cover};
 }
-async function postCover(media:Awaited<ReturnType<typeof source>>){
+async function postCover(media:Awaited<ReturnType<typeof source>>,tx:Tx){
   if(media.cover)return media.cover as string;
   const {offer,generation,version}=media;
-  if(offer.mediaType!=='video'&&offer.mediaType!=='image')return projectPublicAvatar(offer.avatarId,offer.avatar.data())?.avatarImageUrl??null;
+  if(offer.mediaType!=='video'&&offer.mediaType!=='image')return projectPublicAvatar(offer.avatarId,await profileForViewer(offer.avatar,tx))?.avatarImageUrl??null;
   const cache=offer.avatar.ref.collection('circlePostCovers').doc(version);
   const saved=await cache.get();
   if(saved.exists)return saved.get('cover') as string;
@@ -159,7 +161,8 @@ function circleListing(circle:Doc,member:Doc){
   const opened=current && (member.get('openedIndex')===next || next===0 || member.get('position')>0 ||
     !!member.get('play') || !!member.get('presentedVersion'));
   return {id:circle.id,title:circle.get('title'),revision,total:posts.length,seen:Math.min(posts.length,next+Number(opened)),
-    posts:posts.slice(0,next+1).map((p,index)=>({index,title:p.title,version:p.version,cover:p.cover??null,
+    // History needs only titles. fanListing resolves current covers from authorized sources.
+    posts:posts.slice(0,next+1).map((p,index)=>({index,title:p.title,version:p.version,cover:null,
       count:0}))};
 }
 async function fanListing(tx:Tx,avatar:Doc,circle:Doc,member:Doc,knownCovers?:unknown){
@@ -173,10 +176,10 @@ async function fanListing(tx:Tx,avatar:Doc,circle:Doc,member:Doc,knownCovers?:un
       if(media.version!==p.version)return null;
       // The source identity survives link rotation. Its displayed cover does not.
       const generated=!media.cover&&(media.offer.mediaType==='image'||media.offer.mediaType==='video');
-      const link=generated?null:await postCover(media);
+      const link=generated?null:await postCover(media,tx);
       const coverVersion=mediaKey([p.version,generated?'frame':'link',link??'']);
       const cached=Array.isArray(knownCovers)&&knownCovers.length<=5&&knownCovers.includes(coverVersion);
-      return {...p,coverVersion,count:counts[i].get('count')??0,cover:cached?null:generated?await postCover(media):link};
+      return {...p,coverVersion,count:counts[i].get('count')??0,cover:cached?null:generated?await postCover(media,tx):link};
     }catch(error){
       if(Number((error as any).code)===404||error instanceof HttpsError&&['failed-precondition','permission-denied','not-found'].includes(error.code))return null;
       throw error;
@@ -215,7 +218,7 @@ export async function circleCreative(tx:Tx,avatar:Doc,id:unknown,uid:string,revi
   if(!validMediaId(id)||!isLiveAvatar(avatar)||avatar.get('userId')!==uid)throw denied();
   const circle=await tx.get(avatar.ref.collection('circles').doc(id));
   const {posts,media}=await playablePublication(tx,avatar,circle,revision??circle.get('revision'));
-  const cover=media.cover??(knownCover?.startsWith('data:image/jpeg;base64,')?knownCover:await postCover(media));
+  const cover=media.cover??(knownCover?.startsWith('data:image/jpeg;base64,')?knownCover:await postCover(media,tx));
   return {circle:{avatarId:avatar.id,id,title:circle.get('title'),revision:circle.get('revision')},
     postTitles:posts.map(p=>p.title),
     cover,name:circle.get('title'),artist:String(avatar.get('displayName')||avatar.get('name')||''),version:media.version};
@@ -310,10 +313,12 @@ async function participate(tx:Tx,avatar:Doc,circle:Doc,uid:string,data:any) {
       owned=receipt.exists || await legacyOwnership(tx,await tx.get(purchases.doc(offer.mediaId)),offer,true);
     }
     const earned=replay || next>=posts.length || (await tx.get(ghostWallet(uid).collection('entries').doc(rewardId))).exists;
+    const chatUntil=!replay && next===posts.length ? await privateChatDeadline(avatar,tx) : 0;
+    const privateChatForMs=Math.max(0,chatUntil-Date.now());
     const info={index,next,total:posts.length,title:post.title,caption:post.caption,type:post.type,explicitContent:offer.explicitContent===true,
       duration:post.duration,position:replay?0:priorPosition,replay,points:earned?0:post.points,answers:count,mediaId:post.mediaId,
       documentId:post.documentId,redeemPoints:offer.sellerId===uid?0:post.redeemPoints,revision:data.revision,owned,
-      chatReady:!replay && next===posts.length && !!await privateChatDeadline(avatar,tx)};
+      chatReady:privateChatForMs>0,privateChatForMs};
     if(info.chatReady) tx.set(avatar.ref.firestore.collection('avatarUserChats').doc(uid+'_'+avatar.id),
       {userId:uid,avatarId:avatar.id,circleId:circle.id},{merge:true});
     if(!current) tx.set(ref,{revision:data.revision,next:0,openedIndex:0,position:0,answers:count,lease:'',leaseUntil:0,play:'',presentedVersion:null},{merge:true});
@@ -401,7 +406,7 @@ export const circleAction=onCall({region:'us-central1',memory:'1GiB',timeoutSeco
   });
 });
 
-export async function ghostOffer(tx:Tx,uid:string,offer:ReturnType<typeof storedMediaOffer>,data:any){
+export async function ghostOffer(tx:Tx,uid:string,offer:ReturnType<typeof storedMediaOffer>,data:any,use?:'reserved'){
   if(!validMediaId(data.circleId))throw denied();
   await assertCanParticipate(tx,offer.avatar,uid);
   const circle=await tx.get(offer.avatar.ref.collection('circles').doc(data.circleId));
@@ -410,7 +415,7 @@ export async function ghostOffer(tx:Tx,uid:string,offer:ReturnType<typeof stored
   if(!post || !post.redeemPoints || post.redeemPoints!==data.expectedGhostPoints)throw changed();
   const member=await tx.get(membership(circle.ref,uid));
   if(member.get('revision')!==data.revision || !(member.get('next')>=index))throw denied();
-  const {version}=await source(tx,offer.avatar,post);
+  const {version}=await source(tx,offer.avatar,post,use);
   if(version!==post.version || offer.sellerId===uid)throw denied();
   return post.redeemPoints;
 }

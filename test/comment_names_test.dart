@@ -1,9 +1,60 @@
 import 'package:cloud_functions/cloud_functions.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/services/comment_names.dart';
+import 'package:sunriza26/widgets/deleted_comment_author.dart';
 
 void main() {
   const scope = {'avatarId': 'example'};
+
+  for (final (direction, deleted) in [
+    (TextDirection.ltr, 'Benutzer gelöscht'),
+    (TextDirection.rtl, 'مستخدم محذوف'),
+  ]) {
+    testWidgets(
+      'Circle and report headers keep the public name and a smaller label in $direction',
+      (tester) async {
+        final name = 'Long public name ' * 4;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Directionality(
+                  textDirection: direction,
+                  child: SizedBox(
+                    width: 280,
+                    child: Column(
+                      children: [
+                        ListTile(
+                          title: Text.rich(
+                            deletedCommentAuthor(context, name, deleted),
+                          ),
+                        ),
+                        ExpansionTile(
+                          title: Text.rich(
+                            deletedCommentAuthor(context, null, deleted),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        final author = find.text('$name $deleted', findRichText: true);
+        expect(author, findsOneWidget);
+        expect(find.text(deleted, findRichText: true), findsOneWidget);
+        final span = tester.widget<RichText>(author).text as TextSpan;
+        final label = (span.children!.single as TextSpan).children!.single;
+        expect(label.style!.fontSize, lessThan(span.style!.fontSize!));
+        expect(tester.takeException(), isNull);
+      },
+      timeout: const Timeout(Duration(seconds: 20)),
+    );
+  }
+
   testWidgets('only still visible names retry after a transient failure', (
     tester,
   ) async {

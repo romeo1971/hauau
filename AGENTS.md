@@ -105,6 +105,8 @@ Diese Datei gilt ausschließlich für das Repository `hauau`.
 
 ## UI, Gestaltung und Internationalisierung
 
+- Texte auf allen Screens und in Dialogen müssen sich markieren und kopieren lassen, auch Hinweise, Tarifdetails und Fehlermeldungen. Die gemeinsame Textauswahl beibehalten. Keine pauschalen Auswahl- oder Kopiersperren einbauen. Bei UI-Änderungen Textauswahl, Scrollen und die Bedienbarkeit benachbarter Schaltflächen gemeinsam prüfen.
+
 - Der Markenname wird in sichtbaren Texten immer `hauau` geschrieben, auch am Satzanfang.
 - Formularfelder nach Inhalt und Aufgabe dimensionieren. Kurze Auswahlen, Datums- und Uhrzeitfelder, Beträge, Prozente und Farbwähler kompakt halten. Zusammengehörige Felder nebeneinander anordnen und bei Platzmangel umbrechen. Lange Texte erhalten ausreichend Schreibfläche. Bei schmaler Ansicht den vollständigen Wert, die Beschriftung und die Bedienbarkeit prüfen.
 

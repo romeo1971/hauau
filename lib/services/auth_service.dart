@@ -10,11 +10,22 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'user_service.dart';
 import 'admin_navigation.dart' show clearAdminUserView;
-import 'owner_start_session.dart' show ownerLoginFor;
+import 'owner_start_session.dart' show OwnerLogin, ownerLoginFor;
 import '../models/user_profile.dart';
 
 bool isPrincipalAdminEmail(String? email) =>
     email?.trim().toLowerCase() == 'struppilog@gmail.com';
+
+enum DeletionMethod {
+  password('password'),
+  google('google.com');
+
+  const DeletionMethod(this.providerId);
+  final String providerId;
+
+  bool linkedTo(User user) =>
+      user.providerData.any((provider) => provider.providerId == providerId);
+}
 
 class AuthService {
   static final AuthService _instance = AuthService._internal();
@@ -297,10 +308,88 @@ class AuthService {
     }
   }
 
-  /// User-Daten löschen
-  Future<void> deleteUserAccount() async {
+  User _deletionUser(OwnerLogin expected, String email) {
     final user = currentUser;
-    if (user == null) return;
+    if (user == null ||
+        ownerLoginFor(user, _auth) != expected ||
+        email.trim().isEmpty ||
+        user.email?.trim().toLowerCase() != email.trim().toLowerCase() ||
+        user.isAnonymous ||
+        isPrincipalAdminEmail(user.email)) {
+      throw FirebaseAuthException(code: 'user-mismatch');
+    }
+    return user;
+  }
+
+  /// Confirm the current user without switching accounts or running sign-in
+  /// side effects. No deletion checks or reservations happen at this stage.
+  Future<OwnerLogin> confirmAccountDeletion({
+    required OwnerLogin expected,
+    required String email,
+    required DeletionMethod method,
+    String? password,
+  }) async {
+    final user = _deletionUser(expected, email);
+    if (!method.linkedTo(user)) {
+      throw FirebaseAuthException(code: 'operation-not-allowed');
+    }
+    final UserCredential result;
+    if (method == DeletionMethod.password) {
+      if (password == null || password.isEmpty) {
+        throw FirebaseAuthException(code: 'wrong-password');
+      }
+      result = await user.reauthenticateWithCredential(
+        EmailAuthProvider.credential(email: user.email!, password: password),
+      );
+    } else if (kIsWeb) {
+      // Open the popup directly in the button gesture, before any async work.
+      final provider = GoogleAuthProvider()
+        ..setCustomParameters({
+          'prompt': 'select_account',
+          'login_hint': email,
+        });
+      result = await user.reauthenticateWithPopup(provider);
+    } else {
+      final GoogleSignInAccount account;
+      try {
+        account = await _googleSignIn.authenticate();
+      } on GoogleSignInException catch (error) {
+        if (error.code == GoogleSignInExceptionCode.canceled) {
+          throw FirebaseAuthException(code: 'popup-closed-by-user');
+        }
+        rethrow;
+      }
+      final token = account.authentication.idToken;
+      if (token == null || token.isEmpty) {
+        throw FirebaseAuthException(code: 'invalid-credential');
+      }
+      _deletionUser(expected, email);
+      result = await user.reauthenticateWithCredential(
+        GoogleAuthProvider.credential(idToken: token),
+      );
+    }
+    // Reauthentication can refresh the user's metadata. Only accept the
+    // session returned by this operation if it is still the active one.
+    final verified = ownerLoginFor(result.user, _auth);
+    if (verified == null ||
+        verified.project != expected.project ||
+        verified.uid != expected.uid ||
+        (expected.login != null && verified.login == null)) {
+      throw FirebaseAuthException(code: 'user-mismatch');
+    }
+    _deletionUser(verified, email);
+    return verified;
+  }
+
+  /// User-Daten löschen
+  Future<void> deleteUserAccount({
+    required OwnerLogin expected,
+    required String email,
+  }) async {
+    final user = _deletionUser(expected, email);
+    bool sameLogin() =>
+        ownerLoginFor(currentUser, _auth) == expected &&
+        currentUser?.email?.trim().toLowerCase() == email.trim().toLowerCase();
     final profile = _firestore.collection('users').doc(user.uid);
     // Keep the profile intact if Auth requires reauthentication.
     Future<void> checkDeletion() async {
@@ -313,15 +402,19 @@ class AuthService {
     try {
       await checkDeletion();
     } on FirebaseException catch (error) {
-      if (error.code != 'permission-denied' || currentUser?.uid != user.uid) {
+      if (error.code != 'permission-denied' || !sameLogin()) {
         rethrow;
       }
       // Ein abgelaufener Checkout kann noch auf die Bestätigung warten.
       // Der Statusabgleich kündigt ein laufendes Abo nicht.
       final result = await FirebaseFunctions.instance
           .httpsCallable('manageCreditSubscription')
-          .call({'action': 'status', 'accountDeletion': true});
-      if (currentUser?.uid != user.uid) {
+          .call({
+            'action': 'status',
+            'accountDeletion': true,
+            'expectedUserId': user.uid,
+          });
+      if (!sameLogin()) {
         throw FirebaseAuthException(code: 'user-mismatch');
       }
       if (result.data['status'] != 'none') {
@@ -329,8 +422,8 @@ class AuthService {
       }
       final storage = await FirebaseFunctions.instance
           .httpsCallable('manageStorageSubscription')
-          .call({'action': 'accountDeletion'});
-      if (currentUser?.uid != user.uid) {
+          .call({'action': 'accountDeletion', 'expectedUserId': user.uid});
+      if (!sameLogin()) {
         throw FirebaseAuthException(code: 'user-mismatch');
       }
       if (storage.data['status'] != 'none') {
@@ -338,37 +431,61 @@ class AuthService {
       }
       await checkDeletion();
     }
-    if (currentUser?.uid != user.uid) {
+    if (!sameLogin()) {
       throw FirebaseAuthException(code: 'user-mismatch');
     }
+    // Count from dispatch, before the server starts its nine-minute lease.
+    // Leave one minute for Auth. Check wall time as well as elapsed time
+    // because a suspended tab may pause timers until after the lease ends.
+    final requested = DateTime.now();
+    final elapsed = Stopwatch()..start();
+    Never expired() =>
+        throw FirebaseAuthException(code: 'requires-recent-login');
+    Duration remaining() {
+      final wall = DateTime.now().difference(requested);
+      final measured = elapsed.elapsed;
+      final left =
+          const Duration(minutes: 8) - (wall > measured ? wall : measured);
+      if (wall.isNegative || left <= Duration.zero) expired();
+      return left;
+    }
+
     final delivery = await FirebaseFunctions.instance
         .httpsCallable('prepareAccountDeletion')
-        .call({'uid': user.uid});
-    if (delivery.data['ready'] != true || currentUser?.uid != user.uid) {
-      throw FirebaseAuthException(code: 'user-mismatch');
-    }
+        .call({'uid': user.uid, 'erasePersonalData': true});
+    final guard = delivery.data['guard'];
     try {
-      await checkDeletion();
-      if (currentUser?.uid != user.uid) {
+      // Older servers can reserve the account without scheduling full erasure.
+      // Release that reservation below and leave the Auth account intact.
+      if (delivery.data['ready'] == true &&
+          delivery.data['erasePersonalData'] != true) {
+        throw FirebaseAuthException(code: 'deletion-server-update');
+      }
+      if (delivery.data['ready'] != true || guard is! String || guard.isEmpty) {
+        throw FirebaseAuthException(code: 'deletion-not-prepared');
+      }
+      if (!sameLogin()) throw FirebaseAuthException(code: 'user-mismatch');
+      final budget = remaining();
+      await checkDeletion().timeout(budget, onTimeout: expired);
+      if (!sameLogin()) {
         throw FirebaseAuthException(code: 'user-mismatch');
       }
+      remaining();
       await user.delete();
     } catch (_) {
-      if (delivery.data['guard'] != null && currentUser?.uid == user.uid) {
+      if (guard != null && sameLogin()) {
         try {
           await FirebaseFunctions.instance
               .httpsCallable('prepareAccountDeletion')
-              .call({
-                'uid': user.uid,
-                'cancel': true,
-                'guard': delivery.data['guard'],
-              });
+              .call({'uid': user.uid, 'cancel': true, 'guard': guard});
         } catch (_) {
           // The server also expires this guard if the device disconnects.
         }
       }
       rethrow;
     }
+    clearAdminUserView(expected);
+    if (!kIsWeb && currentUser == null) await _signOutGoogle();
   }
 
   /// Deutsche Fehlermeldungen

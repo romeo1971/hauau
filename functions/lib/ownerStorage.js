@@ -33,11 +33,10 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.reserveOwnerStorage = exports.ownerObjectDeleted = exports.ownerObjectFinalized = void 0;
-exports.activeStorageSubscription = activeStorageSubscription;
+exports.reserveOwnerStorage = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.fileRef = exports.hash = exports.galleryCapacity = exports.activeStorageSubscription = void 0;
 exports.ownerHasPremium = ownerHasPremium;
-exports.galleryCapacity = galleryCapacity;
 exports.revokeOwnerStorageWrites = revokeOwnerStorageWrites;
+exports.eraseOwnerStorageInventory = eraseOwnerStorageInventory;
 exports.storageUsage = storageUsage;
 exports.reserveHeroReplacement = reserveHeroReplacement;
 const admin = __importStar(require("firebase-admin"));
@@ -46,21 +45,19 @@ const https_1 = require("firebase-functions/v2/https");
 const storage_1 = require("firebase-functions/v2/storage");
 const node_crypto_1 = require("node:crypto");
 const premiumGift_1 = require("./premiumGift");
-const freeBytes = 250000000;
-function activeStorageSubscription(data, now = Date.now()) {
-    return ((data === null || data === void 0 ? void 0 : data.plan) === 'month' || (data === null || data === void 0 ? void 0 : data.plan) === 'year') && Number.isSafeInteger(data === null || data === void 0 ? void 0 : data.paidUntil) && data.paidUntil > now;
-}
+const galleryStorageTier_1 = require("./galleryStorageTier");
+var galleryStorageTier_2 = require("./galleryStorageTier");
+Object.defineProperty(exports, "activeStorageSubscription", { enumerable: true, get: function () { return galleryStorageTier_2.activeStorageSubscription; } });
+Object.defineProperty(exports, "galleryCapacity", { enumerable: true, get: function () { return galleryStorageTier_2.galleryCapacity; } });
+const mediaPricing_1 = require("./mediaPricing");
 async function ownerHasPremium(tx, uid) {
-    return activeStorageSubscription((await tx.get(store(uid))).data());
-}
-function galleryCapacity(data, now = Date.now()) {
-    if (!activeStorageSubscription(data, now))
-        return freeBytes;
-    return data.plan === 'year' && (0, premiumGift_1.billingUntil)(data) > now ? 10000000000 : 5000000000;
+    return (0, galleryStorageTier_1.activeStorageSubscription)((await tx.get(store(uid))).data());
 }
 const store = (uid) => admin.firestore().collection('ownerStorage').doc(uid);
 const hash = (path) => (0, node_crypto_1.createHash)('sha256').update(path).digest('hex');
+exports.hash = hash;
 const fileRef = (key) => admin.firestore().collection('ownerStorageObjects').doc(key);
+exports.fileRef = fileRef;
 const validId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 512 && !id.includes('/') && id !== '.' && id !== '..';
 // Storage rules must spend their two document reads on ownership and the
 // permit (or on canonical and legacy ownership). Revoke all copies in the
@@ -113,20 +110,52 @@ function scope(path) {
         return { avatarId: '', uid: parts[1] };
     return undefined;
 }
+// Once personal erasure is committed, its marker supersedes the generation
+// records used to reject out-of-order Storage events. Keep paid entitlements.
+async function eraseOwnerStorageInventory(uid) {
+    const root = store(uid), db = root.firestore;
+    const objects = db.collection('ownerStorageObjects').where('uid', '==', uid).select().limit(100);
+    for (;;) {
+        const complete = await db.runTransaction(async (tx) => {
+            if ((await tx.get(db.doc('accountErasures/' + uid))).get('erasePersonalData') !== true)
+                return true;
+            const page = await tx.get(objects);
+            if (page.size < 100) {
+                const usage = await tx.get(root);
+                // A complimentary storage term carries no payment entitlement.
+                // Old paid terms predate billingUntil, so use the same fallback as billing.
+                if (usage.get('subscriptionId') || (0, premiumGift_1.billingUntil)(usage.data()) > 0) {
+                    const keys = ['subscriptionId', 'billingUntil', 'paidUntil', 'giftUntil', 'plan'];
+                    tx.set(root, Object.fromEntries(keys.filter(k => usage.get(k) != null).map(k => [k, usage.get(k)])));
+                }
+                else if (usage.exists)
+                    tx.delete(root);
+            }
+            for (const row of page.docs)
+                tx.delete(row.ref);
+            return page.size < 100;
+        });
+        if (complete)
+            return;
+    }
+}
 // Finalize/delete notifications can arrive out of order, including during the initial inventory.
 async function observeObjects(uid, files) {
     if (!files.length)
         return;
     const root = store(uid);
     const entries = files.map(file => {
-        const key = hash(file.path);
-        return { file, item: fileRef(key), hold: root.collection('reservations').doc(key) };
+        const key = (0, exports.hash)(file.path);
+        return { file, item: (0, exports.fileRef)(key), hold: root.collection('reservations').doc(key) };
     });
-    await root.firestore.runTransaction(async (tx) => {
-        var _a, _b, _c, _d, _e;
-        const snapshots = await tx.getAll(...entries.flatMap(({ file, item, hold }) => file.claim || file.deleted ? [item, hold] : [item]));
+    return root.firestore.runTransaction(async (tx) => {
+        var _a, _b, _c, _d, _e, _f, _g, _h;
+        const [erasure, ...snapshots] = await tx.getAll(root.firestore.doc('accountErasures/' + uid), ...entries.flatMap(({ file, item, hold }) => file.claim || file.deleted ? [item, hold] : [item]));
+        if (erasure.get('erasePersonalData') === true)
+            return erasure.get('phase');
         const current = new Map(snapshots.map(doc => [doc.ref.path, doc]));
         const changes = new Map();
+        const premiumChanges = new Map();
         for (const { file, item, hold } of entries) {
             const old = current.get(item.path), claim = current.get(hold.path);
             const saved = old.exists ? BigInt(old.get('generation')) : undefined, incoming = BigInt(file.generation);
@@ -142,8 +171,9 @@ async function observeObjects(uid, files) {
             // A deletion can be the first proof of a completed upload. If its
             // metadata is missing, the late finalize may release only the exact
             // reservation that existed at deletion, never a later reuse of the path.
-            const matched = eligible && file.claim && file.claim === claim.get('token') &&
-                file.path === claim.get('path') && file.size === claim.get('size') &&
+            const sameUpload = (claim === null || claim === void 0 ? void 0 : claim.exists) && file.claim && file.claim === claim.get('token') &&
+                file.path === claim.get('path') && (file.size === claim.get('size') || claim.get('heroReplacement'));
+            const matched = eligible && sameUpload && file.size === claim.get('size') &&
                 (!claim.get('heroReplacement') || file.heroReplacement) &&
                 (first || ((_c = old.get('pendingHoldVersion')) === null || _c === void 0 ? void 0 : _c.isEqual(issuedAt)));
             if (matched)
@@ -157,15 +187,36 @@ async function observeObjects(uid, files) {
             if (old.exists) {
                 const owner = old.get('uid');
                 changes.set(owner, ((_d = changes.get(owner)) !== null && _d !== void 0 ? _d : 0) - old.get('bytes'));
+                if (old.get('storageTier') === 'premium')
+                    premiumChanges.set(owner, ((_e = premiumChanges.get(owner)) !== null && _e !== void 0 ? _e : 0) - old.get('bytes'));
             }
             const bytes = file.deleted ? 0 : file.size;
-            changes.set(uid, ((_e = changes.get(uid)) !== null && _e !== void 0 ? _e : 0) + bytes);
-            tx.set(item, { uid, ...(!file.deleted && { path: file.path }), generation: file.generation, bytes, deleted: file.deleted,
+            changes.set(uid, ((_f = changes.get(uid)) !== null && _f !== void 0 ? _f : 0) + bytes);
+            // A renewal may share a token with a delayed generation. Its allocation
+            // still applies, but only a matching generation can release the new hold.
+            const premium = !file.deleted && (sameUpload ? claim.get('storageTier') === 'premium'
+                : old.get('uid') === uid && old.get('storageTier') === 'premium');
+            if (!matched && (claim === null || claim === void 0 ? void 0 : claim.exists) && claim.get('path') === file.path) {
+                // Replacing a file reserves only the growth. If the preceding object
+                // disappears meanwhile, the remainder must be reserved again.
+                const sameTier = premium === (claim.get('storageTier') === 'premium');
+                const additional = Math.max(0, claim.get('size') - (sameTier ? bytes : 0));
+                if (additional !== claim.get('additional'))
+                    tx.update(hold, { additional });
+            }
+            if (premium)
+                premiumChanges.set(uid, ((_g = premiumChanges.get(uid)) !== null && _g !== void 0 ? _g : 0) + bytes);
+            tx.set(item, { uid, ...(!file.deleted && { path: file.path, storageTier: premium ? 'premium' : 'basic' }), generation: file.generation, bytes, deleted: file.deleted,
                 ...(first && file.deleted && eligible && !matched && { pendingHoldVersion: issuedAt }) });
         }
-        for (const [owner, delta] of changes)
-            if (delta)
-                tx.set(store(owner), { bytes: firestore_1.FieldValue.increment(delta) }, { merge: true });
+        for (const [owner, delta] of changes) {
+            const premium = (_h = premiumChanges.get(owner)) !== null && _h !== void 0 ? _h : 0;
+            if (delta || premium)
+                tx.set(store(owner), { bytes: firestore_1.FieldValue.increment(delta),
+                    ...(premium && { premiumBytes: firestore_1.FieldValue.increment(premium) }),
+                    storageTierRevision: firestore_1.FieldValue.increment(1) }, { merge: true });
+        }
+        return undefined;
     });
 }
 async function storageUsage(uid) {
@@ -200,35 +251,67 @@ async function storageUsage(uid) {
             page = next === null || next === void 0 ? void 0 : next.pageToken;
         } while (page);
     }
-    await root.set({ initialized: true }, { merge: true });
+    await root.firestore.runTransaction(async (tx) => {
+        if ((await tx.get(root.firestore.doc('accountErasures/' + uid))).get('erasePersonalData') !== true) {
+            tx.set(root, { initialized: true }, { merge: true });
+        }
+    });
     return root.get();
 }
 async function recordObject(event, deleted) {
     const { name, generation, size, metadata, bucket } = event.data, owner = scope(name);
     if (!generation || admin.storage().bucket().name !== bucket)
         return;
-    // Only new cropped profile uploads opt into delayed orphan cleanup.
-    if (!deleted && (metadata === null || metadata === void 0 ? void 0 : metadata.profileUpload) === 'pending-v1' &&
-        /^users\/[^/]+\/images\/profileImage\/profile_[a-zA-Z0-9]{20}\.jpg$/.test(name)) {
-        await admin.firestore().collection('pendingProfileUploads').doc(hash(JSON.stringify([name, String(generation)])))
-            .set({ path: name, generation: String(generation), observedAt: firestore_1.FieldValue.serverTimestamp() });
+    const db = admin.firestore();
+    const discard = () => admin.storage().bucket().file(name, { generation }).delete({ ignoreNotFound: true });
+    // A client upload or server-side buyer copy can finish after the account
+    // sweep. Only release the event's generation in the user's private tree.
+    const personal = !deleted && /^(?:users\/([^/]+)\/(?:images\/profileImage|moments)|analytics\/([^/]+))\/.+/.exec(name);
+    if (personal) {
+        const uid = personal[1] || personal[2];
+        if (!validId(uid))
+            return;
+        const erased = await db.runTransaction(async (tx) => {
+            if ((await tx.get(db.doc('accountErasures/' + uid))).get('erasePersonalData') === true)
+                return true;
+            if ((metadata === null || metadata === void 0 ? void 0 : metadata.profileUpload) === 'pending-v1' &&
+                /^users\/[^/]+\/images\/profileImage\/profile_[a-zA-Z0-9]{20}\.jpg$/.test(name)) {
+                tx.set(db.collection('pendingProfileUploads').doc((0, exports.hash)(JSON.stringify([name, String(generation)]))), { path: name, generation: String(generation), observedAt: firestore_1.FieldValue.serverTimestamp() });
+            }
+            return false;
+        });
+        if (erased)
+            await discard();
         return;
     }
     if (!owner)
         return;
     let uid = owner.uid;
+    let retiredAvatar = false;
     if (!uid) {
-        const [avatar, known] = await Promise.all([admin.firestore().collection('avatars').doc(owner.avatarId).get(), fileRef(hash(name)).get()]);
-        uid = avatar.get('userId') || known.get('uid') || '';
+        const avatar = await db.collection('avatars').doc(owner.avatarId).get();
+        uid = avatar.get('userId') || (await (0, exports.fileRef)((0, exports.hash)(name)).get()).get('uid') || '';
         if (!uid && (metadata === null || metadata === void 0 ? void 0 : metadata.storageOwner) && validId(metadata.storageOwner)) {
-            const legacy = await admin.firestore().doc('users/' + metadata.storageOwner + '/avatars/' + owner.avatarId).get();
-            if (legacy.get('userId') === metadata.storageOwner)
-                uid = metadata.storageOwner;
+            if (!avatar.exists) {
+                const legacy = await db.doc('users/' + metadata.storageOwner + '/avatars/' + owner.avatarId).get();
+                if (legacy.get('userId') === metadata.storageOwner)
+                    uid = metadata.storageOwner;
+            }
+            else if (!deleted && avatar.get('deletionReceipt') === (0, mediaPricing_1.mediaKey)([metadata.storageOwner, owner.avatarId]) &&
+                (await db.doc('accountErasures/' + metadata.storageOwner).get()).get('erasePersonalData') === true) {
+                await discard();
+            }
         }
+        retiredAvatar = !!uid && !avatar.get('userId') && avatar.get('deletionReceipt') === (0, mediaPricing_1.mediaKey)([uid, owner.avatarId]);
     }
-    if (uid)
-        await observeObjects(uid, [{ path: name, generation: String(generation), size: Number(size !== null && size !== void 0 ? size : 0), deleted,
-                claim: size == null ? undefined : metadata === null || metadata === void 0 ? void 0 : metadata.storageToken, heroReplacement: !!(metadata === null || metadata === void 0 ? void 0 : metadata.heroSourceMd5), timeCreated: event.data.timeCreated }]);
+    if (!uid)
+        return;
+    const phase = await observeObjects(uid, [{ path: name, generation: String(generation), size: Number(size !== null && size !== void 0 ? size : 0), deleted,
+            claim: size == null ? undefined : metadata === null || metadata === void 0 ? void 0 : metadata.storageToken, heroReplacement: !!(metadata === null || metadata === void 0 ? void 0 : metadata.heroSourceMd5), timeCreated: event.data.timeCreated }]);
+    // Shared seller uploads can still be needed to secure other buyers'
+    // copies until the avatar phase has finished. The profile step sweeps them.
+    if (!deleted && phase && (retiredAvatar || (owner.uid && ['profile', 'done'].includes(phase))))
+        await discard();
 }
 exports.ownerObjectFinalized = (0, storage_1.onObjectFinalized)({ region: 'us-central1', retry: true }, e => recordObject(e, false));
 exports.ownerObjectDeleted = (0, storage_1.onObjectDeleted)({ region: 'us-central1', retry: true }, e => recordObject(e, true));
@@ -236,8 +319,8 @@ exports.ownerObjectDeleted = (0, storage_1.onObjectDeleted)({ region: 'us-centra
 // may already have consumed the original reservation or may still be queued.
 async function reserveHeroReplacement(tx, uid, path, size, token) {
     var _a, _b;
-    const root = store(uid), key = hash(path), holds = root.collection('reservations');
-    const [usage, original, erasure] = await tx.getAll(root, fileRef(key), root.firestore.doc('accountErasures/' + uid));
+    const root = store(uid), key = (0, exports.hash)(path), holds = root.collection('reservations');
+    const [usage, original, erasure] = await tx.getAll(root, (0, exports.fileRef)(key), root.firestore.doc('accountErasures/' + uid));
     if (erasure.exists)
         throw new https_1.HttpsError('permission-denied', 'Upload unavailable.');
     const active = await tx.get(holds);
@@ -245,12 +328,10 @@ async function reserveHeroReplacement(tx, uid, path, size, token) {
     if (!usage.get('initialized') || (original.exists && original.get('uid') !== uid) || (hold && hold.get('token') !== token))
         throw new https_1.HttpsError('aborted', 'Hero reservation changed.');
     const additional = Math.max(0, size - Number((_a = original.get('bytes')) !== null && _a !== void 0 ? _a : 0));
-    const reserved = active.docs.reduce((sum, d) => sum + (d.id === key ? 0 : d.get('additional')), 0);
-    if (additional > 0 && Number((_b = usage.get('bytes')) !== null && _b !== void 0 ? _b : 0) + reserved + additional > galleryCapacity(usage.data()))
-        throw new https_1.HttpsError('resource-exhausted', 'Storage quota reached.');
+    const storageTier = (0, galleryStorageTier_1.allocateTier)(usage, active.docs.filter(d => d.id !== key), additional, (_b = hold === null || hold === void 0 ? void 0 : hold.get('storageTier')) !== null && _b !== void 0 ? _b : original.get('storageTier'));
     if (!hold && !additional)
         return;
-    tx.set(holds.doc(key), { path, size, additional, token, uid, ownerUid: uid, issuedAt: firestore_1.FieldValue.serverTimestamp(),
+    tx.set(holds.doc(key), { path, size, additional, storageTier, token, uid, ownerUid: uid, issuedAt: firestore_1.FieldValue.serverTimestamp(),
         heroReplacement: true, renewedToken: (hold === null || hold === void 0 ? void 0 : hold.get('heroReplacement')) === true,
         writeUntil: firestore_1.Timestamp.now(),
         until: Date.now() + 8 * 86400000 });
@@ -266,7 +347,7 @@ exports.reserveOwnerStorage = (0, https_1.onCall)({ region: 'us-central1', timeo
     if (!owner || owner.uid && owner.uid !== uid || !Number.isSafeInteger(size) || size < 0 || size >= 50 * 1024 * 1024 ||
         mediaId != null && !validId(mediaId) || revision != null && !validId(revision))
         throw new https_1.HttpsError('invalid-argument', 'Invalid upload.');
-    const root = store(uid), key = hash(path), item = fileRef(key), reservations = root.collection('reservations'), ref = reservations.doc(key);
+    const root = store(uid), key = (0, exports.hash)(path), item = (0, exports.fileRef)(key), reservations = root.collection('reservations'), ref = reservations.doc(key);
     const avatar = owner.avatarId ? admin.firestore().collection('avatars').doc(owner.avatarId) : null;
     const job = revision ? avatar === null || avatar === void 0 ? void 0 : avatar.collection('mediaRevisionJobs').doc(revision) :
         mediaId ? avatar === null || avatar === void 0 ? void 0 : avatar.collection('galleryUploads').doc(mediaId) : null;
@@ -320,18 +401,30 @@ exports.reserveOwnerStorage = (0, https_1.onCall)({ region: 'us-central1', timeo
             throw new https_1.HttpsError('aborted', 'Upload already reserved.');
         const already = Number((_b = original.get('bytes')) !== null && _b !== void 0 ? _b : 0);
         const additional = Math.max(0, size - already);
-        const reserved = active.docs.reduce((sum, d) => sum + (d.id === key ? 0 : d.get('additional')), 0);
-        if (additional > 0 && Number((_c = usage.get('bytes')) !== null && _c !== void 0 ? _c : 0) + reserved + additional > galleryCapacity(usage.data()))
-            throw new https_1.HttpsError('resource-exhausted', 'Storage quota reached.');
+        let preferred = (_c = prior.get('storageTier')) !== null && _c !== void 0 ? _c : original.get('storageTier');
+        if (revision && avatar && intent && ['images', 'videos', 'documents'].includes(intent.get('collection')) && validId(intent.get('documentId'))) {
+            const source = await tx.get(avatar.collection(intent.get('collection')).doc(intent.get('documentId')));
+            // A replacement keeps its source allocation, including when a Basic
+            // account has Premium capacity available for brand new files.
+            if (source.exists) {
+                const tier = source.get('storageTier') === 'premium' ? 'premium' : 'basic';
+                if (preferred && preferred !== tier)
+                    throw new https_1.HttpsError('aborted', 'File allocation changed.');
+                preferred = tier;
+            }
+        }
+        if (preferred === 'premium' && !(0, galleryStorageTier_1.activeStorageSubscription)(usage.data()))
+            throw new https_1.HttpsError('failed-precondition', 'Premium media locked.');
+        const storageTier = (0, galleryStorageTier_1.allocateTier)(usage, active.docs.filter(d => d.id !== key), additional, preferred);
         const token = (_e = (_d = (hero ? intent === null || intent === void 0 ? void 0 : intent.get('storagePermit.token') : null)) !== null && _d !== void 0 ? _d : prior.get('token')) !== null && _e !== void 0 ? _e : root.collection('tokens').doc().id;
         const now = Date.now(), writeUntil = firestore_1.Timestamp.fromMillis(now + 60 * 60 * 1000);
         const renewedToken = token === prior.get('token') || (hero && token === (intent === null || intent === void 0 ? void 0 : intent.get('storagePermit.token')));
-        tx.set(ref, { path, size, additional, token, uid, ownerUid: uid, renewedToken,
+        tx.set(ref, { path, size, additional, storageTier, token, uid, ownerUid: uid, renewedToken,
             issuedAt: firestore_1.FieldValue.serverTimestamp(), writeUntil, until: now + 8 * 86400000 });
         // Force conflicting simultaneous reservations for different new files to retry.
         tx.set(root, { reservationRevision: firestore_1.FieldValue.increment(1) }, { merge: true });
         if (job) {
-            const permit = { path, size, token, writeUntil };
+            const permit = { path, size, token, writeUntil, storageTier };
             if (revision)
                 tx.update(job, { ['storagePermits.' + key]: permit });
             else

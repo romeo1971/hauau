@@ -53,6 +53,9 @@ const mediaPricing_1 = require("./mediaPricing");
 const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const mediaDeletion_1 = require("./mediaDeletion");
 const mediaMoment_1 = require("./mediaMoment");
+const mediaDelivery_1 = require("./mediaDelivery");
+const avatarPublication_1 = require("./avatarPublication");
+const galleryStorageTier_1 = require("./galleryStorageTier");
 // The avatar publishes a bounded audio sample by scheduling this exact file.
 // Sale and campaign permissions are evaluated independently.
 function hasTimelineAudioSource(offer) {
@@ -233,7 +236,7 @@ async function firstOccurrences(tx, lists, page, order) {
     return byList;
 }
 /** Only currently published occurrences can expose an offer to a buyer. */
-async function publishedItems(tx, uid, avatar, input, wanted, page) {
+async function publishedItems(tx, uid, avatar, input, wanted, page, use) {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s;
     const owner = !!uid && avatar.exists && avatar.get('userId') === uid;
     const access = await (0, avatarAccess_1.assertAvatarViewer)(tx, avatar, uid);
@@ -299,6 +302,7 @@ async function publishedItems(tx, uid, avatar, input, wanted, page) {
     const details = Promise.all([sellerTerms, ...history]);
     const result = [];
     const sources = new Map();
+    const deadlines = new Map();
     const aliases = new Map();
     const confirmationLists = [];
     async function readConfirmations() {
@@ -347,10 +351,20 @@ async function publishedItems(tx, uid, avatar, input, wanted, page) {
             if (!sources.has(link.key)) {
                 const ref = mediaRefs.get(link.key);
                 const doc = ref && direct.get(ref.path);
-                sources.set(link.key, doc ? (doc.exists ? { doc, type: link.type } : null)
-                    : await linkedMedia(tx, avatar.ref, link.type, link.id, link.exact));
+                const found = doc ? (doc.exists ? { doc, type: link.type } : null)
+                    : await linkedMedia(tx, avatar.ref, link.type, link.id, link.exact);
+                sources.set(link.key, found);
             }
-            return sources.get(link.key);
+            const found = sources.get(link.key);
+            if (!found || (wanted && (found.type !== wanted.mediaType || found.doc.id !== wanted.documentId)))
+                return null;
+            // Only a server-side reservation may bypass the storage check on a sale.
+            if ((wanted ? use === 'reserved' : owner) || found.doc.get('storageTier') !== 'premium')
+                return found;
+            const account = found.doc.get('storageTierOwner');
+            if (!deadlines.has(account))
+                deadlines.set(account, (0, galleryStorageTier_1.premiumDeadline)(found.doc, tx));
+            return await deadlines.get(account) > Date.now() ? found : null;
         }
         if (page && buyer) {
             const unique = new Map([...links.values()].filter(link => !!link).map(link => [link.key, link]));
@@ -390,7 +404,7 @@ async function publishedItems(tx, uid, avatar, input, wanted, page) {
             if (!link)
                 continue;
             const found = await resolve(link);
-            if (!found || (wanted && (found.type !== wanted.mediaType || found.doc.id !== wanted.documentId)))
+            if (!found)
                 continue;
             if (wanted)
                 return [true];
@@ -480,19 +494,36 @@ exports.getMediaTimelineOffers = v1_1.https.onCall(async (data, context) => {
     var _a, _b, _c, _d, _e;
     if (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.avatarId))
         throw new v1_1.https.HttpsError('invalid-argument', 'Invalid avatar');
-    const uid = ((_c = (_b = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.token) === null || _b === void 0 ? void 0 : _b.firebase) === null || _c === void 0 ? void 0 : _c.sign_in_provider) === 'anonymous' ? null : (_e = (_d = context.auth) === null || _d === void 0 ? void 0 : _d.uid) !== null && _e !== void 0 ? _e : null;
+    const uid = data.embed === true || ((_c = (_b = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.token) === null || _b === void 0 ? void 0 : _b.firebase) === null || _c === void 0 ? void 0 : _c.sign_in_provider) === 'anonymous' ? null : (_e = (_d = context.auth) === null || _d === void 0 ? void 0 : _d.uid) !== null && _e !== void 0 ? _e : null;
     const db = admin.firestore();
     const after = data.after;
     if (data.paged === true && (data.playlistId != null || data.itemId != null ||
         (after != null && (!Number.isFinite(after.order) || !(0, mediaPricing_1.validMediaId)(after.playlistId) || !(0, mediaPricing_1.validMediaId)(after.itemId))))) {
         throw new v1_1.https.HttpsError('invalid-argument', 'Invalid timeline page');
     }
-    return db.runTransaction(async (tx) => {
+    const { items, next, publicOwner, deadline } = await db.runTransaction(async (tx) => {
         var _a;
         const avatar = await tx.get(db.collection('avatars').doc(data.avatarId));
+        const deadline = data.embed === true ? await (0, avatarPublication_1.privateChatDeadline)(avatar, tx) : undefined;
+        if (deadline !== undefined && deadline <= Date.now()) {
+            throw new v1_1.https.HttpsError('permission-denied', 'Avatar unavailable.');
+        }
         const page = data.paged === true ? { after } : undefined;
         const items = await publishedItems(tx, uid, avatar, data, undefined, page);
-        return page ? { items, next: (_a = page.next) !== null && _a !== void 0 ? _a : null } : items;
+        const publicOwner = (0, avatarPublication_1.isLiveAvatar)(avatar) && avatar.get('userId') !== uid ? avatar.get('userId') : null;
+        return { items, next: (_a = page === null || page === void 0 ? void 0 : page.next) !== null && _a !== void 0 ? _a : null, publicOwner, deadline };
     }, { readOnly: true });
+    // Only rewrite the final visitor response, never the canonical offer used for
+    // eligibility, receipts or fulfillment. Restricted rows have no public source.
+    if (publicOwner) {
+        const rows = items.filter(({ media }) => media.isFree && !media.bundleOnly && media.url &&
+            (media.type === 'audio' || media.type === 'video'));
+        const config = rows.length && await (0, mediaDelivery_1.deliverySettings)();
+        if (config)
+            for (const { media } of rows) {
+                media.url = (0, mediaDelivery_1.publicMediaUrl)(config, data.avatarId, publicOwner, media.type, media.url, deadline);
+            }
+    }
+    return data.paged === true ? { items, next } : items;
 });
 //# sourceMappingURL=mediaTimeline.js.map

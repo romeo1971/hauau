@@ -251,6 +251,8 @@ export const createCreditsCheckoutSession = onCall({region:'us-central1'}, async
 
 export const manageCreditSubscription = onCall({region:'us-central1'}, async req => {
   if (!req.auth) throw new HttpsError('unauthenticated','Sign in to manage your subscription');
+  if (req.data?.expectedUserId !== undefined && req.data.expectedUserId !== req.auth.uid)
+    throw new HttpsError('permission-denied','Account changed');
   const {action,plan,orderId} = req.data ?? {};
   if (!['start','status','cancel'].includes(action)) throw new HttpsError('invalid-argument','Unknown action');
   if (action === 'status' && req.data.accountDeletion === true) await checkCreditPackages(req.auth.uid);
@@ -355,8 +357,11 @@ export const stripeWebhook = functions
         (event.type === 'checkout.session.async_payment_succeeded' && event.data.object.metadata?.type === 'credits_purchase')) {
       const session = event.data.object as Stripe.Checkout.Session;
       const md: any = session.metadata || {};
-      if (md.type === 'storage_subscription' && md.plan === 'year') {
-        try { await settleStorageYear(stripe,session); } catch { res.status(500).send('Yearly storage payment pending'); return; }
+      if (md.type === 'storage_subscription') {
+        // Recurring Premium is granted only by the paid invoice, never by checkout completion.
+        if (session.mode === 'payment' && md.plan === 'year') {
+          try { await settleStorageYear(stripe,session); } catch { res.status(500).send('Yearly storage payment pending'); return; }
+        }
         res.json({received:true}); return;
       }
       if (md.type === 'hauau_promotion') {

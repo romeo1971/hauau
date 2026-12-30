@@ -6,10 +6,14 @@ import {activeAccountOwners} from './stripeAccountOwner';
 import {sourceVersion,campaignGenres,campaignGenreTerms,poolCollection} from './campaignSeats';
 import {identityUrl,mediaKey,mediaFolders,validMediaId,MediaType,readMediaOffer} from './mediaPricing';
 
-import {avatarRow,eligible} from './campaignArtistIndex';
+import {artistPicture,avatarRow,eligible} from './campaignArtistIndex';
+import {usableGalleryMedia} from './galleryStorageTier';
 import {storedVideoPreview} from './storedVideoPreview';
 
 const kinds=Object.keys(mediaFolders) as MediaType[];
+async function publicRow(avatar:FirebaseFirestore.DocumentSnapshot){
+  return {...avatarRow(avatar),picture:await artistPicture(avatar)};
+}
 const words=(value:unknown)=>Array.isArray(value)?value.filter((s):s is string=>typeof s==='string').slice(0,32):[];
 const fold=(s:string)=>s.normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('de');
 export async function avatarSearch(d:any){
@@ -19,7 +23,7 @@ export async function avatarSearch(d:any){
     const page=await catalogPage({kind:'all',query:search,cursor:d.cursor.media});
     const ids=[...new Set(page.items.map(i=>i.avatarId))];
     const avatars=ids.length?await db.getAll(...ids.map(id=>db.doc('avatars/'+id))):[];
-    return {items:avatars.filter(eligible).map(avatarRow),next:page.next?{media:page.next}:null};
+    return {items:await Promise.all(avatars.filter(eligible).map(publicRow)),next:page.next?{media:page.next}:null};
   }
   let query=db.collection('avatars').orderBy(admin.firestore.FieldPath.documentId()).limit(25);
   if(d.cursor?.after){if(!validMediaId(d.cursor.after))throw new HttpsError('invalid-argument','Ungültige Seite.');query=query.startAfter(d.cursor.after);}
@@ -30,9 +34,9 @@ export async function avatarSearch(d:any){
   const items=avatars.flatMap(a=>{
     const row=avatarRow(a),owner=users.get(row.ownerId);
     const fields=[row.owner,a.get('firstName'),a.get('lastName'),a.get('nickname'),owner?.get('displayName'),owner?.get('email'),...row.tags].filter(Boolean).join(' ');
-    return terms.every(term=>fold(fields).includes(term))?[row]:[];
+    return terms.every(term=>fold(fields).includes(term))?[publicRow(a)]:[];
   });
-  return {items,next:page.size===25?{after:page.docs[24].id}:terms.length&&!search.includes('@')?{media:{group:0}}:null};
+  return {items:await Promise.all(items),next:page.size===25?{after:page.docs[24].id}:terms.length&&!search.includes('@')?{media:{group:0}}:null};
 }
 export async function myAvatars(uid:string,after?:string){
   if(after&&!validMediaId(after))throw new HttpsError('invalid-argument','Ungültige Seite.');
@@ -48,12 +52,12 @@ export async function avatarMedia(d:any,ownerId?:string){
   if(ownerId&&avatar.get('userId')!==ownerId)throw new HttpsError('permission-denied','Eigener Avatar erforderlich.');
   const index=d.cursor?.group??0;
   if(!Number.isInteger(index)||index<0||index>=kinds.length)throw new HttpsError('invalid-argument','Ungültige Seite.');
-  const mediaType=kinds[index],row=avatarRow(avatar);
+  const mediaType=kinds[index],row=ownerId?avatarRow(avatar):await publicRow(avatar);
   let query=avatar.ref.collection(mediaFolders[mediaType]).orderBy(admin.firestore.FieldPath.documentId()).limit(32);
   if(d.cursor?.after){if(!validMediaId(d.cursor.after))throw new HttpsError('invalid-argument','Ungültige Seite.');query=query.startAfter(d.cursor.after);}
   const docs=await query.get();
   const videosRequested = mediaType === 'video' && ownerId === undefined && d.prepareVideo === true;
-  const media = docs.docs.filter(v=>typeof v.get('url')==='string'&&v.get('url'));
+  const media = await usableGalleryMedia(docs.docs.filter(v=>typeof v.get('url')==='string'&&v.get('url')));
   const [items, videoPreviews] = await Promise.all([participation(media.map(v=>({...row,mediaType,documentId:v.id,
     mediaId:v.get('id')||v.id,name:clean(v.get('originalFileName'))||v.id,tags:words(v.get('tags')),category:clean(v.get('category')),
     version:sourceVersion({key:mediaKey([avatar.id,mediaType,v.id]),sellerId:row.ownerId,mediaUrl:identityUrl(v.data()),sourceCreatedAt:v.createTime})}))),
@@ -85,7 +89,7 @@ export async function bookmark(uid:string,input:any,available:boolean){
     const o=await readMediaOffer(tx,input);
     const accounts=await activeAccountOwners(db,[uid,o.sellerId],tx);
     if(!eligible(o.avatar)||!accounts.has(uid)||!accounts.has(o.sellerId))throw new HttpsError('not-found','Avatar nicht verfügbar.');
-    const item=requestItem(o);
+    const item={...requestItem(o),picture:await artistPicture(o.avatar,tx)};
     tx.set(bookmarks(uid).doc(o.key),{available,item,at:admin.firestore.FieldValue.serverTimestamp()});
     return {item};
   });
@@ -151,6 +155,5 @@ export const suggestCampaignCandidates=onCall({region:'us-central1',timeoutSecon
   try{ranking=JSON.parse(result.choices[0].message.content).ranking;}catch{throw new HttpsError('unavailable','KI-Antwort unvollständig.');}
   const picks=rankedOwners(rows,ranking,limit);
   if(picks.length!==limit)throw new HttpsError('unavailable','KI-Auswahl war unvollständig. Bitte erneut versuchen.');
-  const avatars=await admin.firestore().getAll(...picks.map(i=>admin.firestore().doc('avatars/'+i.avatarId)));
-  return {items:await participation(picks.flatMap((i,n)=>eligible(avatars[n])&&avatars[n].get('userId')===i.ownerId?[{...i,picture:avatarRow(avatars[n]).picture}]:[]))};
+  return {items:await participation(await currentSelections(picks))};
 });

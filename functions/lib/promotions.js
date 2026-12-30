@@ -503,7 +503,7 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 if (!(0, mediaPricing_1.validMediaId)(data.after))
                     throw (0, campaignOffers_1.problem)('Ungültige Buchungsnummer.');
                 const cursor = await db.collection('adminCreditGifts').doc(data.after).get();
-                if (!cursor.exists)
+                if (!cursor.exists || cursor.get('retired') === true)
                     throw (0, campaignOffers_1.problem)('Unbekannte Buchungsnummer.');
                 q = q.startAfter(cursor);
             }
@@ -516,10 +516,10 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 q = q.startAfter(batch[batch.length - 1]);
             }
             return { pageSize, operation: operation !== null && operation !== void 0 ? operation : null, items: rows.slice(0, pageSize).map(d => {
-                    var _a, _b;
-                    return ({ id: d.id, email: d.get('email'), action: (_a = d.get('action')) !== null && _a !== void 0 ? _a : 'gift',
+                    var _a, _b, _c;
+                    return ({ id: d.id, email: (_a = d.get('email')) !== null && _a !== void 0 ? _a : '', action: (_b = d.get('action')) !== null && _b !== void 0 ? _b : 'gift',
                         at: d.get('createdAt').toMillis(), ...(d.get('action') === 'premium'
-                            ? { ...(0, premiumGift_1.premiumGiftFields)(d.data()), start: (_b = d.get('start')) !== null && _b !== void 0 ? _b : null, giftUntil: d.get('giftUntil') }
+                            ? { ...(0, premiumGift_1.premiumGiftFields)(d.data()), start: (_c = d.get('start')) !== null && _c !== void 0 ? _c : null, giftUntil: d.get('giftUntil') }
                             : { credits: d.get('credits') }) });
                 }), more: rows.length > pageSize };
         }

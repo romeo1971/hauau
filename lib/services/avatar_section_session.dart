@@ -8,6 +8,7 @@ import '../models/avatar_data.dart';
 import '../models/media_models.dart';
 import '../models/profile_media.dart';
 import 'gallery_session_cache.dart';
+import 'gallery_storage.dart';
 import 'avatar_info_draft.dart';
 import 'playlist_cover_draft.dart';
 import 'owner_start_session.dart';
@@ -130,6 +131,9 @@ class AvatarSectionSession {
   Completer<_Doc>? _confirmingOwner;
   final GallerySessionCache galleryCache;
   final profileDeletions = ProfileMediaDeletions();
+  GalleryStorage? _galleryStorage;
+  GalleryStorage get galleryStorage =>
+      _galleryStorage ??= GalleryStorage(uid, avatarId);
   late final avatarInfo = AvatarInfoDraft(
     _ref,
     () => identical(lookup(avatarId), this) && hasLiveOwner,
@@ -281,6 +285,7 @@ class AvatarSectionSession {
     _confirmingOwner = null;
     if (!keepStoredPreviews) galleryCache.clear();
     _closed.add(null);
+    _galleryStorage?.dispose();
     avatarInfo.dispose();
     profileDeletions.close();
     for (final cover in _playlistCovers.values) {

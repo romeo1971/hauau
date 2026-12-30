@@ -3,9 +3,11 @@ import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import { assertCanParticipate } from './avatarAccess';
 import { mediaKey, validMediaId } from './mediaPricing';
-import {resolveCommentNames} from './commentNames';
+import {commentName,resolveCommentNames} from './commentNames';
+import {postingName} from './commentNameHistory';
 import {commentAuthorRetiring} from './commentErasure';
-import {accountDeletionPending} from './stripeAccountOwner';
+import {accountDeletionPending,activeAccountOwners} from './stripeAccountOwner';
+import {privateChatDeadline} from './avatarPublication';
 
 function commentKey(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9]{20}$/.test(value);
@@ -89,7 +91,8 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
         id: d.id,
         parentCommentId: d.get('parentCommentId') ?? null,
         text: d.get('comment'),
-        ...(d.get('authorDeleted') === true && {authorDeleted:true,adminNote:d.get('adminNote') ?? null}),
+        ...(d.get('authorDeleted') === true && {authorDeleted:true,
+          displayName:commentName(d.get('displayName')),adminNote:d.get('adminNote') ?? null}),
       })),next:page.size>30?page.docs[29].id:null};
     }
     if ((root || action === 'comment') && settings.get('visible') === false) {
@@ -152,7 +155,8 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
         throw new HttpsError('failed-precondition','Select an author avatar.');
       authorAvatarId = owned.docs[0]?.id;
     }
-    tx.create(privateReceipt, {digest: receipt, uid, ...(authorAvatarId && {authorAvatarId}),
+    const [author] = await tx.getAll(db.collection('users').doc(uid),{fieldMask:['displayName']});
+    tx.create(privateReceipt, {digest: receipt, uid, ...postingName(author), ...(authorAvatarId && {authorAvatarId}),
       ...(parent && {replyTo: parent.id})});
     tx.create(ref, {comment: text, createdAt: FieldValue.serverTimestamp(),
       ...(root && {parentCommentId: root.id})});
@@ -160,6 +164,57 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
     return;
   });
 }
+
+// A public frame may read only the visible discussion of its one Premium
+// avatar. Keep raw threads, identity receipts, admin notes and all write
+// commands behind the existing signed-in rules, even for an owner session.
+export const getEmbedComments = onCall({region:'us-central1'}, async ({auth,data})=>{
+  if (!validMediaId(data?.avatarId) || (data.after!==undefined && !commentKey(data.after)) ||
+      Object.keys(data).some(k=>k!=='avatarId' && k!=='after')) {
+    throw new HttpsError('invalid-argument','Invalid discussion page.');
+  }
+  const db=admin.firestore();
+  const avatar=db.collection('avatars').doc(data.avatarId);
+  const feed=avatar.collection('community').doc('feed');
+  const threads=feed.collection('threads');
+  const denied=()=>new HttpsError('permission-denied','Discussion unavailable.');
+  return db.runTransaction(async tx=>{
+    const [profile,settings]=await tx.getAll(avatar,feed,{fieldMask:['userId','isPublic','deleting','visible']});
+    if (settings.get('visible')===false) throw denied();
+    const owner=profile.get('userId');
+    const [deadline,active]=await Promise.all([
+      privateChatDeadline(profile,tx),activeAccountOwners(db,[owner],tx),
+      auth?.uid ? assertCanParticipate(tx,profile,auth.uid) : null,
+    ]);
+    if (deadline<=Date.now() || !active.has(owner)) throw denied();
+    let query=threads.orderBy('createdAt');
+    if (data.after) {
+      const cursor=await tx.get(threads.doc(data.after));
+      if (!cursor.exists) throw new HttpsError('failed-precondition','Reload the comments.');
+      query=query.startAfter(cursor);
+    }
+    const page=await tx.get(query.limit(31).select('comment','parentCommentId','createdAt','hearts','authorDeleted','displayName'));
+    const rows=page.docs.slice(0,30);
+    const names=await resolveCommentNames(tx,feed,rows.map(row=>row.id),'',[],new Map(rows.map(row=>[row.id,row])));
+    if (deadline<=Date.now()) throw denied();
+    const items=rows.map(row=>{
+      const name=names[row.id];
+      const stamp=row.get('createdAt');
+      const parent=row.get('parentCommentId');
+      return {
+        id:row.id,comment:typeof row.get('comment')==='string'?row.get('comment'):'',
+        parentCommentId:commentKey(parent)?parent:null, displayName:name.displayName,
+        ...(name.authorDeleted && {authorDeleted:true}),
+        ...(name.replyToDeleted && {replyToDeleted:true}),
+        ...(commentKey(name.replyToId) && {replyToId:name.replyToId}),
+        ...(name.replyToName!==undefined && {replyToName:name.replyToName}),
+        hearts:Number.isSafeInteger(row.get('hearts'))?row.get('hearts'):0,
+        createdAt:stamp instanceof admin.firestore.Timestamp ? stamp.toMillis() : Number.isSafeInteger(stamp)?stamp:null,
+      };
+    });
+    return {items,next:page.size>30?rows[29].id:null};
+  },{readOnly:true});
+});
 
 export const avatarCommunity = onCall({region: 'us-central1'}, async ({auth, data}) => {
   if (!auth || auth.token.firebase?.sign_in_provider === 'anonymous') throw new HttpsError('unauthenticated', 'Sign in.');

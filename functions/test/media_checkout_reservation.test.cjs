@@ -179,6 +179,38 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
       assert.equal((await b.user.collection('transactions').get()).size,1);
       assert.equal(local.refunds.size,0);
     });
+    await t.test('Premium expiry blocks new purchases while an existing card checkout, receipt and download survive',async()=>{
+      const term=db.doc('ownerStorage/'+seller.id);
+      const [inFlight,fresh]=await Promise.all([buyer(),buyer()]);
+      const locked=err=>err.code==='failed-precondition'&&err.details?.reason==='gallery_media_unavailable';
+      await media.update({storageTier:'premium',storageTierOwner:seller.id});
+      try{
+        const first=await inFlight.card(), count=local.sessions.size;
+        await term.update({paidUntil:Date.now()-1});
+        await assert.rejects(fresh.card({storageTier:'basic'}),locked);
+        await assert.rejects(fresh.credit({reserved:true}),locked);
+        assert.equal((await fresh.user.get()).get('credits'),2000);
+        assert.equal((await fresh.user.collection('moments').get()).size,0);
+        assert.equal((await inFlight.card()).sessionId,first.sessionId);
+        assert.equal(local.sessions.size,count);
+        const paid=local.pay(first.sessionId);
+        assert.equal((await inFlight.card()).alreadyPaid,true);
+        await complete(paid);
+        assert.equal((await inFlight.credit()).momentCreated,false);
+        assert.equal((await inFlight.user.collection('transactions').get()).size,1);
+        const uid=inFlight.user.id,{libraryRef}=require('../lib/libraryDelivery');
+        const {campaignFile}=require('../lib/campaignDownloads');
+        const file={order:libraryRef(uid,paid.id).id,index:0};
+        const {attempt}=await campaignFile(uid,{...file,action:'begin'});
+        const chunk=await campaignFile(uid,{...file,action:'chunk',attempt,offset:0});
+        assert.equal(Buffer.from(chunk.bytes,'base64').toString(),'reserved original');
+        await term.update({paidUntil:Date.now()+86400000});
+        assert.equal((await fresh.credit()).momentCreated,true);
+      }finally{
+        await term.update({paidUntil:Date.now()+86400000});
+        await media.update({storageTier:admin.firestore.FieldValue.delete(),storageTierOwner:admin.firestore.FieldValue.delete()});
+      }
+    });
     await t.test('switch to credits expires open card before one debit; credit/card race cannot charge twice',async()=>{
       const b=await buyer(), card=await b.card();
       await b.credit();

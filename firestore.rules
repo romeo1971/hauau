@@ -245,8 +245,17 @@ service cloud.firestore {
         && (before || !after || (fresh && d.rightsMode=='paid'))
         && (!before || after || d.get('saleSuspended',false)==true);
     }
+    function validMediaTier(avatarId,id,data) {
+      let job=/databases/$(db)/documents/avatars/$(avatarId)/galleryUploads/$(id);
+      let premium = exists(job) && get(job).data.get('storagePermit',{}).get('storageTier','basic') == 'premium';
+      return premium
+        ? data.get('storageTier','') == 'premium' && data.get('storageTierOwner','') == request.auth.uid
+          && data.get('storagePath','') == get(job).data.storagePath
+        : !data.keys().hasAny(['storageTier','storageTierOwner']);
+    }
     function createTypedMedia(avatarId,table,id) {
       return ownsAvatar(avatarId) && validMediaPricing(request.resource.data)
+        && validMediaTier(avatarId,id,request.resource.data)
         && (table != 'audios' || verifiedAudioUpload(avatarId,id,request.resource.data))
         && !request.resource.data.keys().hasAny(['bundleOnlyIds','musicRights','thumbnailLocator','thumbnailSource','downloadRotation'])
         && priceMatchesRights(avatarId,{'images':'image','videos':'video','audios':'audio','documents':'document'}[table],request.resource.data)
@@ -267,7 +276,9 @@ service cloud.firestore {
     function updateTypedMedia(avatarId,table,id) {
       let changes = request.resource.data.diff(resource.data).affectedKeys();
       return ownsAvatar(avatarId) && validMediaPricing(request.resource.data)
-        && !changes.hasAny(['mediaCreatedAt','bundleOnlyIds','musicRights','thumbnailLocator','thumbnailSource','downloadRotation'])
+        && (resource.data.get('storageTier','basic') != 'premium' ||
+            (resource.data.get('storageTierOwner','') == request.auth.uid && premiumOwner(request.auth.uid)))
+        && !changes.hasAny(['storageTier','storageTierOwner','mediaCreatedAt','bundleOnlyIds','musicRights','thumbnailLocator','thumbnailSource','downloadRotation'])
         && (!changes.hasAny(['url','storagePath','rightsUid','rightsReceipt','rightsMode','rightsAt',
           'saleSuspended','price','isFree','useGlobalPrice','currency','creditPriceEurCents']) || validRightsEdit(avatarId,table,id,changes))
         && (!('mediaCreatedAt' in resource.data)
@@ -490,7 +501,7 @@ service cloud.firestore {
               || !hasProfilePhoto(resource.data) || hasProfilePhoto(request.resource.data))
           // avatarAccess changes visibility, epoch and directory revision together.
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-            'isPublic','publicationEpoch','deleting','deletionReceipt','buyerCopiesConfirmed','publishedCircleCount','ghostGallery'])
+            'storagePremiumUrls','storageProfileRevision','isPublic','publicationEpoch','deleting','deletionReceipt','buyerCopiesConfirmed','publishedCircleCount','ghostGallery'])
           && request.resource.data.userId == resource.data.userId
           && request.resource.data.id == resource.data.id
           && validString(request.resource.data.get('shortBio',''), 0, 2500)
@@ -619,6 +630,25 @@ service cloud.firestore {
         && !('deletingLinks' in getAfter(parent).data);
     }
 
+    // Older links may refer to a logical media ID. Only a resolved source
+    // grants playback, which is independently checked by the timeline API.
+    function usableLinkedSource(avatarId,table,id) {
+      let row = getAfter(/databases/$(db)/documents/avatars/$(avatarId)/$(table)/$(id));
+      return row == null || row.data.get('storageTier','basic') != 'premium' ||
+        (row.data.get('storageTierOwner','') == request.auth.uid && premiumOwner(request.auth.uid));
+    }
+    function allowedMediaLink(avatarId,data) {
+      let type = data.get('type',data.get('mediaType',''));
+      let id = data.get('mediaDocumentId',data.get('mediaId',''));
+      let table = {'image':'images','audio':'audios','video':'videos','document':'documents'}.get(type,'');
+      return table == '' || id == '' || (id is string && !id.matches('.*/.*') && usableLinkedSource(avatarId,table,id));
+    }
+    function allowedOccurrence(avatarId,playlistId,data) {
+      let assetId = data.assetId;
+      let asset = getAfter(/databases/$(db)/documents/avatars/$(avatarId)/playlists/$(playlistId)/timelineAssets/$(assetId));
+      return allowedMediaLink(avatarId,data) && asset != null && allowedMediaLink(avatarId,asset.data);
+    }
+
     // Playlists
     match /avatars/{avatarId}/playlists/{playlistId} {
       allow get, list: if ownsAvatar(avatarId);
@@ -627,24 +657,28 @@ service cloud.firestore {
       // timelineAssets: Pool der auswählbaren Medien
       match /timelineAssets/{assetId} {
         allow get, list: if ownsAvatar(avatarId);
-        allow create, update: if currentPlaylist(avatarId, playlistId);
+        allow create, update: if currentPlaylist(avatarId, playlistId)
+          && allowedMediaLink(avatarId,request.resource.data);
         allow delete: if ownsAvatar(avatarId);
       }
 
       // timelineItems: geordnete Vorkommen in der Timeline
       match /timelineItems/{itemId} {
         allow get, list: if ownsAvatar(avatarId);
-        allow create: if currentPlaylist(avatarId, playlistId);
+        allow create: if currentPlaylist(avatarId, playlistId)
+          && allowedOccurrence(avatarId,playlistId,request.resource.data);
         allow delete: if ownsAvatar(avatarId);
         allow update: if currentPlaylist(avatarId, playlistId)
-          && request.resource.data.assetId == resource.data.assetId;
+          && request.resource.data.assetId == resource.data.assetId
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['mediaDocumentId','mediaId','type','mediaType']);
       }
     }
 
     // Playlist-Items
     match /avatars/{avatarId}/playlists/{playlistId}/items/{itemId} {
       allow get, list: if ownsAvatar(avatarId);
-      allow create, update: if currentPlaylist(avatarId, playlistId);
+      allow create, update: if currentPlaylist(avatarId, playlistId)
+        && allowedMediaLink(avatarId,request.resource.data);
       allow delete: if ownsAvatar(avatarId);
     }
 

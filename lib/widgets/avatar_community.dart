@@ -407,6 +407,7 @@ class _CommunityActionsState extends State<CommunityActions> {
   Map<String, Object?> _row(Map<String, dynamic> data) => {
     if (data['authorDeleted'] == true) ...{
       'authorDeleted': true,
+      'displayName': data['displayName'] as String? ?? '',
       'adminNote': data['adminNote'],
     },
     'comment': data['comment'],
@@ -438,9 +439,10 @@ class _CommunityActionsState extends State<CommunityActions> {
 
   String? _author(String id) {
     final label = _page?.labels[id];
-    if (_confirmedRow(id)?['authorDeleted'] == true ||
-        label?['authorDeleted'] == true) {
-      return _label(context, 'feed.deletedUser');
+    final row = _confirmedRow(id);
+    if (row?['authorDeleted'] == true) return row!['displayName'] as String;
+    if (label?['authorDeleted'] == true) {
+      return label!['displayName'] as String? ?? '';
     }
     if (label?['mine'] == true &&
         AccountProfileDocuments.instance.confirmed(_viewer!.uid) != null) {
@@ -453,19 +455,21 @@ class _CommunityActionsState extends State<CommunityActions> {
     final label = _page?.labels[id];
     final author = _author(id);
     final target = label?['replyToId'] as String?;
+    final targetRow = target == null ? null : _confirmedRow(target);
     final deletedTarget =
-        label?['replyToDeleted'] == true ||
-        (target != null && _confirmedRow(target)?['authorDeleted'] == true);
+        targetRow?['authorDeleted'] == true || label?['replyToDeleted'] == true;
     return {
       ...data,
       if (label?['authorDeleted'] == true) 'authorDeleted': true,
       'displayName': author,
       if (author == null || data['parentCommentId'] != null && label == null)
         'namePending': !_nameFailures.contains(id),
+      if (deletedTarget) 'replyToDeleted': true,
       if (data['parentCommentId'] != null)
-        'replyToName': deletedTarget
-            ? _label(context, 'feed.deletedUser')
-            : label?['mentionsMe'] == true &&
+        'replyToName': targetRow?['authorDeleted'] == true
+            ? targetRow!['displayName']
+            : !deletedTarget &&
+                  label?['mentionsMe'] == true &&
                   AccountProfileDocuments.instance.confirmed(_viewer!.uid) !=
                       null
             ? _commentName

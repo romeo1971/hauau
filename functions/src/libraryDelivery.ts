@@ -15,7 +15,8 @@ export async function savedLibraryOriginal(uid:string,moment:string){return (awa
 // its old bearer URL as well as future owner reads, even on webhook replay.
 export async function revokeCheckoutOriginal(uid:string,momentId:string,orderKey:string){
   const row=await savedLibraryOriginal(uid,momentId);
-  if(!row||row.basis!=='checkout_original')return;
+  if(!row||row.basis!=='checkout_original'||(!row.path &&
+      (await admin.firestore().doc('accountErasures/'+uid).get()).get('erasePersonalData')===true))return;
   const prefix='users/'+uid+'/moments/';
   const parts=String(row.path).slice(prefix.length).split('/');
   if(row.uid!==uid||row.momentId!==momentId||row.stagedOrderKey&&row.stagedOrderKey!==orderKey||
@@ -50,9 +51,12 @@ export async function registerLibraryOriginal(uid:string,momentId:string,path:st
   const ref=libraryRef(uid,momentId);
   const direct=basis==='checkout_original'&&stagedOrderKey&&momentId.startsWith('cs_')?stagedOrderKey:undefined;
   const revoked=await ref.firestore.runTransaction(async tx=>{
+    const erasure=await tx.get(ref.firestore.doc('accountErasures/'+uid));
+    if (erasure.get('erasePersonalData')===true || (basis==='historical_copy' && erasure.exists)) {
+      throw Error('Account unavailable');
+    }
     const withdrawn=!!direct&&await revokedPurchase(tx,{momentId,stagedOrderKey:direct},momentId,undefined,uid);
     if (basis === 'historical_copy') {
-      if ((await tx.get(ref.firestore.doc('accountErasures/'+uid))).exists) throw Error('Account unavailable');
       // An editable Moment cannot adopt an uncommitted recovery file.
       if (path.startsWith('users/'+uid+'/moments/') && path.includes('/verified/recovery-')) {
         if (!receiptId) throw Error('Missing historical receipt');
@@ -108,6 +112,7 @@ export async function preserveHistoricalCopies(uid:string, receiptId:string, ava
   const [meta] = await admin.storage().bucket().file(copy).getMetadata();
   if (!meta.generation || !meta.crc32c || !generation) throw Error('Missing historical file evidence');
   await db.runTransaction(async tx => {
+    if ((await tx.get(db.doc('accountErasures/'+uid))).get('erasePersonalData')===true) return;
     const current = await tx.getAll(...matches.map(row => row.ref));
     for (const row of current) {
       if (row.get('uid') !== uid || row.get('receiptId') !== receiptId ||
@@ -131,6 +136,7 @@ export async function libraryRevoked(tx:FirebaseFirestore.Transaction,uid:string
 
 export async function libraryClaim(uid:string,id:string){
   const row=await admin.firestore().collection(collection).doc(id).get();
+  if(!row.get('path'))return null;
   if(row.get('uid')===uid&&await row.ref.firestore.runTransaction(tx=>libraryRevoked(tx,uid,row.data()!),{readOnly:true}))return null;
   return row.get('uid')===uid?{order:id,items:[{index:0,name:row.get('name'),...(row.get('musicLicense.schema')==='gema-single-v1'&&{musicTdmReserved:true})}]}:null;
 }

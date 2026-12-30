@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
-import 'package:firebase_auth/firebase_auth.dart';
+import '../services/embed_session.dart';
+import 'avatar_embed.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:provider/provider.dart';
@@ -23,7 +23,7 @@ class TimelineCartButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cart = TimelineCart.forAuth(FirebaseAuth.instance);
+    final cart = TimelineCart.forAuth(EmbedSession.auth);
     final label = context.watch<LocalizationService>().t('campaignShop.cart');
     return ListenableBuilder(
       listenable: cart,
@@ -104,13 +104,13 @@ class _CartSheetState extends State<_CartSheet> {
   late final String? _buyer = widget.cart.buyer;
   late final _balance = _buyer == null
       ? null
-      : FirebaseFirestore.instance.collection('users').doc(_buyer).snapshots();
+      : EmbedSession.firestore.collection('users').doc(_buyer).snapshots();
   bool _busy = false;
   String? _message;
   String? _runningKey;
 
   bool get _sameBuyer {
-    final user = FirebaseAuth.instance.currentUser;
+    final user = EmbedSession.auth.currentUser;
     final uid = user == null || user.isAnonymous ? null : user.uid;
     return mounted && widget.cart.buyer == _buyer && uid == _buyer;
   }
@@ -281,7 +281,11 @@ class _CartSheetState extends State<_CartSheet> {
         return;
       }
       if (_buyer == null && (!cash || order.every((item) => item.free))) {
-        await Navigator.of(context).pushNamed('/sign-in');
+        if (AvatarEmbed.of(context) case final id?) {
+          await AvatarEmbed.openSignIn(context, id);
+        } else {
+          await Navigator.of(context).pushNamed('/sign-in');
+        }
         return;
       }
       if (!mounted || !_sameBuyer) return;
@@ -881,7 +885,7 @@ class _BundlePaymentState extends State<_BundlePayment>
 
   Future<void> _open() async {
     if (_busy) return;
-    final user = FirebaseAuth.instance.currentUser;
+    final user = EmbedSession.auth.currentUser;
     if ((user == null || user.isAnonymous ? null : user.uid) != widget.uid) {
       Navigator.pop(context);
       return;

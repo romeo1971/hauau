@@ -245,8 +245,18 @@ class _AppDrawerState extends State<AppDrawer> {
                   ),
                   _buildDrawerItem(
                     context,
+                    icon: Icons.workspace_premium_outlined,
+                    title: context.watch<LocalizationService>().t(
+                      'storage.subscription',
+                    ),
+                    onTap: () => navigate('/subscription'),
+                  ),
+                  _buildDrawerItem(
+                    context,
                     icon: Icons.account_balance_wallet,
-                    title: 'Zahlungen & Credits',
+                    title: context.watch<LocalizationService>().t(
+                      'payment.overview',
+                    ),
                     onTap: () => navigate('/payment-overview'),
                   ),
                 ],

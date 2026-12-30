@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
+import '../widgets/deleted_comment_author.dart';
 import '../services/circle_service.dart';
 import '../services/comment_writes.dart';
 import '../services/comment_authors.dart';
@@ -207,17 +208,19 @@ class _CircleCommentsState extends State<CircleComments> {
         label?[own] == true && profiles.confirmed(login!.uid) != null
         ? profiles.commentName(login!.uid)
         : label?[key] as String?;
-    final reply = label?['replyToDeleted'] == true
-        ? loc.t('feed.deletedUser')
+    final reply = row['parentCommentId'] == null
+        ? null
         : name('replyToName', 'mentionsMe');
-    final mention = row['parentCommentId'] == null || reply == null
-        ? ''
-        : '@${reply.isEmpty ? loc.t('feed.member') : reply} ';
+    final retiredName = row['authorDeleted'] == true
+        ? row['displayName'] as String?
+        : label?['displayName'] as String?;
     return commentTile(
       loc,
       id,
-      retired ? loc.t('feed.deletedUser') : name('displayName', 'mine'),
-      mention + (row['text'] ?? ''),
+      retired ? retiredName : name('displayName', 'mine'),
+      row['text'] ?? '',
+      reply: reply,
+      replyDeleted: label?['replyToDeleted'] == true,
       retired: retired,
       adminNote: row['adminNote'] as String?,
     );
@@ -253,6 +256,8 @@ class _CircleCommentsState extends State<CircleComments> {
     String? name,
     String value, {
     LocalComment? local,
+    String? reply,
+    bool replyDeleted = false,
     bool retired = false,
     String? adminNote,
   }) {
@@ -263,13 +268,36 @@ class _CircleCommentsState extends State<CircleComments> {
     final reported = report == CommentStatus.sent;
     return ListTile(
       key: ValueKey(id),
-      title: name == null
+      title: retired
+          ? Text.rich(
+              deletedCommentAuthor(context, name, loc.t('feed.deletedUser')),
+            )
+          : name == null
           ? null
           : Text(name.isEmpty ? loc.t('feed.member') : name),
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(value),
+          if (reply == null)
+            Text(value)
+          else
+            Text.rich(
+              TextSpan(
+                text: '@',
+                children: [
+                  replyDeleted
+                      ? deletedCommentAuthor(
+                          context,
+                          reply,
+                          loc.t('feed.deletedUser'),
+                        )
+                      : TextSpan(
+                          text: reply.isEmpty ? loc.t('feed.member') : reply,
+                        ),
+                  TextSpan(text: ' $value'),
+                ],
+              ),
+            ),
           if (retired && adminNote != null)
             Text(
               "${loc.t('feed.adminNote')} · $adminNote",

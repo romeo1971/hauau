@@ -1,5 +1,7 @@
 {
   "indexes": [
+    {"collectionGroup":"receipts","queryScope":"COLLECTION_GROUP","fields":[{"fieldPath":"historyKey","order":"ASCENDING"},{"fieldPath":"historyThrough","order":"ASCENDING"},{"fieldPath":"historySince","order":"ASCENDING"}]},
+    {"collectionGroup":"receipts","queryScope":"COLLECTION_GROUP","fields":[{"fieldPath":"historyKey","order":"ASCENDING"},{"fieldPath":"historySince","order":"ASCENDING"}]},
     {"collectionGroup":"mediaSellerTransfers","queryScope":"COLLECTION","fields":[{"fieldPath":"destination","order":"ASCENDING"},{"fieldPath":"nextAttemptAt","order":"ASCENDING"}]},
     {"collectionGroup":"campaignMediaOrders","queryScope":"COLLECTION","fields":[{"fieldPath":"sellerDestinations","arrayConfig":"CONTAINS"},{"fieldPath":"state","order":"ASCENDING"}]},
     {"collectionGroup":"cards","queryScope":"COLLECTION","fields":[{"fieldPath":"ready","order":"ASCENDING"},{"fieldPath":"createdAt","order":"DESCENDING"}]},
@@ -101,6 +103,9 @@
     {"collectionGroup":"media","fieldPath":"item.ownerId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"avatarShareRoutes","fieldPath":"code","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"sharePreview","fieldPath":"jpeg","indexes":[]},
+    {"collectionGroup":"downloads","fieldPath":"uid","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"receipts","fieldPath":"uid","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"receipts","fieldPath":"accountRef","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"receipts","fieldPath":"authorAvatarId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"threads","fieldPath":"authorDeleted","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"heldComments","fieldPath":"authorDeleted","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
@@ -108,6 +113,7 @@
     {"collectionGroup":"views","fieldPath":"uid","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"visits","fieldPath":"uid","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"messages","fieldPath":"userId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"messages","fieldPath":"user_id","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"fanVideos","fieldPath":"expires","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"fanVideos","fieldPath":"thumb","indexes":[]},
     {"collectionGroup":"fanVideos","fieldPath":"key","indexes":[]},

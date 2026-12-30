@@ -126,6 +126,17 @@ test('published Circle, two ordered posts, five answers, one free redemption and
   assert.equal(published.seen,0);
   assert.deepEqual(published.posts.map(p=>p.index),[0]);
   await assert.rejects(action('open',{postIndex:1}),{code:'permission-denied'});
+  await t.test('Premium expiry blocks new views, cached replays and publication but keeps the draft',async()=>{
+    const clip=avatar.collection('videos').doc('0'),subscription=db.doc('ownerStorage/'+owner);
+    await clip.update({storageTier:'premium',storageTierOwner:owner});
+    await subscription.update({paidUntil:Date.now()-1});
+    assert.deepEqual((await action('fanDetail')).posts,[]);
+    assert.equal((await action('detail')).posts[0].cover,null);
+    await assert.rejects(action('open',{knownVersion:published.posts[0].version,use:'reserved'}),{code:'failed-precondition'});
+    await assert.rejects(invoke(owner,'publish',{...input,edit:2}),{code:'failed-precondition'});
+    assert.equal((await invoke(owner,'manageList')).items[0].edit,2);
+    await subscription.update({paidUntil:Date.now()+86400000});
+  });
   // Before openedIndex existed, the member document itself recorded the first
   // opening. A later post can be distinguished from an unopened next step by
   // its playback checkpoint.
@@ -172,7 +183,16 @@ test('published Circle, two ordered posts, five answers, one free redemption and
     assert.equal((await wallet.get()).get('balance'),index===0?6:15);
     if(index===0) await assert.rejects(ask(randomUUID()));
   }
-  assert.equal((await action('open')).chatReady,true);
+  const completed=await action('open');
+  assert.equal(completed.chatReady,true);
+  assert.ok(completed.privateChatForMs>0);
+  await db.doc('ownerStorage/'+owner).update({paidUntil:Date.now()-1});
+  const expired=await action('open',{knownVersion:completed.version});
+  assert.equal(expired.chatReady,false);
+  assert.equal(expired.privateChatForMs,0);
+  await assert.rejects(ask(randomUUID()),{code:'permission-denied'});
+  await db.doc('ownerStorage/'+owner).update({paidUntil:Date.now()+86400000});
+  assert.equal((await action('open',{knownVersion:completed.version})).chatReady,true);
   for(let n=0;n<5;n++){
     const key=randomUUID(),turn=await ask(key);
     assert.match(turn.context,/Circle context/);

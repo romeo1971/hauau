@@ -151,6 +151,7 @@ export async function checkoutBasket(uid:string|undefined,data:any,client:()=>St
       if(!quote.preview||quote.preview.total!==total||quote.preview.currency!==price.chargeCurrency)throw changed();
       planned.groups.push({indexes,total,requestId,order:quote.order,snapshot:quote.preview.snapshot});
       return db().runTransaction(async tx=>{
+        if(uid && (await tx.get(db().collection('accountErasures').doc(uid))).exists)throw changed();
         const existing=await tx.get(ref);
         if(existing.exists)return existing.data() as Basket;
         tx.create(ref,planned);

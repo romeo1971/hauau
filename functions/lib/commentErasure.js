@@ -2,10 +2,13 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.commentAuthorRetiring = commentAuthorRetiring;
 exports.textReport = textReport;
+exports.retireTextReport = retireTextReport;
 exports.retireComment = retireComment;
 exports.retireAvatarComments = retireAvatarComments;
+const commentNameHistory_1 = require("./commentNameHistory");
 const firestore_1 = require("firebase-admin/firestore");
 const mediaPricing_1 = require("./mediaPricing");
+const commentNames_1 = require("./commentNames");
 // A large erasure can span several transactions. Close the interaction
 // window as soon as the account job or the exact avatar lock exists.
 async function commentAuthorRetiring(tx, proof) {
@@ -22,17 +25,28 @@ function textReport(feed, id) {
     const prefix = feed.id === 'feed' ? '' : feed.id + '-';
     return feed.parent.parent.collection('commentReports').doc(prefix + 'text-' + id);
 }
-// Keep the text, thread links, moderation state and idempotency proof. The
-// private author reference and all previous public name hints must go together.
-function retireComment(tx, uid, proof, row, ticket, replyTo) {
+function retireTextReport(tx, ticket, name = '') {
+    tx.update(ticket.ref, { authorDeleted: true, author: null, name: name || firestore_1.FieldValue.delete() });
+}
+// Only a receipt with a known author exposed a public name to other readers.
+// Digest-only comments must not gain an identity when the account disappears.
+function retireComment(tx, uid, proof, row, ticket, replyTo, profile, end = firestore_1.Timestamp.now()) {
     const avatar = proof.ref.parent.parent.parent.parent;
+    const known = row.exists && proof.get('uid') === uid && profile.createTime &&
+        profile.createTime.valueOf() <= end.valueOf() && profile.createTime.valueOf() <= proof.createTime.valueOf();
+    const name = known ? (0, commentNames_1.commentName)(profile.get('displayName')) : '';
     if (row.exists) {
-        tx.update(row.ref, { authorDeleted: true, displayName: firestore_1.FieldValue.delete(),
+        tx.update(row.ref, { authorDeleted: true, displayName: name || firestore_1.FieldValue.delete(),
             profileName: firestore_1.FieldValue.delete(), replyToName: firestore_1.FieldValue.delete() });
     }
     if (ticket.exists)
-        tx.update(ticket.ref, { authorDeleted: true, author: null, name: firestore_1.FieldValue.delete() });
+        retireTextReport(tx, ticket, name);
     tx.set(proof.ref, { authorDeleted: true, authorKey: (0, mediaPricing_1.mediaKey)(['account', avatar.id, uid]),
+        ...(known ? (0, commentNameHistory_1.closedHistory)(proof, profile, end) :
+            // A member may have posted before creating a profile. No public name
+            // is inferred. Contact lookup must verify the Auth creation date.
+            row.exists && proof.get('uid') === uid && !proof.get('historyKey') &&
+                proof.createTime.valueOf() <= end.valueOf() && { accountRef: (0, commentNameHistory_1.deletedAccountKey)(uid) }),
         ...(proof.get('digest') && { digest: proof.get('digest') }), ...((0, mediaPricing_1.validMediaId)(replyTo) && { replyTo }) });
     tx.delete(proof.ref.parent.parent.collection('authorChecks').doc(proof.id));
 }
@@ -51,14 +65,15 @@ async function retireAvatarComments(db, uid, avatarId) {
             const proofs = batch.docs.filter(p => p.get('uid') === uid &&
                 /^avatars\/[^/]+\/community\/(feed|post-[a-f0-9]{64})\/receipts\/[a-zA-Z0-9]{20}$/.test(p.ref.path));
             if (proofs.length) {
-                const rows = await tx.getAll(...proofs.flatMap(p => {
+                const [profile, ...rows] = await tx.getAll(db.collection('users').doc(uid), ...proofs.flatMap(p => {
                     const feed = p.ref.parent.parent;
                     return [feed.collection('threads').doc(p.id), feed.collection('heldComments').doc(p.id),
                         textReport(feed, p.id)];
-                }), { fieldMask: ['parentCommentId', 'status'] });
+                }), { fieldMask: ['parentCommentId', 'displayName'] });
+                const end = profile.readTime;
                 for (const [i, proof] of proofs.entries()) {
                     const row = rows[i * 3].exists ? rows[i * 3] : rows[i * 3 + 1];
-                    retireComment(tx, uid, proof, row, rows[i * 3 + 2], (_a = proof.get('replyTo')) !== null && _a !== void 0 ? _a : row.get('parentCommentId'));
+                    retireComment(tx, uid, proof, row, rows[i * 3 + 2], (_a = proof.get('replyTo')) !== null && _a !== void 0 ? _a : row.get('parentCommentId'), profile, end);
                 }
             }
             return batch.size === 40 ? batch.docs[39].ref.path : undefined;

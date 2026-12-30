@@ -5,6 +5,8 @@ import {Candidate,campaignGenres,sourceVersion} from './campaignSeats';
 import {clean} from './campaignCatalog';
 import {identityUrl,mediaFolders,mediaKey,MediaOffer,MediaType,readMediaOffer,validMediaId} from './mediaPricing';
 import {accountDeletionPending,activeAccountOwners} from './stripeAccountOwner';
+import {artistPicture} from './campaignArtistIndex';
+import {usableGalleryMedia} from './galleryStorageTier';
 
 const requests=()=>admin.firestore().collection('campaignApplications');
 const refFor=(offer:MediaOffer,genre:string)=>requests().doc(mediaKey([offer.sellerId,sourceVersion(offer),genre]));
@@ -69,17 +71,22 @@ export async function currentSelections<T extends Candidate>(items:T[]){
   });
   const [accounts,documents]=await Promise.all([
     activeAccountOwners(db,candidates.map(i=>i.ownerId)),
-    db.getAll(...refs.values(),{fieldMask:['userId','deleting','id','url','downloadRotation']}),
+    db.getAll(...refs.values(),{fieldMask:['userId','deleting','id','url','downloadRotation','storageTier','storageTierOwner',
+      'avatarImageUrl','imageUrls','training.heroVideoUrl','storagePremiumUrls','storageProfileRevision']}),
   ]);
-  const byPath=new Map(documents.map(doc=>[doc.ref.path,doc]));
-  return pairs.flatMap(({i,avatar,file})=>{
+  const byPath=new Map((await usableGalleryMedia(documents)).map(doc=>[doc.ref.path,doc]));
+  const pictures=new Map<string,Promise<string>>();
+  const current=pairs.flatMap(({i,avatar,file})=>{
     const owner=byPath.get(avatar.path),source=byPath.get(file.path);
     if(!accounts.has(i.ownerId)||!owner||owner.get('userId')!==i.ownerId||owner.get('deleting')||
        !source||!source.get('url')||(source.get('id')||source.id)!==i.mediaId)return [];
     const version=sourceVersion({key:mediaKey([i.avatarId,i.mediaType,i.documentId]),sellerId:i.ownerId,
       mediaUrl:identityUrl(source.data()!),sourceCreatedAt:source.createTime!});
-    return version===i.version?[i]:[];
+    if(version!==i.version)return [];
+    if(!pictures.has(avatar.id))pictures.set(avatar.id,artistPicture(owner));
+    return [i];
   });
+  return Promise.all(current.map(async i=>({...i,picture:await pictures.get(i.avatarId)!})));
 }
 export async function listApplications(uid?:string,after?:string){
   if(after&&!validMediaId(after))throw new HttpsError('invalid-argument','Ungültige Seite.');

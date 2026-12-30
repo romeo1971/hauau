@@ -144,7 +144,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
         # Match Firebase Hosting for the entry documents, including iframe
         # navigations. A 304 can still reuse the body and all cached media.
-        if self.path.partition("?")[0] in ("/creator-landing.html", "/promotion.html"):
+        if self.path.partition("?")[0] in ("/creator-landing.html", "/promotion.html", "/embed.html"):
             self.send_header("Cache-Control", "no-cache")
         if getattr(self, "vary_encoding", False):
             self.send_header("Vary", "Accept-Encoding")

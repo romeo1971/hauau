@@ -9,6 +9,13 @@ admin.initializeApp({projectId:'demo-hauau-credit-booking'});
 const db = admin.firestore();
 after(() => admin.app().delete());
 
+test('a switched login cannot reconcile a different account during deletion', async () => {
+  const {manageCreditSubscription}=require('../lib/stripeCheckout');
+  await assert.rejects(manageCreditSubscription.run({
+    auth:{uid:'replacement'},data:{expectedUserId:'first',action:'status',accountDeletion:true},
+  }),{code:'permission-denied'});
+});
+
 test('historical package receipts retain their original quote', () => {
   for (const [credits, eur, usd] of [[50,525,577],[100,1025,1127],[250,2525,2777],[500,5025,5527],[1000,10025,11027],[1200,10825,11907]]) {
     for (const [currency,amount] of [['eur',eur],['usd',usd]]) {

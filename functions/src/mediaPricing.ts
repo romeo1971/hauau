@@ -3,6 +3,7 @@ import { https } from 'firebase-functions/v1';
 import { createHash } from 'crypto';
 import {currentMusicRights} from './musicRightsDeclaration';
 import {revokedPurchase} from './mediaBuyerAccess';
+import {galleryMediaUsable} from './galleryStorageTier';
 
 export const mediaFolders = {image: 'images', video: 'videos', audio: 'audios', document: 'documents'} as const;
 export type MediaType = keyof typeof mediaFolders;
@@ -122,7 +123,9 @@ export async function mediaCandidates(tx: FirebaseFirestore.Transaction, avatar:
   return rows;
 }
 
-export async function readMediaOffer(tx: FirebaseFirestore.Transaction, input: any,use:CurrencyUse='offer') {
+// Direct checkout must recover an existing receipt or reservation before
+// requiring a new sale. Keep the source snapshot out of the stored offer.
+export async function readMediaSource(tx: FirebaseFirestore.Transaction, input: any,use:CurrencyUse='historical') {
   const {avatarId, mediaId, documentId} = input;
   const mediaType = input.mediaType as MediaType;
   if (!validMediaId(avatarId) || !validMediaId(mediaId) || (documentId != null && !validMediaId(documentId)) ||
@@ -136,7 +139,19 @@ export async function readMediaOffer(tx: FirebaseFirestore.Transaction, input: a
   if (!snap || (documentId && (snap.get('id') || snap.id) !== mediaId) || !avatar.exists) {
     throw new https.HttpsError('not-found', 'Media not found');
   }
-  return storedMediaOffer(avatar,snap,mediaType,mediaPrice(snap.data()!,avatar.get('globalPricing')?.[mediaType],use));
+  const offer=storedMediaOffer(avatar,snap,mediaType,mediaPrice(snap.data()!,avatar.get('globalPricing')?.[mediaType],use));
+  return {offer,medium:snap};
+}
+
+export async function requireGalleryMedia(tx: FirebaseFirestore.Transaction,medium:FirebaseFirestore.DocumentSnapshot) {
+  if(!await galleryMediaUsable(medium,tx))
+    throw new https.HttpsError('failed-precondition','Media is not available',{reason:'gallery_media_unavailable'});
+}
+
+export async function readMediaOffer(tx: FirebaseFirestore.Transaction, input: any,use:CurrencyUse|'published'|'reserved'='offer') {
+  const {offer,medium}=await readMediaSource(tx,input,use==='published'||use==='historical'?'historical':'offer');
+  if(use==='offer'||use==='published')await requireGalleryMedia(tx,medium);
+  return offer;
 }
 
 export function storedMediaOffer(avatar:FirebaseFirestore.DocumentSnapshot,snap:FirebaseFirestore.DocumentSnapshot,mediaType:MediaType,quoted?:ReturnType<typeof mediaPrice>){

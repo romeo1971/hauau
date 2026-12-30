@@ -628,6 +628,38 @@ void main() {
     },
   );
 
+  test(
+    'a renewed embed shares its fresh profile with the card after prior denial',
+    () async {
+      final stream = StreamController<AvatarData?>.broadcast();
+      addTearDown(stream.close);
+      var reads = 0;
+      final pages = PublicAvatarPages(
+        () => const Stream.empty(),
+        (_) async => fail('An embed must not open the public directory'),
+        liveProfile: () {
+          reads++;
+          return stream.stream;
+        },
+      );
+      final denied = <Object>[];
+      final gate = pages.results.listen((_) {}, onError: denied.add);
+      addTearDown(gate.cancel);
+      stream.addError(const PrivateChatUnavailable());
+      await drain();
+      expect(denied.single, isA<PrivateChatUnavailable>());
+      final live = AvatarData.fromMap({
+        'id': 'live',
+        'isPublic': true,
+        'privateChatUntilMs': DateTime.now().millisecondsSinceEpoch + 60000,
+      });
+      stream.add(live);
+      await drain();
+      expect((await pages.results.first)?.single, same(live));
+      expect(reads, 1);
+    },
+  );
+
   test('private chat belongs to the public projection and is never saved', () {
     final now = DateTime.now().millisecondsSinceEpoch;
     AvatarData avatar([int? until]) => AvatarData.fromMap({

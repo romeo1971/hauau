@@ -55,12 +55,26 @@ test('historical timeline types disambiguate occurrences and exact purchase refe
       historicalImage:'image', historicalVideo:'video', ordinary:'video', legacyUnique:'image',
     });
     const reference = {...input, playlistId:'list', itemId:'historicalVideo'};
-    async function canBuy(mediaType) {
+    async function canBuy(mediaType,use) {
       return db.runTransaction(async tx => publishedItems(tx, 'buyer', await tx.get(avatar), reference,
-        {documentId:'same',mediaType}), {readOnly:true});
+        {documentId:'same',mediaType},undefined,use), {readOnly:true});
     }
     assert.deepEqual(await canBuy('image'), []);
     assert.deepEqual(await canBuy('video'), [true]);
+    // Both direct and legacy links resolve the same Premium video. Only its
+    // owner and an existing reservation retain access after expiry.
+    const subscription=db.doc('ownerStorage/owner');
+    await avatar.collection('videos').doc('same').update({storageTier:'premium',storageTierOwner:'owner'});
+    await subscription.update({paidUntil:Date.now()-1});
+    const basic=rows.filter(row=>row.media.type==='image');
+    assert.deepEqual(await getMediaTimelineOffers.run(input,{}),basic);
+    assert.deepEqual((await getMediaTimelineOffers.run({...input,paged:true},{auth:{uid:'buyer'}})).items,basic);
+    assert.deepEqual(await getMediaTimelineOffers.run({...reference,use:'reserved'},{}),[]);
+    assert.equal((await getMediaTimelineOffers.run(reference,{auth:{uid:'owner'}}))[0].media.url,url('video'));
+    assert.deepEqual(await canBuy('video'),[]);
+    assert.deepEqual(await canBuy('video','reserved'),[true]);
+    await subscription.update({paidUntil:Date.now()+86400000});
+    assert.deepEqual(await getMediaTimelineOffers.run(input,{}),rows);
     // Exactly the same scheduled occurrences after an authorized private visit.
     await avatar.update({isPublic:false});
     const membership=avatar.collection('avatarMembers').doc('buyer');

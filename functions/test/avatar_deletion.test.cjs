@@ -142,7 +142,10 @@ test('avatar and account erasure replay recorded memory indexes before removing 
     {indexes:[...targets.slice(1),'other-owner','unrelated'].map(name=>({name}))});
   t.mock.method(Pinecone.prototype,'index',name=>({
     describeIndexStats:async()=>({namespaces:{}}), // deliberately stale
-    namespace:ns=>({deleteAll:async()=>{
+    namespace:ns=>({deleteMany:async filter=>{
+      const uid=filter.$or[0].userId.$eq,id=filter.$or[1].$and[1].avatar_id.$eq;
+      assert.equal(ns,uid+'_'+id);
+      assert.equal(filter.$or[1].$and[0].user_id.$eq,uid);
       if(outage===name) throw Error('provider interruption');
       calls.push([name,ns]);
     }}),
@@ -183,6 +186,28 @@ test('avatar and account erasure replay recorded memory indexes before removing 
     assert.equal((await avatar.get()).get('userId'),undefined);
     if(viaAccount) assert.equal((await job.get()).get('phase'),'feeds');
   }
+});
+
+test('an avatar cannot erase a second account using the same composite key',async t=>{
+  const uid=db.collection('users').doc().id, id='b_c', peer=uid+'_b', key=uid+'_'+id;
+  const avatar=db.collection('avatars').doc(id), chat=db.collection('avatarUserChats').doc(key);
+  const message=chat.collection('messages').doc('foreign'),turn=chat.collection('turns').doc('keep');
+  await Promise.all([avatar.set({userId:uid}),chat.set({userId:peer,avatarId:'c'}),
+    message.set({user_id:peer,avatar_id:'c',content:'Other user'}),turn.set({state:'done'})]);
+  process.env.PINECONE_API_KEY='local-offline-fixture';
+  const base=process.env.PINECONE_INDEX||'avatars-index',calls=[];
+  t.mock.method(Pinecone.prototype,'listIndexes',async()=>({indexes:[{name:base}]}));
+  t.mock.method(Pinecone.prototype,'index',()=>({
+    describeIndexStats:async()=>({namespaces:{[key]:{recordCount:3}}}),
+    namespace:ns=>({deleteMany:async filter=>calls.push([ns,filter])}),
+  }));
+  await deleteOwnedAvatar.run({auth:{uid},data:{avatarId:id}});
+  assert.deepEqual(calls,[[key,{$or:[
+    {userId:{$eq:uid}},{$and:[{user_id:{$eq:uid}},{avatar_id:{$eq:id}}]},
+  ]}]]);
+  assert.equal((await chat.get()).get('userId'),peer);
+  assert.equal((await message.get()).get('content'),'Other user');
+  assert.equal((await turn.get()).get('state'),'done');
 });
 
 test('account deletion waits for an unpaid expiry even on orders without a saved deadline',async()=>{
@@ -289,10 +314,18 @@ test('avatar erasure also cleans prepared answers, profiles, and an interrupted 
   t.mock.method(Pinecone.prototype,'listIndexes',async()=>({indexes:[{name:'forgotten'},{name:'unrelated'}]}));
   t.mock.method(Pinecone.prototype,'index',name=>({
     describeIndexStats:async()=>({namespaces:{[name==='forgotten'?faq:faq+'-different']:{recordCount:1}}}),
-    namespace:ns=>({deleteAll:async()=>{
-    if(name==='retired'&&outage)throw Error('cleanup interrupted');
-    calls.push([name,ns]);
-  }})}));
+    namespace:ns=>({
+      deleteAll:async()=>{
+        assert.equal(ns,faq);
+        if(name==='retired'&&outage)throw Error('cleanup interrupted');
+        calls.push([name,ns]);
+      },
+      deleteMany:async filter=>{
+        assert.equal(ns,personal);
+        assert.equal(filter.$or[0].userId.$eq,uid);
+        calls.push([name,ns]);
+      },
+    })}));
   const remove=()=>deleteOwnedAvatar.run({auth:{uid},data:{avatarId:aid}});
   await assert.rejects(remove(),/cleanup interrupted/);
   assert.ok((await marker.doc('vector-faq').get()).exists);
@@ -321,6 +354,7 @@ test('UID-only personal imports clean lost replies and pre-ledger namespaces wit
       assert.equal(ns,uid);assert.deepEqual(filter,{userId:{$eq:uid}});calls.push(name);
     }}),
   }));
+  await assert.rejects(new PineconeService().deleteAccountImports('global'),/Invalid personal document owner/);
   await new PineconeService().deleteAccountImports(uid,record.get('indexes'));
   assert.deepEqual(calls.sort(),['legacy','new','old']);
 });

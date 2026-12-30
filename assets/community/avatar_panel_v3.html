@@ -489,6 +489,12 @@
       color: #0a0a0a;
       margin-right: 6px;
     }
+    #overlayComments .ig-deleted-user {
+      color: #676767;
+      font-size: 11px;
+      font-weight: 400;
+      overflow-wrap: anywhere;
+    }
     #overlayComments .ig-comment-name:empty { display: none; }
     #overlayComments .ig-comment-name:empty + .ig-comment-time { margin-left: 0; }
     #overlayComments .ig-comment-time {
@@ -1472,7 +1478,7 @@ function observeNames(block) {
   } else watch();
 }
 function commentAuthor(data) {
-  if (data.authorDeleted) return tr('commentDeletedUser');
+  if (data.authorDeleted) return String(data.displayName || '').trim() || tr('commentDeletedUser');
   // Null means the profile hasn't been resolved. Only a confirmed empty
   // profile uses the anonymous label.
   return data.displayName == null ? '' : String(data.displayName).trim() || tr('commentAnonymous');
@@ -1512,8 +1518,12 @@ function renderCommentsInto(block,entryId,restore) {
       return '<div class="ig-comment'+(isReply?' is-reply':'')+'" data-comment-id="'+esc(doc.id)+'">'+content+'</div>';
     }
     var name = commentAuthor(d);
-    var comment = String(d.comment || '').trim();
-    if (d.replyToName != null) comment = '@' + (d.replyToName || tr('commentAnonymous')) + ' ' + comment;
+    const deletedLabel = ' <small class="ig-deleted-user">' + esc(tr('commentDeletedUser')) + '</small>';
+    const deletedAuthor = d.authorDeleted && d.displayName?.trim() ? deletedLabel : '';
+    const mention = d.replyToName == null ? '' :
+      '<span class="ig-mention">@' + esc(d.replyToName || tr(d.replyToDeleted ? 'commentDeletedUser' : 'commentAnonymous')) +
+      '</span>' + (d.replyToDeleted && d.replyToName ? deletedLabel : '') + ' ';
+    const comment = String(d.comment || '').trim();
     var created = d.createdAt ? new Date(d.createdAt) : null;
     
     const saving = d.status === 'sending', failed = d.status === 'failed';
@@ -1531,9 +1541,9 @@ function renderCommentsInto(block,entryId,restore) {
     return '<div class="ig-comment' + (isReply ? ' is-reply' : '') + '" data-comment-id="' + esc(doc.id) + '" data-comment-name="' + esc(name) + '">' +
       '<div class="ig-comment-avatar">' + authorIcon(name) + '</div>' +
       '<div class="ig-comment-body">' +
-      '<span class="ig-comment-meta"><span class="ig-comment-name">' + esc(name) + '</span>' +
+      '<span class="ig-comment-meta"><span class="ig-comment-name">' + esc(name) + '</span>' + deletedAuthor +
       '<span class="ig-comment-time">' + esc(relTime(created)) + '</span></span>' +
-      '<span class="ig-comment-text">' + commentTextHtml(comment) + '</span>' +
+      '<span class="ig-comment-text">' + mention + (mention ? esc(comment) : commentTextHtml(comment)) + '</span>' +
       (d.authorDeleted && d.adminNote ? '<div class="ig-admin-note"><strong>' +
         esc(tr('commentAdminNote')) + '</strong> · ' + esc(d.adminNote) + '</div>' : '') +
       '<div class="ig-comment-actions" aria-live="polite">' +

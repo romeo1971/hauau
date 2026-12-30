@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 
 import '../web/web_helpers.dart' as web;
 import 'comment_names.dart';
@@ -85,7 +86,7 @@ class AvatarCommentPage {
   bool _opened = false;
   Map? view;
   final labels = <String, Map>{};
-  final _retired = <String>{};
+  final _retired = <String, String>{};
   // Pending sends belong to this discussion and grant until it is discarded.
   final submissions = CommentWrites();
   final authors = CommentAuthors();
@@ -298,35 +299,34 @@ class AvatarCommentPage {
     _save();
   }
 
-  // An author can disappear while a lookup is in flight. Strip both ends
-  // of a cached mention before rendering or persisting that result again.
+  // A stale profile lookup must never replace a confirmed deletion snapshot
+  // or make a retired author appear to be the signed-in user.
   Map _currentLabel(String id, Map label) {
-    final deleted = _retired.contains(id);
-    final mentioned = _retired.contains(label['replyToId']);
-    if ((!deleted || label['authorDeleted'] == true) &&
-        (!mentioned || label['replyToDeleted'] == true)) {
-      return label;
-    }
+    final deleted = _retired[id];
+    final mentioned = _retired[label['replyToId']];
+    if (deleted == null && mentioned == null) return label;
     final result = Map.of(label);
-    if (deleted) {
+    if (deleted != null) {
       result.remove('mine');
       result['authorDeleted'] = true;
-      result['displayName'] = '';
+      result['displayName'] = deleted;
     }
-    if (mentioned) {
+    if (mentioned != null) {
       result.remove('mentionsMe');
       result['replyToDeleted'] = true;
-      result['replyToName'] = '';
+      result['replyToName'] = mentioned;
     }
-    return result;
+    return mapEquals(result, label) ? label : result;
   }
 
   void acceptRows(Map<String, Map<String, Object?>> rows) {
     final stored = _created.isEmpty ? _saved()[_key] : null;
     final saved = stored is Map ? stored['labels'] : null;
-    _retired.addAll(
-      rows.keys.where((id) => rows[id]?['authorDeleted'] == true),
-    );
+    for (final entry in rows.entries) {
+      if (entry.value['authorDeleted'] == true) {
+        _retired[entry.key] = entry.value['displayName'] as String? ?? '';
+      }
+    }
     var changed = false;
     for (final id in _created.keys.toList()) {
       if (rows[id]?['createdAt'] != _created[id]) {

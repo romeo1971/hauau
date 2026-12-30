@@ -76,9 +76,15 @@ async function syncOwnerListRow(source, eventOwners) {
         if (!owners.length)
             return;
         const refs = owners.map(uid => db.collection('ownerAvatarLists').doc(uid).collection('cards').doc(source.id));
-        const existing = await tx.getAll(...refs);
+        const snapshots = await tx.getAll(...refs, ...owners.map(uid => db.collection('accountErasures').doc(uid)));
+        const existing = snapshots.slice(0, refs.length);
         const expected = ownerListIndex(current);
         for (const [index, row] of existing.entries()) {
+            if (snapshots[refs.length + index].exists) {
+                if (row.exists)
+                    tx.delete(row.ref);
+                continue;
+            }
             const next = owners[index] === owner ? expected : null;
             if (!writeProjection(tx, row, next))
                 continue;
@@ -113,7 +119,9 @@ exports.prepareOwnerAvatarList = (0, https_1.onCall)({ region: 'us-central1' }, 
     const meta = db.collection('ownerAvatarLists').doc(uid);
     return db.runTransaction(async (tx) => {
         var _a, _b, _c;
-        const state = await tx.get(meta);
+        const [state, erasure] = await tx.getAll(meta, db.collection('accountErasures').doc(uid));
+        if (erasure.exists)
+            throw new https_1.HttpsError('permission-denied', 'Account unavailable.');
         if (state.get('complete') === true)
             return { complete: true };
         const cursor = state.get('through');

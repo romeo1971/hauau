@@ -59,7 +59,7 @@ function appOrigin(requested, host, flow) {
     }
     if (origin.origin !== host)
         return configured;
-    if ((flow === 'mediaCheckout' || flow === 'sellerOnboarding') && project === 'hauau-prod' &&
+    if ((flow === 'mediaCheckout' || flow === 'sellerOnboarding' || flow === 'storageSubscription') && project === 'hauau-prod' &&
         ['https://hauau.de', 'https://www.hauau.de'].includes(origin.origin))
         return origin.origin;
     if ([configured, 'https://' + project + '.web.app', 'https://' + project + '.firebaseapp.com'].includes(origin.origin))

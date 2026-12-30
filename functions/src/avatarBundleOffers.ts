@@ -1,6 +1,7 @@
 import * as admin from 'firebase-admin';
 import {https} from 'firebase-functions/v1';
-import {isLiveAvatar} from './avatarPublication';
+import {isLiveAvatar,privateChatDeadline} from './avatarPublication';
+import {usableGalleryMedia} from './galleryStorageTier';
 import {sourceVersion} from './campaignSeats';
 import {creditSourcePath} from './mediaMoment';
 import {mediaFolders,mediaKey,mediaPrice,MediaType,releaseDetails,storedMediaOffer,validMediaId} from './mediaPricing';
@@ -14,7 +15,7 @@ const unavailable=()=>new https.HttpsError('failed-precondition','Dieses Bundle 
 export const bundleReceipt=(uid:string,avatar:string,id:string,revision:number)=>admin.firestore().collection('users').doc(uid)
   .collection('purchased_bundles').doc(mediaKey([avatar,id,String(revision)]));
 
-export async function readAvatarBundle(tx:FirebaseFirestore.Transaction,doc:FirebaseFirestore.DocumentSnapshot,knownAvatar?:FirebaseFirestore.DocumentSnapshot){
+export async function readAvatarBundle(tx:FirebaseFirestore.Transaction,doc:FirebaseFirestore.DocumentSnapshot,knownAvatar?:FirebaseFirestore.DocumentSnapshot,access:'new'|'reserved'='new'){
   const row=doc.data(),avatar=knownAvatar??await tx.get(doc.ref.parent.parent!);
   if(!row||!Number.isSafeInteger(row.revision)||typeof row.title!=='string'||!row.title.trim()||
       !Array.isArray(row.items)||row.items.length<2||row.items.length>maxBundleFiles||!Number.isFinite(row.price)||
@@ -25,7 +26,8 @@ export async function readAvatarBundle(tx:FirebaseFirestore.Transaction,doc:Fire
     return avatar.ref.collection(mediaFolders[item.mediaType as MediaType]).doc(item.documentId);
   });
   const docs=knownAvatar?await tx.getAll(...refs,{fieldMask:['id','url','downloadRotation','originalFileName','durationMs','explicitContent',
-    'bundleOnlyIds','rightsMode','rightsReceipt','rightsUid','rightsAt','saleSuspended','storagePath','musicRights']}):await tx.getAll(...refs);
+    'storageTier','storageTierOwner','bundleOnlyIds','rightsMode','rightsReceipt','rightsUid','rightsAt','saleSuspended','storagePath','musicRights']}):await tx.getAll(...refs);
+  if(access==='new' && (await usableGalleryMedia(docs,tx)).length!==docs.length)throw unavailable();
   const files=docs.map((file,index)=>{
     const item=row.items[index];
     if(!file.exists||(file.get('id')||file.id)!==item.mediaId)throw unavailable();
@@ -37,12 +39,13 @@ export async function readAvatarBundle(tx:FirebaseFirestore.Transaction,doc:Fire
   return {bundleId:doc.id,avatarId:avatar.id,title:row.title,revision:row.revision as number,price,files,sellerId:files[0].sellerId};
 }
 
-export async function listAvatarBundles(data:{avatarId?:unknown;after?:unknown},uid?:string){
+export async function listAvatarBundles(data:{avatarId?:unknown;after?:unknown;embed?:boolean},uid?:string){
   if(!validMediaId(data.avatarId)||(data.after!=null&&!validMediaId(data.after)))throw unavailable();
   const db=admin.firestore(),ref=db.collection('avatars').doc(data.avatarId);
   return db.runTransaction(async tx=>{
     const avatar=await tx.get(ref);
     if(!avatar.exists||!isLiveAvatar(avatar)||avatar.get('deleting'))return {items:[],next:null};
+    if (data.embed===true && await privateChatDeadline(avatar,tx)<=Date.now()) throw unavailable();
     let query=ref.collection('bundles').orderBy(admin.firestore.FieldPath.documentId()).limit(10);
     if(data.after)query=query.startAfter(data.after);
     const page=await tx.get(query);
@@ -57,7 +60,7 @@ export async function listAvatarBundles(data:{avatarId?:unknown;after?:unknown},
       if(selected.length&&fileCount+count>40)break;
       selected.push(doc);fileCount+=count;
     }
-    const receipts=uid?await tx.getAll(...selected.map(doc=>bundleReceipt(uid,ref.id,doc.id,doc.get('revision'))),{fieldMask:['revision','avatarId','bundleId','order']}):[];
+    const receipts=data.embed!==true && uid?await tx.getAll(...selected.map(doc=>bundleReceipt(uid,ref.id,doc.id,doc.get('revision'))),{fieldMask:['revision','avatarId','bundleId','order']}):[];
     const items=await Promise.all(selected.map(async (doc,index)=>{
       if(receipts[index]&&await ownsBundle(tx,receipts[index]))return null;
       try{

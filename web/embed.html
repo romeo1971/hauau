@@ -1,0 +1,164 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <base href="/">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>hauau</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html,body { margin:0; height:100%; overflow:hidden; background:#08090b; }
+  </style>
+  <style id="preview-style">
+    main,iframe,img { position:absolute; inset:0; width:100%; height:100%; border:0; }
+    main { display:grid; place-items:center; background:radial-gradient(at 15% 0%,#391838,transparent 65%),radial-gradient(at 90% 100%,#072e3c,#070608 70%); }
+    img { object-fit:cover; }
+    iframe { opacity:0; pointer-events:none; }
+    iframe.ready { opacity:1; pointer-events:auto; }
+    button { position:relative; display:grid; place-items:center; padding:0; cursor:pointer;
+      width:clamp(48px,19vmin,80px); aspect-ratio:1; border-radius:50%; color:white;
+      border:2px solid currentColor; box-shadow:0 3px 22px #0008; background:#000a; }
+    button:focus-visible { outline:3px solid #10dffe; outline-offset:5px; }
+    button:enabled:hover { background:#151318eb; }
+    button:disabled { cursor:progress; }
+    svg { width:48%; fill:currentColor; }
+    button:disabled svg,button:not(.retry) .retry,button.retry .play { display:none; }
+    button:disabled::after { content:""; width:38%; aspect-ratio:1; border:3px solid #ffffff50;
+      border-top-color:white; border-radius:50%; animation:spin .85s linear infinite; }
+    @keyframes spin { to { transform:rotate(360deg); } }
+    @media (prefers-reduced-motion:reduce) { button:disabled::after { animation:none; } }
+  </style>
+  <script type="application/json" id="embed-labels">{}</script>
+</head>
+<body>
+  <main>
+    <img hidden alt="" crossorigin="anonymous" referrerpolicy="no-referrer">
+    <button type="button" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path class="play" d="M6 3.5v17L21 12z"/>
+        <path class="retry" fill="none" stroke="currentColor" stroke-width="2" d="M20 5v6h-6m6 0a8 8 0 1 0-1.6 6"/>
+      </svg>
+    </button>
+  </main>
+  <script>
+    (() => {
+      const cover = document.querySelector('main');
+      // Only a same-origin preview can bind this property after a real click.
+      // Isolate the card from the signed-in feed's startup, storage and workers.
+      const ownerFrame = window.frameElement;
+      const bound = ownerFrame?.hauauEmbedAvatar;
+      if (bound) {
+        const target = '#/embed?avatarId=' + encodeURIComponent(bound);
+        const restore = () => history.replaceState(history.state, '', location.pathname + target);
+        if (location.hash !== target) restore();
+        function protect(event) {
+          if (location.hash === target) return;
+          event.stopImmediatePropagation();
+          restore();
+        }
+        window.addEventListener('popstate',protect,true);
+        window.addEventListener('hashchange',protect,true);
+        window.addEventListener('flutter-first-frame',() => ownerFrame.hauauEmbedReady(),{once:true});
+        cover.remove();
+        document.getElementById('preview-style').remove();
+        const bootstrap = document.createElement('script');
+        bootstrap.src = 'flutter_bootstrap.js';
+        bootstrap.onerror = () => ownerFrame.hauauEmbedError();
+        document.body.append(bootstrap);
+        return;
+      }
+      const button = cover.querySelector('button');
+      const image = cover.querySelector('img');
+      const params = new URLSearchParams(location.search);
+      const id = params.get('avatarId');
+      const project = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null')?.options?.projectId;
+      const labels = JSON.parse(document.getElementById('embed-labels').textContent);
+      const locale = params.get('lang') || navigator.language;
+      const key = [locale,locale.split('-')[0],'en'].find(language => Object.hasOwn(labels,language));
+      const [play,retry] = labels[key] || ['▶','↻'];
+      document.documentElement.lang = key || '';
+      const endpoint = new URL('https://us-central1-' + project + '.cloudfunctions.net/avatarEmbedPoster');
+      endpoint.searchParams.set('id',id);
+      let until = 0, timeout, player;
+      function reset() {
+        clearTimeout(timeout);
+        player?.remove();
+        player = null;
+        image.hidden = true;
+        image.removeAttribute('src');
+        until = 0;
+        button.className = 'retry';
+        button.setAttribute('aria-label',retry);
+        button.disabled = false;
+      }
+      function posterUrl(value) {
+        const url = new URL(value);
+        if (url.protocol !== 'https:' || url.username || url.password || url.hash) return null;
+        if (url.origin === endpoint.origin) {
+          return url.pathname === endpoint.pathname && url.searchParams.get('id') === id &&
+            [...url.searchParams].length === 2 && /^[a-f0-9]{64}$/.test(url.searchParams.get('version')) ? url.href : null;
+        }
+        // The signed ticket and its configured origin both come from our project.
+        return !url.hostname.endsWith('.cloudfunctions.net') && !url.search &&
+          /^\/v1\/[A-Za-z0-9_-]+$/.test(url.pathname) ? url.href : null;
+      }
+      async function load() {
+        if (!['hauau-dev','hauau-prod'].includes(project) || !id || id.trim() !== id ||
+            params.getAll('avatarId').length !== 1 || id === '.' || id === '..' ||
+            /[\/\\\u0000-\u001f\ufffd]/.test(id) || new TextEncoder().encode(id).length > 1500) {
+          reset();
+          return;
+        }
+        button.disabled = true;
+        const request = new AbortController();
+        timeout = setTimeout(() => request.abort(),15000);
+        try {
+          const response = await fetch(endpoint,{credentials:'omit',cache:'no-store',redirect:'error',signal:request.signal});
+          if (!response.ok) return reset();
+          const data = await response.json();
+          const expires = data.expiresAt ?? Date.now() + 60000;
+          if (data.id !== id || !Number.isSafeInteger(expires) || expires <= Date.now()) return reset();
+          if (data.poster) {
+            const src = posterUrl(data.poster);
+            if (!src) return reset();
+            image.onload = () => { if (until > Date.now() && image.src === src) image.hidden = false; };
+            image.src = src;
+          }
+          clearTimeout(timeout);
+          until = expires;
+          timeout = setTimeout(reset, Math.min(2147483647,until-Date.now()));
+          button.className = '';
+          button.setAttribute('aria-label',play);
+          button.disabled = false;
+        } catch (_) { reset(); }
+      }
+      button.addEventListener('click', event => {
+        if (!event.isTrusted || button.disabled) return;
+        if (until <= Date.now()) { reset(); load(); return; }
+        button.disabled = true;
+        clearTimeout(timeout);
+        const frame = player = document.createElement('iframe');
+        frame.hauauEmbedAvatar = id;
+        frame.title = 'hauau';
+        frame.allow = 'autoplay; fullscreen';
+        frame.hauauEmbedError = () => { if (player === frame) reset(); };
+        frame.hauauEmbedReady = () => {
+          if (player !== frame) return;
+          clearTimeout(timeout);
+          frame.className = 'ready';
+          cover.remove();
+          image.removeAttribute('src');
+        };
+        timeout = setTimeout(reset,Math.min(45000,until-Date.now()));
+        frame.src = '/embed.html#/embed?avatarId=' + encodeURIComponent(id);
+        document.body.append(frame);
+      });
+      window.addEventListener('pageshow', () => {
+        if (!player && until && until <= Date.now()) reset();
+      });
+      load();
+    })();
+  </script>
+</body>
+</html>

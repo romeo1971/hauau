@@ -377,7 +377,7 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
       if(data.after){
         if(!validMediaId(data.after))throw problem('Ungültige Buchungsnummer.');
         const cursor=await db.collection('adminCreditGifts').doc(data.after).get();
-        if(!cursor.exists)throw problem('Unbekannte Buchungsnummer.');
+        if(!cursor.exists || cursor.get('retired')===true)throw problem('Unbekannte Buchungsnummer.');
         q=q.startAfter(cursor);
       }
       const rows:FirebaseFirestore.QueryDocumentSnapshot[]=[];
@@ -387,7 +387,7 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
         if(batch.length<=pageSize||rows.length>pageSize)break;
         q=q.startAfter(batch[batch.length-1]);
       }
-      return {pageSize,operation:operation??null,items:rows.slice(0,pageSize).map(d=>({id:d.id,email:d.get('email'),action:d.get('action')??'gift',
+      return {pageSize,operation:operation??null,items:rows.slice(0,pageSize).map(d=>({id:d.id,email:d.get('email')??'',action:d.get('action')??'gift',
         at:d.get('createdAt').toMillis(),...(d.get('action')==='premium'
           ? {...premiumGiftFields(d.data()),start:d.get('start')??null,giftUntil:d.get('giftUntil')}
           : {credits:d.get('credits')})})),more:rows.length>pageSize};

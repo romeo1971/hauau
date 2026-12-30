@@ -30,7 +30,8 @@ export async function syncGhostWallet(uid: string) {
   const totals = state.collection('totals');
   for (;;) {
     const status = await runMediaTransaction(root.firestore, async tx => {
-      const [legacy, progress] = await tx.getAll(root, state);
+      const [legacy, progress, erasure] = await tx.getAll(root, state, root.firestore.collection('accountErasures').doc(uid));
+      if (erasure.exists) throw new HttpsError('permission-denied', 'Account unavailable.');
       const original = legacy.get('balance');
       const phase = progress.get('phase') ?? 'scan';
       if (phase === 'done' || phase === 'review') return phase;
@@ -105,7 +106,8 @@ export async function prepareGhostEntry(tx: FirebaseFirestore.Transaction, uid: 
   const root = ghostWallet(uid);
   const wallet = root.collection('avatars').doc(source.avatarId);
   const receipt = root.collection('entries').doc(key);
-  const [account, prior] = await tx.getAll(wallet, receipt);
+  const [account, prior, erasure] = await tx.getAll(wallet, receipt, root.firestore.collection('accountErasures').doc(uid));
+  if (erasure.exists) throw new HttpsError('permission-denied', 'Account unavailable.');
   const balance = account.get('balance') ?? 0;
   if (!Number.isSafeInteger(points) || !points || !Number.isSafeInteger(balance) || balance < 0) {
     throw new HttpsError('failed-precondition', 'Invalid Ghost Credit amount.');

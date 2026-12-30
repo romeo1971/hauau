@@ -9,6 +9,50 @@ import {premiumGiftFields, premiumGiftPeriod, premiumGiftUnits} from './premiumG
 
 export const walletOperations=['gift','premium','debit','freeze','unfreeze','holdPayout','releasePayout'];
 
+// Keep retries bound to this receipt without retaining the address or free text.
+const giftProof=(id:string,uid:string,email:string,reason:string)=>mediaKey(['credit-gift',id,uid,email,reason]);
+const ledgerId=(action:string,id:string)=>(action==='gift'?'gift_':'adj_')+id;
+
+export async function redactCreditGiftRecipients(db:FirebaseFirestore.Firestore,uid:string) {
+  const receipts=db.collection('adminCreditGifts').where('userId','==',uid)
+    .orderBy(admin.firestore.FieldPath.documentId()).limit(100);
+  const ledger=db.collection('users').doc(uid).collection('transactions');
+  let after:string|undefined;
+  for (;;) {
+    const page=after ? receipts.startAfter(after) : receipts;
+    const next=await db.runTransaction(async tx=>{
+      const {docs}=await tx.get(page);
+      if(!docs.length)return;
+      if(!(await tx.get(db.collection('accountErasures').doc(uid))).exists)throw Error('Missing account erasure');
+      const actions=new Map<string,string>();
+      for(const gift of docs) {
+        const action=gift.get('action')??'gift';
+        if(action!=='premium' && walletOperations.includes(action))actions.set(ledgerId(action,gift.id),action);
+      }
+      const entries=actions.size ? await tx.getAll(...Array.from(actions.keys(),id=>ledger.doc(id)),
+        {fieldMask:['type','action','userId','reason']}) : [];
+      for(const gift of docs) {
+        const email=gift.get('email'),reason=gift.get('reason');
+        if(email===undefined && reason===undefined)continue;
+        tx.update(gift.ref,{
+          email:admin.firestore.FieldValue.delete(),reason:admin.firestore.FieldValue.delete(),
+          ...(typeof email==='string' && {replayProof:giftProof(gift.id,uid,email,reason??'')}),
+        });
+      }
+      for(const entry of entries) {
+        const action=actions.get(entry.id);
+        if(entry.get('userId')===uid && (entry.get('action')??'gift')===action &&
+          entry.get('type')===(action==='gift'?'credit_gift':'wallet_adjustment') && entry.get('reason')!==undefined) {
+          tx.update(entry.ref,{reason:admin.firestore.FieldValue.delete()});
+        }
+      }
+      return docs.length===100 ? docs[docs.length-1].id : undefined;
+    });
+    if(!next)return;
+    after=next;
+  }
+}
+
 // The recipient lookup can outlive the authorization at the callable boundary.
 export async function grantCreditGift(db: FirebaseFirestore.Firestore, auth: admin.auth.Auth, issuer: string, input: {
   id: unknown; email: unknown; recipientKey?:unknown; credits: unknown; action?:unknown; reason?:unknown; months?:unknown; weeks?:unknown; days?:unknown;
@@ -35,8 +79,12 @@ export async function grantCreditGift(db: FirebaseFirestore.Firestore, auth: adm
 
   const gift = db.collection('adminCreditGifts').doc(id);
   const replay = (doc: FirebaseFirestore.DocumentSnapshot) => {
+    if (doc.get('retired')===true) throw new HttpsError('already-exists','Diese Buchungsnummer ist bereits vergeben.');
     if (input.recipientKey && input.recipientKey!==mediaKey([doc.get('userId'),email])) throw new HttpsError('failed-precondition','recipient-changed');
-    if (doc.get('issuer') !== issuer || doc.get('email') !== email || doc.get('credits') !== credits || (doc.get('action')??'gift')!==action || (doc.get('reason')??'')!==reason || premiumGiftUnits.some(key => doc.get(key) !== input[key])) {
+    const sameDetails=doc.get('replayProof')!==undefined
+      ? doc.get('replayProof')===giftProof(id,doc.get('userId'),email,reason)
+      : doc.get('email')===email && (doc.get('reason')??'')===reason;
+    if (doc.get('issuer') !== issuer || !sameDetails || doc.get('credits') !== credits || (doc.get('action')??'gift')!==action || premiumGiftUnits.some(key => doc.get(key) !== input[key])) {
       throw new HttpsError('already-exists', 'Diese Buchungsnummer ist bereits vergeben.');
     }
     return premium ? {id, ...duration, giftUntil:doc.get('giftUntil') as number} : {id, credits, balanceAfter: doc.get('balanceAfter') as number};
@@ -83,10 +131,15 @@ export async function grantCreditGift(db: FirebaseFirestore.Firestore, auth: adm
     else if(action==='debit')change=debitWallet(profileData,credits,true);
     else change=action==='freeze'||action==='unfreeze'?{creditsFrozen:action==='freeze'}:{payoutsFrozen:action==='holdPayout'};
     const balanceAfter = walletAmount({...profileData,...change});
+    // A hold release can race the erasure or arrive after its last page.
+    // A temporary preflight reservation alone has not erased the account.
+    const redact=!active.has(recipient.uid) && (await tx.get(db.collection('accountErasures').doc(recipient.uid))).exists;
     tx.update(profile, change);
-    tx.create(gift, {issuer, userId: recipient.uid, email, action, reason, credits, balanceAfter, createdAt});
-    tx.create(profile.collection('transactions').doc((action==='gift'?'gift_':'adj_') + id), {
-      type: action==='gift'?'credit_gift':'wallet_adjustment', action, reason, userId: recipient.uid, credits:action==='debit'?-credits:credits, creditUnit: 'cent', status: 'completed', createdAt,
+    tx.create(gift, {issuer, userId: recipient.uid, action, credits, balanceAfter, createdAt,
+      ...(redact ? {replayProof:giftProof(id,recipient.uid,email,reason)} : {email,reason})});
+    tx.create(profile.collection('transactions').doc(ledgerId(action,id)), {
+      type: action==='gift'?'credit_gift':'wallet_adjustment', action, ...(!redact && {reason}), userId: recipient.uid,
+      credits:action==='debit'?-credits:credits, creditUnit: 'cent', status: 'completed', createdAt,
     });
     return {id, credits, balanceAfter};
   });

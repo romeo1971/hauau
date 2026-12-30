@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.avatarCommunity = void 0;
+exports.avatarCommunity = exports.getEmbedComments = void 0;
 exports.discussionScope = discussionScope;
 exports.changeCommunity = changeCommunity;
 const admin = __importStar(require("firebase-admin"));
@@ -42,8 +42,10 @@ const https_1 = require("firebase-functions/v2/https");
 const avatarAccess_1 = require("./avatarAccess");
 const mediaPricing_1 = require("./mediaPricing");
 const commentNames_1 = require("./commentNames");
+const commentNameHistory_1 = require("./commentNameHistory");
 const commentErasure_1 = require("./commentErasure");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
+const avatarPublication_1 = require("./avatarPublication");
 function commentKey(value) {
     return typeof value === 'string' && /^[A-Za-z0-9]{20}$/.test(value);
 }
@@ -129,7 +131,8 @@ async function changeCommunity(db, uid, input) {
                         id: d.id,
                         parentCommentId: (_a = d.get('parentCommentId')) !== null && _a !== void 0 ? _a : null,
                         text: d.get('comment'),
-                        ...(d.get('authorDeleted') === true && { authorDeleted: true, adminNote: (_b = d.get('adminNote')) !== null && _b !== void 0 ? _b : null }),
+                        ...(d.get('authorDeleted') === true && { authorDeleted: true,
+                            displayName: (0, commentNames_1.commentName)(d.get('displayName')), adminNote: (_b = d.get('adminNote')) !== null && _b !== void 0 ? _b : null }),
                     });
                 }), next: page.size > 30 ? page.docs[29].id : null };
         }
@@ -200,7 +203,8 @@ async function changeCommunity(db, uid, input) {
                 throw new https_1.HttpsError('failed-precondition', 'Select an author avatar.');
             authorAvatarId = (_c = owned.docs[0]) === null || _c === void 0 ? void 0 : _c.id;
         }
-        tx.create(privateReceipt, { digest: receipt, uid, ...(authorAvatarId && { authorAvatarId }),
+        const [author] = await tx.getAll(db.collection('users').doc(uid), { fieldMask: ['displayName'] });
+        tx.create(privateReceipt, { digest: receipt, uid, ...(0, commentNameHistory_1.postingName)(author), ...(authorAvatarId && { authorAvatarId }),
             ...(parent && { replyTo: parent.id }) });
         tx.create(ref, { comment: text, createdAt: firestore_1.FieldValue.serverTimestamp(),
             ...(root && { parentCommentId: root.id }) });
@@ -208,6 +212,60 @@ async function changeCommunity(db, uid, input) {
         return;
     });
 }
+// A public frame may read only the visible discussion of its one Premium
+// avatar. Keep raw threads, identity receipts, admin notes and all write
+// commands behind the existing signed-in rules, even for an owner session.
+exports.getEmbedComments = (0, https_1.onCall)({ region: 'us-central1' }, async ({ auth, data }) => {
+    if (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.avatarId) || (data.after !== undefined && !commentKey(data.after)) ||
+        Object.keys(data).some(k => k !== 'avatarId' && k !== 'after')) {
+        throw new https_1.HttpsError('invalid-argument', 'Invalid discussion page.');
+    }
+    const db = admin.firestore();
+    const avatar = db.collection('avatars').doc(data.avatarId);
+    const feed = avatar.collection('community').doc('feed');
+    const threads = feed.collection('threads');
+    const denied = () => new https_1.HttpsError('permission-denied', 'Discussion unavailable.');
+    return db.runTransaction(async (tx) => {
+        const [profile, settings] = await tx.getAll(avatar, feed, { fieldMask: ['userId', 'isPublic', 'deleting', 'visible'] });
+        if (settings.get('visible') === false)
+            throw denied();
+        const owner = profile.get('userId');
+        const [deadline, active] = await Promise.all([
+            (0, avatarPublication_1.privateChatDeadline)(profile, tx), (0, stripeAccountOwner_1.activeAccountOwners)(db, [owner], tx),
+            (auth === null || auth === void 0 ? void 0 : auth.uid) ? (0, avatarAccess_1.assertCanParticipate)(tx, profile, auth.uid) : null,
+        ]);
+        if (deadline <= Date.now() || !active.has(owner))
+            throw denied();
+        let query = threads.orderBy('createdAt');
+        if (data.after) {
+            const cursor = await tx.get(threads.doc(data.after));
+            if (!cursor.exists)
+                throw new https_1.HttpsError('failed-precondition', 'Reload the comments.');
+            query = query.startAfter(cursor);
+        }
+        const page = await tx.get(query.limit(31).select('comment', 'parentCommentId', 'createdAt', 'hearts', 'authorDeleted', 'displayName'));
+        const rows = page.docs.slice(0, 30);
+        const names = await (0, commentNames_1.resolveCommentNames)(tx, feed, rows.map(row => row.id), '', [], new Map(rows.map(row => [row.id, row])));
+        if (deadline <= Date.now())
+            throw denied();
+        const items = rows.map(row => {
+            const name = names[row.id];
+            const stamp = row.get('createdAt');
+            const parent = row.get('parentCommentId');
+            return {
+                id: row.id, comment: typeof row.get('comment') === 'string' ? row.get('comment') : '',
+                parentCommentId: commentKey(parent) ? parent : null, displayName: name.displayName,
+                ...(name.authorDeleted && { authorDeleted: true }),
+                ...(name.replyToDeleted && { replyToDeleted: true }),
+                ...(commentKey(name.replyToId) && { replyToId: name.replyToId }),
+                ...(name.replyToName !== undefined && { replyToName: name.replyToName }),
+                hearts: Number.isSafeInteger(row.get('hearts')) ? row.get('hearts') : 0,
+                createdAt: stamp instanceof admin.firestore.Timestamp ? stamp.toMillis() : Number.isSafeInteger(stamp) ? stamp : null,
+            };
+        });
+        return { items, next: page.size > 30 ? rows[29].id : null };
+    }, { readOnly: true });
+});
 exports.avatarCommunity = (0, https_1.onCall)({ region: 'us-central1' }, async ({ auth, data }) => {
     var _a, _b;
     if (!auth || ((_a = auth.token.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) === 'anonymous')

@@ -177,6 +177,8 @@ class _SpeakerState extends State<_Speaker> with WidgetsBindingObserver {
       _audible ? 'hero.mute' : 'hero.unmute',
     );
     return Semantics(
+      // Keep the switch on the speaker instead of merging it into the feed card.
+      container: true,
       toggled: _audible,
       child: IconButton(
         tooltip: label,

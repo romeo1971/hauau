@@ -1,0 +1,301 @@
+const {test,after}=require('node:test');
+const assert=require('node:assert/strict');
+const admin=require('firebase-admin');
+const {randomUUID}=require('node:crypto');
+const {changeCommunity}=require('../lib/avatarCommunity');
+const {moderateAvatar}=require('../lib/avatarModeration');
+const {retireAvatarComments}=require('../lib/commentErasure');
+const {trackCommentNames,pruneCommentNames,deletedAccountKey,onDeletedAuthorTextRemoved,onDeletedAuthorHeldTextRemoved}=require('../lib/commentNameHistory');
+const {deletionContact,pendingContact,retainDeletedAccountRecords,expireDeletedAccountRecords}=require('../lib/deletedAccountRecords');
+const projectId=process.env.GCLOUD_PROJECT;
+assert.match(projectId,/^demo-hauau-/);
+for(const key of ['FIRESTORE_EMULATOR_HOST','FIREBASE_AUTH_EMULATOR_HOST'])
+  assert.match(process.env[key]||'',/^127\.0\.0\.1:\d+$/);
+const app=admin.initializeApp({projectId});
+const db=app.firestore();
+after(()=>app.delete());
+async function operator(platform=true){
+  const {uid}=await app.auth().createUser({email:randomUUID()+'@example.invalid',emailVerified:true});
+  if(platform)await app.auth().setCustomUserClaims(uid,{isAdmin:true});
+  else await db.doc('campaignAdmins/'+uid).set({role:'admin'});
+  return {uid,token:{isAdmin:true,firebase:{sign_in_provider:'password'}}};
+}
+const request=(auth,action,data={})=>moderateAvatar.run({auth,data:{action,...data}});
+const audit=id=>db.collection('deletedUserAccountAccess').where('accountRef','==',id);
+async function privatePath(ref){
+  const url='http://'+process.env.FIRESTORE_EMULATOR_HOST+'/v1/projects/'+projectId+'/databases/(default)/documents/'+ref.path;
+  assert.equal((await fetch(url)).status,403);
+}
+
+test('posted name, out-of-order repeated changes, author avatar cutoff, live authorization and six-month lookup',async t=>{
+  const [adminUser,staff]=await Promise.all([operator(),operator(false)]);
+  const user=db.collection('users').doc(),avatar=db.collection('avatars').doc(),source=avatar.parent.doc();
+  const feed=avatar.collection('community').doc('feed'),root=feed.collection('threads').doc();
+  const proof=feed.collection('receipts').doc(root.id),accountRef=deletedAccountKey(user.id);
+  await avatar.set({userId:staff.uid,isPublic:true});
+  await source.set({userId:user.id});
+  await user.set({displayName:'A',email:'private@example.invalid'});
+  const write=()=>changeCommunity(db,user.id,{avatarId:avatar.id,authorAvatarId:source.id,
+    action:'comment',text:'Hi',requestId:root.id});
+  await write();
+  const initial=await user.get();
+  await user.update({displayName:'B'});
+  const middle=await user.get();
+  await write();
+  assert.equal((await proof.get()).get('nameAtPost'),'A');
+  await user.update({displayName:'A'});
+  const last=await user.get();
+  const path=root.path;
+  await assert.rejects(request(adminUser,'historyDeleted',{path}),{code:'permission-denied'});
+  await retireAvatarComments(db,user.id,source.id);
+  const closed=await proof.get();
+  const change=(before,after)=>trackCommentNames.run({data:{before,after}});
+  await change(middle,last);
+  await change(initial,middle);
+  await change(initial,middle);
+  await user.update({displayName:'Later name'});
+  await change(last,await user.get());
+  const changes=db.collection('commentNameHistory').doc(closed.get('historyKey')).collection('changes');
+  assert.equal((await changes.get()).size,2);
+  await privatePath((await changes.get()).docs[0].ref);
+  assert.equal(closed.get('uid'),undefined);
+  assert.equal(closed.get('historyUntil'),undefined);
+  const publicRow=(await root.get()).data();
+  assert.equal(publicRow.displayName,'A');
+  assert.equal(publicRow.authorDeleted,true);
+  for(const key of ['nameAtPost','historyKey','historyUntil','accountRef','uid'])assert.equal(publicRow[key],undefined);
+  const listed=await request(adminUser,'listDeleted');
+  assert.ok(!JSON.stringify(listed).includes(accountRef));
+  await assert.rejects(request(staff,'historyDeleted',{path}),{code:'permission-denied'});
+  await assert.rejects(request(adminUser,'historyDeleted',{path:proof.path}),{code:'permission-denied'});
+  const summary=await request(adminUser,'historyDeleted',{path});
+  assert.equal(summary.nameAtPost,'A');
+  assert.deepEqual(summary.items.map(row=>row.name),['B','A']);
+  assert.equal(summary.reference,accountRef);
+  assert.equal((await audit(accountRef).get()).size,1);
+  assert.equal(JSON.stringify(summary).includes('private@example.invalid'),false);
+  const later=new Date();
+  later.setUTCMonth(later.getUTCMonth()+6);
+  await expireDeletedAccountRecords(db,later.getTime());
+  assert.equal((await audit(accountRef).get()).size,0);
+  // A receipt written by the previous version may still carry the obsolete cutoff.
+  await proof.update({historyUntil:Date.now()+90*86400000});
+  const clock=t.mock.method(Date,'now',()=>later.getTime());
+  try {
+    assert.deepEqual(await request(adminUser,'historyDeleted',{path}),summary);
+    assert.equal(summary.expiresAtMs,undefined);
+    assert.deepEqual((await root.get()).data(),publicRow);
+  } finally { clock.mock.restore(); }
+  await app.auth().setCustomUserClaims(adminUser.uid,{});
+  await assert.rejects(request(adminUser,'historyDeleted',{path}),{code:'permission-denied'});
+  await request(await operator(),'deleteDeleted',{path,version:0});
+  const cleaned=await proof.get();
+  assert.equal(cleaned.get('nameAtPost'),undefined);
+  assert.equal(cleaned.get('accountRef'),undefined);
+  assert.equal(cleaned.get('digest'),closed.get('digest'));
+  await pruneCommentNames.run({data:{before:closed,after:cleaned}});
+  await change(initial,middle);
+  assert.equal((await changes.get()).size,0);
+  assert.equal((await root.get()).exists,false);
+});
+
+test('two author avatars, pagination and delayed cleanup preserve exactly the surviving interval',async()=>{
+  const adminUser=await operator(),user=db.collection('users').doc(),avatar=db.collection('avatars').doc();
+  const first=avatar.parent.doc(),second=avatar.parent.doc();
+  const feed=avatar.collection('community').doc('feed'),root=feed.collection('threads').doc(),reply=root.parent.doc();
+  await Promise.all([avatar.set({userId:adminUser.uid,isPublic:true}),user.set({displayName:'A'}),
+    first.set({userId:user.id}),second.set({userId:user.id})]);
+  const post=(row,source,extra={})=>changeCommunity(db,user.id,{avatarId:avatar.id,authorAvatarId:source.id,
+    action:'comment',text:'Hi',requestId:row.id,...extra});
+  const rename=async displayName=>{
+    const before=await user.get();
+    await user.update({displayName});
+    await trackCommentNames.run({data:{before,after:await user.get()}});
+  };
+  await post(root,first);
+  await rename('B');
+  await post(reply,second,{rootId:root.id});
+  for(let i=0;i<51;i++)await rename('Alias '+i);
+  await retireAvatarComments(db,user.id,first.id);
+  await rename('Final');
+  await retireAvatarComments(db,user.id,second.id);
+  const lookup=(path,after=null)=>request(adminUser,'historyDeleted',{path,after});
+  const page=await lookup(root.path),rest=await lookup(root.path,page.next);
+  assert.equal(page.items.length,50);
+  assert.equal(page.nameAtPost,'A');
+  assert.equal(page.items[0].name,'B');
+  assert.deepEqual(rest.items.map(r=>r.name),['Alias 49','Alias 50']);
+  assert.equal(rest.next,null);
+  const receipt=feed.collection('receipts').doc(root.id),old=await receipt.get();
+  await request(adminUser,'deleteDeleted',{path:root.path,version:0});
+  await pruneCommentNames.run({data:{before:old,after:await receipt.get()}});
+  const live=await lookup(reply.path);
+  assert.equal(live.nameAtPost,'B');
+  assert.equal(live.items[0].name,'Alias 0');
+  assert.deepEqual((await lookup(reply.path,live.next)).items.map(r=>r.name),['Alias 50','Final']);
+  const list=db.collection('commentNameHistory').doc(old.get('historyKey')).collection('changes');
+  assert.equal((await list.get()).size,52);
+  await user.delete();
+  await user.set({displayName:'New profile'});
+  await rename('New profile 2');
+  assert.equal((await list.get()).size,52,'a replacement profile must not extend old history');
+});
+
+test('removing a later discussion keeps earlier aliases but drops names outside its interval',async()=>{
+  const user=db.collection('users').doc(),avatar=db.collection('avatars').doc();
+  const receipts=avatar.collection('community').doc('feed').collection('receipts');
+  const earlier=receipts.doc(),later=receipts.doc(),key=deletedAccountKey(user.id);
+  const events=db.collection('commentNameHistory').doc(key).collection('changes');
+  const at=n=>admin.firestore.Timestamp.fromMillis(n*1000);
+  await earlier.set({historyKey:key,historySince:at(1),historyThrough:at(3)});
+  await later.set({historyKey:key,historySince:at(2),historyThrough:at(6)});
+  for(const n of [2,3,4,5])await events.doc(String(n)).set({name:String(n),at:at(n)});
+  const before=await later.get();
+  await later.delete();
+  const after=await later.get();
+  await pruneCommentNames.run({data:{before,after}});
+  await pruneCommentNames.run({data:{before,after}});
+  assert.deepEqual((await events.get()).docs.map(row=>row.id),['2','3']);
+});
+
+test('only surviving authored rows retain contact, independently of billing, even after avatar retirement',async()=>{
+  const adminUser=await operator(),user=db.collection('users').doc(),source=db.collection('avatars').doc();
+  const avatar=source.parent.doc(),feed=avatar.collection('community').doc('feed');
+  const post=feed.collection('threads').doc(),reply=post.parent.doc();
+  const job=db.doc('accountErasures/'+user.id),account=deletedAccountKey(user.id);
+  const ref=db.doc('deletedUserAccounts/'+account),caseId='NO-PURCHASE';
+  const email='auth@example.invalid',lookup=()=>request(adminUser,'businessDeleted',{account,caseId});
+  const capture=()=>db.runTransaction(tx=>deletionContact(tx,db,user.id,{email}));
+  await user.set({displayName:'Alias',firstName:'First',lastName:'Last',email:'fake@example.invalid'});
+  await avatar.set({userId:adminUser.uid,isPublic:true});
+  await source.set({userId:user.id});
+  assert.equal(await capture(),undefined);
+  const write=(row,extra={})=>changeCommunity(db,user.id,{avatarId:avatar.id,authorAvatarId:source.id,
+    action:'comment',text:'Hi',requestId:row.id,...extra});
+  await write(post);
+  await write(reply,{rootId:post.id});
+  await retireAvatarComments(db,user.id,source.id);
+  const contact=await capture();
+  await pendingContact(job).set(contact);
+  await privatePath(pendingContact(job));
+  await job.set({phase:'profile'});
+  await user.delete();
+  await db.runTransaction(tx=>retainDeletedAccountRecords(tx,db,user.id));
+  assert.equal((await pendingContact(job).get()).exists,false);
+  assert.deepEqual(await lookup(),{items:[]});
+  await job.update({phase:'done'});
+  const expected={name:'First Last',email};
+  assert.deepEqual((await lookup()).commentContact,expected);
+  const logs=await audit(account).get();
+  assert.equal(logs.size,1);
+  assert.equal(logs.docs[0].get('caseId'),caseId);
+  assert.doesNotMatch(JSON.stringify(logs.docs[0].data()),/First|example.invalid/);
+  const due=Date.now()+1000;
+  await ref.update({links:[{expiresAtMs:due}],expiresAtMs:due});
+  await expireDeletedAccountRecords(db,due);
+  assert.equal((await ref.get()).get('links'),undefined);
+  const remove=async row=>{
+    const receipt=feed.collection('receipts').doc(row.id),before=await receipt.get();
+    await request(adminUser,'deleteDeleted',{path:row.path,version:0});
+    return {data:{before,after:await receipt.get()}};
+  };
+  const first=await remove(post);
+  await pruneCommentNames.run(first);
+  assert.deepEqual((await lookup()).commentContact,expected,'a reply still exists');
+  const last=await remove(reply);
+  assert.deepEqual(await lookup(),{items:[]},'the lookup closes before background cleanup');
+  await pruneCommentNames.run(last);
+  await pruneCommentNames.run(first);
+  assert.equal((await ref.get()).exists,false);
+  await ref.set({uid:user.id,commentContact:contact,links:[{reference:'sales/id'}]});
+  await pruneCommentNames.run(last);
+  assert.deepEqual((await ref.get()).data(),{uid:user.id,links:[{reference:'sales/id'}]});
+  await user.set({displayName:'New profile'});
+  assert.equal(await capture(),undefined);
+});
+
+test('a UID-bound author without a profile keeps an Auth contact only for the lifetime of the text',async()=>{
+  const adminUser=await operator(),uid='b'.repeat(64),account=deletedAccountKey(uid);
+  const avatar=db.collection('avatars').doc(),source=avatar.parent.doc();
+  const feed=avatar.collection('community').doc('feed'),root=feed.collection('threads').doc();
+  const held=feed.collection('heldComments').doc(root.id),proof=feed.collection('receipts').doc(root.id);
+  const job=db.doc('accountErasures/'+uid),ref=db.doc('deletedUserAccounts/'+account);
+  const auth={email:'author@example.invalid',displayName:'Author',metadata:{creationTime:new Date(Date.now()-10000).toISOString()}};
+  await avatar.set({userId:adminUser.uid,isPublic:true});
+  await source.set({userId:uid});
+  await changeCommunity(db,uid,{avatarId:avatar.id,authorAvatarId:source.id,
+    action:'comment',text:'Hi',requestId:root.id});
+  await retireAvatarComments(db,uid,source.id);
+  const history=await request(adminUser,'historyDeleted',{path:root.path});
+  assert.deepEqual(history,{reference:account,items:[]});
+  const capture=identity=>db.runTransaction(tx=>deletionContact(tx,db,uid,identity));
+  assert.equal(await capture({...auth,metadata:{creationTime:new Date(Date.now()+10000).toISOString()}}),undefined);
+  await job.set({phase:'profile'});
+  await pendingContact(job).set(await capture(auth));
+  await db.runTransaction(tx=>retainDeletedAccountRecords(tx,db,uid));
+  await job.update({phase:'done'});
+  const data={account,caseId:'CASE-12'};
+  const contact={name:'Author',email:auth.email};
+  assert.deepEqual((await request(adminUser,'businessDeleted',data)).commentContact,contact);
+  assert.deepEqual((await request(adminUser,'businessDeleted',{...data,account:uid})).commentContact,contact);
+  const old=await root.get();
+  await db.batch().set(held,old.data()).delete(root).commit();
+  await onDeletedAuthorTextRemoved.run({data:old});
+  const before=await proof.get(),archived=await held.get();
+  assert.equal(before.get('accountRef'),account);
+  assert.deepEqual((await request(adminUser,'businessDeleted',data)).commentContact,contact);
+  await held.delete();
+  assert.deepEqual(await request(adminUser,'businessDeleted',data),{items:[]});
+  await onDeletedAuthorHeldTextRemoved.run({data:archived});
+  const after=await proof.get();
+  assert.equal(after.get('accountRef'),undefined);
+  await pruneCommentNames.run({data:{before,after}});
+  assert.equal((await ref.get()).exists,false);
+});
+
+test('references require confirmed evidence, a finished job, a case and a live platform role',async()=>{
+  const [adminUser,staff]=await Promise.all([operator(),operator(false)]);
+  const user=db.collection('users').doc(),uid=user.id,account=deletedAccountKey(uid);
+  const ref=db.doc('deletedUserAccounts/'+account),job=db.doc('accountErasures/'+uid);
+  const retain=()=>db.runTransaction(tx=>retainDeletedAccountRecords(tx,db,uid));
+  await user.set({phoneNumber:'123456789',email:'private@example.invalid'});
+  await job.set({phase:'profile'});
+  await retain();
+  assert.equal((await ref.get()).exists,false);
+  const now=Date.now(),invoice=user.collection('transactions').doc();
+  const dateMs=now-2*365*86400000;
+  await invoice.set({userId:uid,type:'credit_purchase',amount:120,status:'completed',invoiceNumber:'invoice',
+    invoiceBasis:{invoiceNumber:'invoice',dateMs,totalCents:120,buyer:{name:'Customer',email:'bill@example.invalid'}}});
+  await user.collection('sales').doc('sold').set({sellerId:uid,transactionId:'sold',status:'completed',
+    buyerId:staff.uid,method:'stripe',grossCents:150,createdAt:admin.firestore.Timestamp.fromMillis(now)});
+  await user.delete();
+  await retain();
+  const saved=await ref.get();
+  assert.equal(saved.get('links').length,2);
+  assert.doesNotMatch(JSON.stringify(saved.data()),/example.invalid|123456789|Customer/);
+  await privatePath(ref);
+  const data={account,caseId:'CASE-42'};
+  assert.deepEqual(await request(adminUser,'businessDeleted',data),{items:[]});
+  await job.update({phase:'done'});
+  await assert.rejects(request(adminUser,'businessDeleted',{account}),{code:'invalid-argument'});
+  await assert.rejects(request(staff,'businessDeleted',data),{code:'permission-denied'});
+  const result=await request(adminUser,'businessDeleted',data);
+  assert.equal(result.items.length,2);
+  assert.equal(result.items[0].email,'bill@example.invalid');
+  assert.equal(result.items[0].phone,undefined);
+  assert.equal(result.items[1].email,undefined);
+  assert.equal((await request(adminUser,'businessDeleted',{...data,account:uid})).uid,uid);
+  const logs=await audit(account).get();
+  assert.equal(logs.size,2);
+  assert.equal(logs.docs[0].get('caseId'),'CASE-42');
+  assert.equal(logs.docs[0].get('operator'),adminUser.uid);
+  assert.doesNotMatch(JSON.stringify(logs.docs[0].data()),/Customer|example.invalid/);
+  await privatePath(logs.docs[0].ref);
+  await expireDeletedAccountRecords(db,saved.get('expiresAtMs'));
+  assert.equal((await ref.get()).get('links').length,1);
+  assert.equal((await audit(account).get()).size,0);
+  await expireDeletedAccountRecords(db,result.items[1].expiresAtMs);
+  assert.equal((await ref.get()).exists,false);
+  assert.equal((await invoice.get()).exists,true);
+  assert.deepEqual(await request(adminUser,'businessDeleted',data),{items:[]});
+});

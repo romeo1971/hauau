@@ -34,6 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.setAvatarBundle = exports.getAvatarBundleEditor = void 0;
+const galleryStorageTier_1 = require("./galleryStorageTier");
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const campaignSeats_1 = require("./campaignSeats");
@@ -82,7 +83,7 @@ exports.getAvatarBundleEditor = (0, https_1.onCall)({ region: 'us-central1' }, a
         var _a, _b;
         const owner = await tx.get(avatar);
         assertOwner(owner, uid);
-        const fields = ['id', 'url', 'downloadRotation', 'originalFileName', 'voiceClone', 'rightsUid', 'rightsMode', 'rightsReceipt', 'rightsAt', 'saleSuspended'];
+        const fields = ['storageTier', 'storageTierOwner', 'id', 'url', 'downloadRotation', 'originalFileName', 'voiceClone', 'rightsUid', 'rightsMode', 'rightsReceipt', 'rightsAt', 'saleSuspended'];
         const result = { maxFiles: avatarBundleLimits_1.maxBundleFiles, next: null, bundles: [], files: [] };
         if (data.view === 'details') {
             if (!(0, mediaPricing_1.validMediaId)(data.id))
@@ -101,7 +102,7 @@ exports.getAvatarBundleEditor = (0, https_1.onCall)({ region: 'us-central1' }, a
             }
             if (rows.size) {
                 const docs = await tx.getAll(...[...rows.values()].map(item => item.ref), { fieldMask: fields });
-                for (const candidate of docs) {
+                for (const candidate of await (0, galleryStorageTier_1.usableGalleryMedia)(docs, tx)) {
                     const file = catalogFile(owner, rows.get(candidate.ref.path).type, candidate);
                     if (file)
                         result.files.push(file);
@@ -126,7 +127,7 @@ exports.getAvatarBundleEditor = (0, https_1.onCall)({ region: 'us-central1' }, a
         const shown = page.docs.slice(0, pageSize);
         if (page.size > pageSize)
             result.next = shown[shown.length - 1].id;
-        for (const doc of shown) {
+        for (const doc of files ? await (0, galleryStorageTier_1.usableGalleryMedia)(shown, tx) : shown) {
             if (files) {
                 const file = catalogFile(owner, type, doc);
                 if (file)
@@ -195,6 +196,9 @@ exports.setAvatarBundle = (0, https_1.onCall)({ region: 'us-central1' }, async (
         const refs = new Map([...prior, ...requested].map(item => { const r = memberRef(item); return [r.path, r]; }));
         const docs = refs.size ? await tx.getAll(...refs.values()) : [];
         const byPath = new Map(docs.map(doc => [doc.ref.path, doc]));
+        const selected = requested.map(entry => byPath.get(memberRef(entry).path));
+        if ((await (0, galleryStorageTier_1.usableGalleryMedia)(selected, tx)).length !== selected.length)
+            throw unavailable();
         const nextOnly = new Set();
         const items = requested.map((item, index) => {
             const target = memberRef(item), doc = byPath.get(target.path);

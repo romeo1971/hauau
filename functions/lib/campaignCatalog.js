@@ -45,6 +45,7 @@ const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const avatarPublication_1 = require("./avatarPublication");
 const campaignSeats_1 = require("./campaignSeats");
 const mediaPricing_1 = require("./mediaPricing");
+const galleryStorageTier_1 = require("./galleryStorageTier");
 const rootEmail = 'struppilog@gmail.com';
 const roles = () => admin.firestore().collection('campaignAdmins');
 function isPrincipalAddress(email) {
@@ -110,7 +111,7 @@ async function catalogPage(input) {
         query = query.startAfter(db.doc(after));
     }
     const page = await query.get();
-    const rows = page.docs.filter(d => d.ref.path.split('/').length === 4 && d.ref.path.startsWith('avatars/'));
+    const rows = await (0, galleryStorageTier_1.usableGalleryMedia)(page.docs.filter(d => d.ref.path.split('/').length === 4 && d.ref.path.startsWith('avatars/')));
     const parents = [...new Set(rows.map(d => d.ref.parent.parent.id))];
     const avatars = parents.length ? await db.getAll(...parents.map(id => db.collection('avatars').doc(id))) : [];
     const byId = new Map(avatars.filter(a => input.publicOnly !== true || (0, avatarPublication_1.isLiveAvatar)(a)).map(a => [a.id, a]));

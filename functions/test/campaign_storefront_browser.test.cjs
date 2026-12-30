@@ -1318,7 +1318,7 @@ function internationalLandingScenario(){
     if(select.length!==37||new Set([...select.options].map(o=>o.value)).size!==37)throw Error('Sprachen unvollständig');
     const add=page.querySelector('.buy-media');add.click();
     const question=page.querySelector('.shop-answer');question.open=false;
-    for(const [code,dir] of [['ar','rtl'],['zh-Hant','ltr'],['ta','ltr']]){
+    for(const [code,dir] of [['fr','ltr'],['ar','rtl'],['zh-Hant','ltr'],['ta','ltr']]){
       select.value=code;select.dispatchEvent(new Event('change'));
       const catalog=await (await fetch(code==='ta'?'campaign-i18n/ta.json':'assets/assets/lang/'+code+'.json')).json();
       await until(()=>page.lang===code&&question.textContent.includes('Eine Frage?'),'Originaltext '+code);
@@ -1327,6 +1327,32 @@ function internationalLandingScenario(){
       if(add.textContent!==catalog['campaignShop.inBasket']||page.querySelector('.shop-questions h2').textContent!==catalog['campaignShop.interviewTitle'])throw Error('Oberflächentexte '+code);
       if(question.open||page.querySelector('.shop-answer')!==question||page.querySelector('.shop-cart-count').textContent!=='1')throw Error('Zustand nach Sprachwechsel');
       if(document.querySelector('#campaignAccount').dir!==dir)throw Error('Kontodialogrichtung '+code);
+      const catalogReads=()=>performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/'+code+'.json')).length;
+      const before=catalogReads();
+      page.querySelector('.shop-legal a[href="/privacy.html"]').click();
+      const dialog=()=>page.querySelector('dialog.shop-legal-page[open]');
+      await until(()=>dialog()?.querySelector('h1'),'Privacy dialog '+code);
+      for(const key of ['privacy.retentionTitle','privacy.retentionNames','privacy.retentionBusiness']){
+        const fields=dialog().querySelectorAll('[data-copy="'+key+'"]');
+        if(fields.length!==1||fields[0].textContent!==catalog[key]||fields[0].lang!==code||fields[0].dir!==dir)
+          throw Error('Privacy disclosure '+code+' '+key);
+      }
+      if(catalogReads()!==before)throw Error('Repeated privacy catalogue '+code);
+      dialog().querySelector('.shop-legal-heading button').click();
+      await until(()=>!dialog(),'Return from privacy '+code);
+      if(question.open||page.querySelector('.shop-answer')!==question||page.querySelector('.shop-cart-count').textContent!=='1')
+        throw Error('Page state lost on return from privacy '+code);
+      if(code==='ar'){
+        const standalone=document.createElement('iframe');
+        standalone.src='/privacy.html?lang=ar';
+        document.body.append(standalone);
+        const field=()=>standalone.contentDocument?.querySelector('[data-copy="privacy.retentionNames"]');
+        await until(()=>field()?.textContent===catalog['privacy.retentionNames'],'Standalone privacy localization');
+        const footer=standalone.contentDocument.querySelectorAll('nav a');
+        if(field().dir!=='rtl'||footer.length!==5||[...footer].some(link=>link.textContent!==catalog[link.dataset.copy]))
+          throw Error('Standalone privacy footer or direction');
+        standalone.remove();
+      }
     }
     document.documentElement.dataset.check='passed';
   })().catch(error=>{document.documentElement.dataset.check=error.message;});

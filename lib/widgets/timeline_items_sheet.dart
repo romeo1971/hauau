@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/media_models.dart';
 import '../services/localization_service.dart';
+import '../services/embed_session.dart';
 import '../services/media_purchase_service.dart';
 import '../services/moments_service.dart';
 import '../services/owner_start_session.dart';
@@ -174,7 +175,7 @@ class TimelineItemsSheet extends StatefulWidget {
 }
 
 class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
-  late final _cart = TimelineCart.forAuth(FirebaseAuth.instance);
+  late final _cart = TimelineCart.forAuth(EmbedSession.auth);
   late final StreamSubscription<User?> _authChanges;
   List<TimelineCartItem> _items = [];
   bool _loading = true, _error = false;
@@ -196,7 +197,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
     _view = widget.view ?? AvatarTimelineView(widget.avatarId);
     _offersUser = currentOwnerLogin();
     _cart.addListener(_basketChanged);
-    _authChanges = FirebaseAuth.instance.authStateChanges().listen((_) {
+    _authChanges = EmbedSession.auth.authStateChanges().listen((_) {
       final session = currentOwnerLogin();
       if (_offersUser == session) return;
       _offersUser = session;
@@ -468,7 +469,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                         setState(() => _view.listMode = !_view.listMode),
                   ),
                   if (_offersUser != null &&
-                      FirebaseAuth.instance.currentUser?.isAnonymous == false)
+                      EmbedSession.auth.currentUser?.isAnonymous == false)
                     IconButton(
                       icon: const Icon(Icons.tune),
                       tooltip: loc.t('timelineAd.personalize'),
@@ -477,7 +478,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                         await showTimelineAdPreference(context, login);
                       },
                     ),
-                  if (FirebaseAuth.instance.currentUser?.isAnonymous != false)
+                  if (EmbedSession.auth.currentUser?.isAnonymous != false)
                     IconButton(
                       icon: const Icon(Icons.tune),
                       tooltip: loc.t('campaignShop.privacy'),

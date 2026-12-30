@@ -415,6 +415,7 @@ Stream<List<Map<String, dynamic>>?>? subscribeAvatarRows(
 }) => null;
 
 Stream<bool> get browserConnectivity => Stream.value(true);
+VoidCallback? holdProfileStart(String part) => null;
 bool get usesBrowserProfile => false;
 
 class BrowserProfilePart extends StatelessWidget {
@@ -597,6 +598,10 @@ void replaceWithAdminPage({
 Future<void> navigateTo(String url) async {
   await openNewTab(url);
 }
+
+VoidCallback onPremiumReturn(VoidCallback resume) => () {};
+
+void finishPremiumCancellation() {}
 
 Future<bool> openEditorCheckout(Future<Uri?> Function() request) async {
   final uri = await request();

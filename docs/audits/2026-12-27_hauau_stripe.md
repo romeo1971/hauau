@@ -305,6 +305,63 @@ node --test --test-concurrency=1 --test-name-pattern='the disconnect callable|ca
 - Eine abgelaufene Reservierung allein gibt keinen ungeprüften Wechsel zur Creditzahlung frei. Die Auftragswege gleichen frühere Bestellungen ab. `mediaCheckoutReservation.ts:79–110,258–274`, `mediaPurchase.ts:191–195,265–285`. Die frühere Sorge, ein alter Abbruch könne ein zwischenzeitlich bezahltes Speicherabo kündigen, bestätigt sich im aktuellen Pfad nicht. `storageSubscription.ts:224–239`, `lib/widgets/storage_plan_card.dart:293–301`.
 - Die für H5 ausbleibende zweite Zustellung, der in H6 bereits gespeicherte lokale Erfolg und die in H1 tatsächlich aufgehobene Verbindung sind jeweils andere Zustände als die positiv geprüften Wiederholungen. Aus den bestandenen Einzelprüfungen folgt keine pauschale Freigabe.
 
+### Nachprüfung am 30.12.2026 · Basic nach Verlassen von Stripe
+
+Die Aboansicht zeigte nach der Rückkehr von Stripe eine andere Darstellung. Die lokal ausgelieferten Skripte von `localhost` und `127.0.0.1` stimmten vor der Korrektur mit dem Web-Build überein. In `lib/widgets/storage_plan_card.dart` ersetzte eine zweite Darstellung die Tarifkacheln, sobald der Zahlungsstatus von `none` abwich. Der angefangene Checkout hatte den Zustand `open`, der aktuell genutzte Tarif war weiterhin Basic.
+
+`functions/src/storageSubscription.ts` führt Erfolg und Rückkehr über denselben Link zurück. Das Verlassen der Stripe-Seite ist kein Aufruf von `cancel`. `shopCheckoutRecovery.ts` setzt den Ablauf auf 24 Stunden ab dem ursprünglichen Start. Ein erneuter Statusabruf verlängert die Zeit nicht. Nach Ablauf gibt die Statusprüfung den Platz frei. Ein bestätigter Abbruch in hauau beendet die zugehörige offene Sitzung sofort. Auftragsdaten und Laufzeit der bezahlbaren Sitzung sind zu unterscheiden.
+
+Im ersten Versuch blieben die Kacheln sichtbar. Ein Tarifwechsel löste bei einem offenen Checkout noch einen Dialog aus. Dieser Zwischenstand ist durch die unten beschriebene lokale Tarifauswahl abgelöst.
+
+Die lokale Vorschau auf Port 8080 zeigte nach erneutem Laden Tarifkacheln, die Fortsetzung der Monatsauswahl und den aktuellen Basic-Tarif. Kein realer Zahlungs- oder Abbruchaufruf. Dart-Analyse und 48 VM-Tests bestanden. Der Webtest war auf der VM übersprungen. Der vollständige Chrome-Lauf blieb beim ersten Profiltest mit Sprachkatalog stehen und wurde beendet. Die gezielte Chrome-Auswahl ohne diesen Katalog bestand alle 14 Tests inklusive Premium und Google-Popup mit simulierten Diensten. Die Änderung an der Ansicht entstand nach dem geprüften Dev-Deploy. Der ergänzte Checkout-Test in `functions/test/storage_legal.test.cjs` bestand mit lokalem Firestore und simuliertem Stripe. Er prüft für den Monats- und Jahresabschluss sowie frühere Jahreskäufe den Ablauf ab dem ursprünglichen Start, das Basic-Limit, dieselbe Auftragskennung und genau eine Checkout-Erstellung trotz Wiederaufnahme.
+
+### Änderung am 30.12.2026 · Ausdrücklicher Abbruch im Stripe-Checkout
+
+Nach der Nachprüfung erhielt der Abbruch bei neuen Premium-Bestellungen eine eigene Rückkehradresse. Der gemeinsame Rücksprung zum Erfolg und bei Abbruch betrifft nur frühere Aufträge. Stripe erhält für neue Zahlungen die geprüfte Adresse der App und für den Abbruch zusätzlich die zufällige Auftragskennung. Die Version der Rückkehr wird mit dem Auftrag gespeichert, damit die Wiederaufnahme einer alten Sitzung mit denselben Stripe-Parametern erfolgt. Dieser Zwischenstand erfasste nur die ausdrückliche Stripe-Rückkehr. Beim erneuten Öffnen mit einer älteren Bestellung erschien weiterhin der Dialog.
+
+Der Lösungspartner identifizierte die Sonderbehandlung des Editor-Tabs in `web/index.html`. Dieser Tab darf bei Abbruch erst schließen, nachdem die angemeldete Aboansicht die aktuelle Bestellung abgeglichen hat. Bei vollständiger und eindeutiger Rückkehr fordert die Tarifkarte sofort den bestehenden `cancel`-Aufruf mit der zurückgegebenen Kennung an. Nach Bestätigung entfernt sie die Kennung aus der Adresse. Bei unbestätigtem Ergebnis bleibt ein erneuter Versuch möglich. Bei fehlender Anmeldung ist die Anmeldung im jeweiligen Browser erforderlich.
+
+Die Funktion prüft Konto, aktuelle Bestellung und die dazugehörige Stripe-Sitzung. Sie beendet nur offene Checkouts. Geht die Stripe-Antwort verloren oder war eine Zahlung in einem zweiten Tab schneller, gleicht sie den aktuellen Sitzungsstatus erneut ab. Die Freigabe prüft die Bestellung in einer Transaktion. Eine neuere Bestellung bleibt bestehen. Die getrennte Abo-Kündigung, die Belege und ein vorhandener Premium-Anspruch bleiben unberührt.
+
+TypeScript und der lokale Web-Build gelangen. Dart meldete sieben bestehende Hinweise in der Web-Hilfsdatei, keine Fehler. 20 Prüfungen mit Firestore und Storage im Emulator, zwei gezielte Node-Prüfungen zur Web-Rückkehr und Hostwahl sowie 15 Premium-Prüfungen in Chrome und 13 in der VM bestanden. Die Zahlungsdienste waren simuliert. Abgedeckt waren unter anderem Verlust der Antwort, gleichzeitiger Abschluss der Zahlung, alte Abbruchadresse nach einem weiteren Kaufversuch, Basic nach Abbruch, erneutes Öffnen und der reguläre Erfolgsweg.
+
+Die Skripte auf beiden lokalen Adressen an Port 8080 stimmten mit der neu erstellten Vorschau überein. Nach normalem Neuladen im angemeldeten Codex-Browser war während der Statusabfrage kurz nur die Überschrift sichtbar, anschließend die aktuelle Basic-Anzeige mit dem älteren fortsetzbaren Vorgang. Es wurde kein echter Checkout gestartet oder beendet. Externe Rückkehr bei Stripe, mobile Systembrowser und der vollständige Ablauf im Editor mit echtem Stripe stehen für die Abnahme nach dem Dev-Deploy aus. Prod blieb unverändert.
+
+### Lokale Tarifauswahl am 30.12.2026
+
+**Befund.** Der Klick auf eine andere Kachel rief bei einem älteren offenen Checkout den Abbruchdialog auf. Außerdem überdauerte die unbestätigte Auswahl den Seitenwechsel im Navigator. Der Lösungspartner wies auf das Schließen des Editor-Dialogs bei erfolgreicher Übergabe an Stripe hin. Ein Abbruch bei jedem Schließen oder Hintergrundwechsel hätte auch diese Übergabe gestört.
+
+**Lösung und lokale Abnahme.** In `lib/widgets/storage_plan_card.dart` bleibt die Auswahl bis zum Verlassen der Karte lokal. Nur der Bezahlbutton startet Stripe. Beim Wiedereinstieg prüft die Karte den Tarif und beendet einen noch offenen Vorgang anhand der zurückgegebenen Kennung. Bei bekannter Rückkehr gilt ausschließlich die vorherige Kennung. Nach einer verspäteten Startantwort ohne Übergabe räumt die Karte den offenen Checkout für dieselbe Anmeldung auf. Der Schlüssel für den Dialog entfiel in allen 36 Sprachen und der Vorlage.
+
+In `functions/src/storageSubscription.ts` darf nur der Start eine Stripe-Sitzung erstellen. Ohne gespeicherte Sitzungskennung sucht der Statusabgleich die bestehende Sitzung. Eine noch unklare Antwort gibt die Reservierung nicht vorzeitig frei. Die Bereinigung entfernt den passenden unbezahlten Entwurf nach bestätigtem Ablauf und prüft auf vorhandene Belege. Bei geschlossenem Stripe-Tab ohne Rückkehr kann dieselbe Bereinigung über das Ereignis `checkout.session.expired` laufen. Die Kündigung bezahlter Abos bleibt separat.
+
+Im angemeldeten lokalen Codex-Tab mit Dev-Daten waren anfangs der Dialog und die Fortsetzung sichtbar. Nach dem Wechsel zur neuen Vorschau war Basic ausgewählt. Wiederholte Wechsel zwischen Monat, Jahr und Basic zeigten nur für Premium den Bezahlbutton. Zurück, Menü, Abonnement und erneutes Laden ergaben wieder Basic ohne Dialog. Beim ersten schnellen Menüversuch während des Seitenwechsels war der Eintrag noch nicht erreichbar. Nach abgeschlossener Navigation gelang der Rückweg. Der Hinweistext reagierte auf Doppelklick, die Kacheln blieben bedienbar. Beide lokalen Adressen auf Port 8080 lieferten das aktuelle Skript.
+
+Eine falsch platzierte lokale Testfunktion wurde nach dem ersten Analyzer-Lauf korrigiert. Die abschließende Dart-Analyse ergab sieben vorhandene Hinweise in der Web-Hilfsdatei. TypeScript und der Vorschau-Build gelangen. 19 Premium-Tests in Chrome, 17 in der VM, 20 Emulatorprüfungen und zwei gezielte Node-Prüfungen bestanden. Der Emulator deckte auch eine fehlende Sitzungskennung während der Erstellung, spätere Zahlung, wiederholte Ablaufmeldung und Belegschutz ab. Keine neue echte Zahlung. Stripe, mobiler Systembrowser und Webhook-Zustellung sind nur simuliert bzw. nach Veröffentlichung in Dev zu prüfen. Kein Deploy und keine direkte Kontrolle des früheren Auftragsdokuments in Dev.
+
+### Dev-Prüfung am 30.12.2026 nach dem Deploy durch den Nutzer
+
+Die Abo-Funktion und der Stripe-Webhook waren aktiv. Die laufende Vorschau im Codex-Browser und das von Dev-Hosting ausgelieferte Hauptskript waren bytegleich. Die separate lokale Datei unter `build/web` hatte eine andere Prüfsumme. Für diese Prüfung zählte das tatsächlich gelieferte Skript.
+
+1. Im angemeldeten Tab war Basic mit 250 MB aktiv. Die Monatsauswahl ließ die Anzahl aktiver Abo-Zuordnungen bei null.
+2. Erst nach Klick auf den Bezahlbutton öffnete sich die Stripe-Sandbox mit 1,99 € für den Monat. Der offene Firestore-Auftrag passte zur Sitzung im Browser. Vor dem Abbruch gab es dafür keine Rechnung.
+3. Der Stripe-Link „Zurück zu hauau Sandbox“ führte ohne Eingabe von Zahlungsdaten zur Aboansicht. Die Rückkehrkennung verschwand. Die aktive Dev-Funktion beantwortete die Aufrufe zum Start und zur Rückkehr erfolgreich.
+4. Die direkten Firestore-Abfragen auf Abo-Zuordnung und konkrete Bestellung ergaben jeweils `NOT_FOUND`. Die separat gelesene Rechnungssammlung war leer. Die Speicherwerte blieben unverändert, ohne Premium-Laufzeit oder Abo-Kennung. Nach Neuladen und erneutem Einstieg über das Menü waren weiterhin Basic und 250 MB sichtbar, ohne Dialog oder Zahlungsfortsetzung. Der zweite Datenbankabgleich bestätigte die Bereinigung.
+
+**Grenze des Nachweises.** Von zwei Monatsdokumenten während des Bezahlvorgangs blieb ein älterer Testeintrag ohne Rechnung und ohne aktuelle Abo-Zuordnung bestehen. Er gehörte zu einem früheren Versuch und wurde bei der Prüfung nicht verändert. Eine separate Stripe-CLI-Abfrage war mangels gültiger Anmeldung nicht möglich. Der Browser-Zurückweg führte zur Startseite. Die Bestätigung gilt für den beschriebenen Abbruch in der Sandbox mit Dev-Backend. Das Schließen des Stripe-Tabs ohne Rückkehr und Prod blieben ungeprüft.
+
+**Nachtrag zur freigegebenen Dev-Bereinigung.** Der alte Monatsentwurf wurde anhand beider Zeitstempel, seiner Kontozuordnung und der Stripe-Testkennung eindeutig zugeordnet. Vor der Löschung gab es keine Abo-Zuordnung, Rechnung oder Unterkollektion zum Auftrag. Gelöscht wurde nur die geprüfte Dokumentversion in Dev. Die anschließenden Einzelabrufe bestätigten das Fehlen von Bestellung und Abo-Zuordnung. Die Listen der Bestellungen, Rechnungen und Unterkollektionen waren leer, ebenso die Abfrage einschließlich fehlender Elterndokumente. Nach dem Neuladen im Codex-Browser war weiterhin Basic mit 250 MB aktiv. Die Speicherwerte blieben gleich. Bei Stripe selbst und in Prod wurde nichts geändert.
+
+### Dev-Prüfung am 30.12.2026 bei geschlossenem Stripe-Tab
+
+Die Vorschau und Dev-Hosting lieferten dasselbe Hauptskript. Für den Test blieb der geöffnete Avatar-Dialog unangetastet. Zu Beginn war Basic aktiv und in Firestore gab es keine Abo-Aufträge. Im separaten Tab wurde der Monats-Checkout mit der passenden Dev-Bestellung abgeglichen. Der Stripe-Sandbox-Tab wurde ohne Zahlungsdaten und ohne Betätigung des Rückkehrlinks geschlossen.
+
+- Direkt nach dem Schließen und bei der Kontrollabfrage vor dem Wiedereinstieg blieben die Zuordnung und dieselbe unbezahlte Bestellung in Firestore. Es gab weder einen Premium-Anspruch noch eine Rechnung.
+- Auch nach dem Öffnen der Startseite und des Menüs war derselbe Auftrag vorhanden.
+- Beim Öffnen von „Abonnement“ bereinigte die App den Auftrag ohne weitere Eingabe. Beide Dokumente fehlten anschließend. Die Auftrags- und Rechnungslisten sowie die Unterkollektionen waren leer. Auch die Abfrage mit fehlenden Elterndokumenten lieferte nach dem Neuladen keine Treffer. Basic mit 250 MB blieb ausgewählt. Es erschien kein Zahlungsdialog. Beide Prüftabs wurden geschlossen.
+
+Der Lösungspartner bestätigte den Einstieg über die Tarifkarte. Für eine ausbleibende Rückkehr setzt `shopCheckoutRecovery.ts` die Ablaufzeit auf 24 Stunden ab dem Start. `reconcileStorageEnd` verarbeitet die Ablaufmeldung. Der tatsächliche zeitgesteuerte Ablauf ohne Wiedereinstieg wurde hier nicht beobachtet. Prod blieb unberührt.
+
 ### Offene Abnahme über die normale Oberfläche
 
 | Ablauf | Erforderlicher Nachweis |

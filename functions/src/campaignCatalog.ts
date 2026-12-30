@@ -4,6 +4,7 @@ import {accountDeletionPending} from './stripeAccountOwner';
 import {isLiveAvatar} from './avatarPublication';
 import {sourceVersion} from './campaignSeats';
 import {identityUrl,mediaKey,mediaFolders, MediaType, validMediaId} from './mediaPricing';
+import {usableGalleryMedia} from './galleryStorageTier';
 
 const rootEmail = 'struppilog@gmail.com';
 const roles = () => admin.firestore().collection('campaignAdmins');
@@ -67,7 +68,7 @@ export async function catalogPage(input: any) {
     query = query.startAfter(db.doc(after));
   }
   const page = await query.get();
-  const rows = page.docs.filter(d=>d.ref.path.split('/').length===4 && d.ref.path.startsWith('avatars/'));
+  const rows = await usableGalleryMedia(page.docs.filter(d=>d.ref.path.split('/').length===4 && d.ref.path.startsWith('avatars/')));
   const parents = [...new Set(rows.map(d=>d.ref.parent.parent!.id))];
   const avatars = parents.length ? await db.getAll(...parents.map(id=>db.collection('avatars').doc(id))) : [];
   const byId = new Map(avatars.filter(a=>input.publicOnly!==true || isLiveAvatar(a)).map(a=>[a.id,a]));

@@ -427,6 +427,10 @@ class GalleryUploadRecovery {
       }
       final published = <String, dynamic>{
         ...upload.creationFields(media),
+        if (pending['storagePermit']?['storageTier'] == 'premium') ...{
+          'storageTier': 'premium',
+          'storageTierOwner': ownerUid,
+        },
         if (pending.containsKey('explicitContent'))
           'explicitContent': pending['explicitContent'] == true,
         if (upload.type == AvatarMediaType.audio)

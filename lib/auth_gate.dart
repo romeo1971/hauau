@@ -11,9 +11,15 @@ import 'screens/home_navigation_screen.dart';
 import 'web/web_helpers.dart' as web;
 
 class FeedSignInScreen extends StatefulWidget {
-  const FeedSignInScreen({super.key, this.auth, this.checkAdminRole});
+  const FeedSignInScreen({
+    super.key,
+    this.auth,
+    this.checkAdminRole,
+    this.returnToAvatar = false,
+  });
   final FirebaseAuth? auth;
   final Future<bool> Function()? checkAdminRole;
+  final bool returnToAvatar;
   @override
   State<FeedSignInScreen> createState() => _FeedSignInState();
 }
@@ -44,6 +50,20 @@ class _FeedSignInState extends State<FeedSignInScreen> {
         );
       }
       final owner = ownerLoginFor(state.data, _auth);
+      if (widget.returnToAvatar) {
+        // Complete the action that asked for login on the same live avatar.
+        if (ModalRoute.isCurrentOf(context) == true) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (context.mounted &&
+                ModalRoute.isCurrentOf(context) == true &&
+                owner == ownerLoginFor(_auth.currentUser, _auth) &&
+                Navigator.canPop(context)) {
+              Navigator.pop(context);
+            }
+          });
+        }
+        return const SizedBox.shrink();
+      }
       if (entry == AuthScreen.discoverySignIn ||
           !Navigator.of(context).canPop()) {
         return HomeNavigationScreen(

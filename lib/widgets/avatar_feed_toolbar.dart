@@ -7,6 +7,7 @@ import '../services/localization_service.dart';
 import '../services/timeline_cart.dart';
 import '../web/web_helpers.dart' as web;
 import 'avatar_toolbar.dart';
+import 'avatar_embed.dart';
 import 'chat_hero_video.dart' show HeroMediaToggle;
 
 /// Follows the same visible page as the action rail while the pager settles.
@@ -39,12 +40,15 @@ AppBar avatarFeedToolbar({
   required bool photos,
   required bool mediaReady,
   required HeroMediaToggle? switchMedia,
-  required VoidCallback onSearch,
+  required VoidCallback? onSearch,
   required Key? browserKey,
   required ValueChanged<String>? onBrowserAction,
 }) {
+  final embeddedId = AvatarEmbed.of(context);
   Widget? browserActions;
-  if (onBrowserAction != null && web.hasBrowserAvatarToolbar) {
+  if (embeddedId == null &&
+      onBrowserAction != null &&
+      web.hasBrowserAvatarToolbar) {
     final cart = TimelineCart.forAuth(FirebaseAuth.instance);
     final loc = context.watch<LocalizationService>();
     final search = MaterialLocalizations.of(context).searchFieldLabel;
@@ -72,11 +76,13 @@ AppBar avatarFeedToolbar({
     context: context,
     // The 80px header gradient is the only backdrop, even during a swipe.
     transparentOnScroll: true,
-    leading: showDrawer
+    leading: embeddedId != null
+        ? AvatarSignInButton(embeddedId)
+        : showDrawer
         ? const DrawerButton(color: Colors.white)
         : const SizedBox.shrink(),
     browserActions: browserActions,
     switchMedia: switchMedia,
-    onSearch: onSearch,
+    onSearch: embeddedId == null ? onSearch : null,
   );
 }
